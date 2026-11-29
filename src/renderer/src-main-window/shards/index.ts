@@ -10,6 +10,7 @@ import { AutoMiscRenderer } from '@renderer-shared/shards/auto-misc'
 import { AutoSelectRenderer } from '@renderer-shared/shards/auto-select'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { ClientInstallationRenderer } from '@renderer-shared/shards/client-installation'
+import { DesktopFocusRenderer } from '@renderer-shared/shards/desktop-focus'
 import { ExtraAssetsRenderer } from '@renderer-shared/shards/extra-assets'
 import { FeatureGatingRenderer } from '@renderer-shared/shards/feature-gating'
 import { FriendRequestTestRenderer } from '@renderer-shared/shards/friend-request-test'
@@ -75,6 +76,7 @@ manager.use(PiniaMobxUtilsRenderer)
 manager.use(RendererDebugRenderer)
 manager.use(RespawnTimerRenderer)
 manager.use(GameRefocusRenderer)
+manager.use(DesktopFocusRenderer)
 manager.use(MatchRatingRenderer)
 manager.use(RankLogRenderer)
 manager.use(RiotClientRenderer)

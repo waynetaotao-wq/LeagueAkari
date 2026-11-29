@@ -40,6 +40,71 @@
           />
         </SettingsRow>
       </SettingsSection>
+      <!-- [lolps] 对局时保持桌面干净 -->
+      <SettingsSection setting-id="misc.desktop-focus" title="对局时保持桌面干净">
+        <SettingsRow
+          setting-id="misc.desktop-focus.hide-icons"
+          label="游戏窗口在最前面时隐藏桌面图标"
+          :label-description="
+            dfs.state.supported
+              ? '切到别的窗口、点任务栏或对局结束后立刻恢复。只是临时隐藏，不改 Windows 的设置；' +
+                '你自己本来就隐藏了图标时不会动它。' +
+                (dfs.state.helperUnavailable
+                  ? ' 负责隐藏的小助手程序（akari-desktop-focus.exe）没能启动，可能被安全软件拦截或删除了，这个功能暂时不会生效。'
+                  : '')
+              : '当前系统不支持（仅 Windows）'
+          "
+          :label-width="400"
+        >
+          <NSwitch
+            size="small"
+            :value="dfs.settings.hideDesktopIcons"
+            :disabled="!dfs.state.supported"
+            @update:value="(val) => df.setHideDesktopIcons(val)"
+          />
+        </SettingsRow>
+        <SettingsRow
+          setting-id="misc.desktop-focus.black-backdrop"
+          label="同时把游戏以外的区域盖成纯黑"
+          label-description="适合窗口化、游戏没有铺满屏幕时使用：壁纸和其他窗口都会被盖住，任务栏和置顶窗口除外。黑色区域点了没有反应（防止误点切出游戏），切走请用 Alt+Tab、Win 键或任务栏。"
+          :label-width="400"
+        >
+          <NSwitch
+            size="small"
+            :value="dfs.settings.blackBackdrop"
+            :disabled="!dfs.state.supported"
+            @update:value="(val) => df.setBlackBackdrop(val)"
+          />
+        </SettingsRow>
+        <SettingsRow
+          setting-id="misc.desktop-focus.tools"
+          label="预览与恢复"
+          label-description="预览：把本窗口当作游戏演示 5 秒，按上面两个开关当前的状态生效。万一图标没有回来，点「恢复桌面图标」。"
+          :label-width="400"
+        >
+          <div class="flex items-center gap-2">
+            <NButton
+              size="tiny"
+              type="primary"
+              secondary
+              :loading="dfs.state.previewing"
+              :disabled="!canPreviewDesktopFocus"
+              @click="previewDesktopFocus"
+            >
+              {{ dfs.state.previewing ? '演示中' : '预览 5 秒' }}
+            </NButton>
+            <NButton
+              size="tiny"
+              quaternary
+              :loading="restoringDesktopIcons"
+              :disabled="!dfs.state.supported"
+              @click="restoreDesktopIcons"
+            >
+              恢复桌面图标
+            </NButton>
+          </div>
+        </SettingsRow>
+      </SettingsSection>
       <!-- [lolps] 对局评分：权重校准 -->
       <SettingsSection setting-id="misc.match-rating" title="对局评分">
         <SettingsRow
@@ -227,6 +292,8 @@ import {
 } from '@renderer-shared/components/match-card/utils/akari-score'
 import { parseStoredCalibration } from '@renderer-shared/components/match-card/utils/akari-score-calibration'
 import { useRatingCalibration } from '@renderer-shared/components/match-card/utils/use-rating-calibration'
+import { DesktopFocusRenderer } from '@renderer-shared/shards/desktop-focus'
+import { useDesktopFocusStore } from '@renderer-shared/shards/desktop-focus/store'
 import { GameRefocusRenderer } from '@renderer-shared/shards/game-refocus'
 import { useGameRefocusStore } from '@renderer-shared/shards/game-refocus/store'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
@@ -242,8 +309,17 @@ import {
   useWindowManagerStore
 } from '@renderer-shared/shards/window-manager/store'
 import { useTranslation } from 'i18next-vue'
-import { NButton, NCollapseTransition, NPopover, NScrollbar, NSelect, NSwitch } from 'naive-ui'
-import { computed } from 'vue'
+import type { DesktopFocusRestoreResult } from '@shared/shards/desktop-focus'
+import {
+  NButton,
+  NCollapseTransition,
+  NPopover,
+  NScrollbar,
+  NSelect,
+  NSwitch,
+  useMessage
+} from 'naive-ui'
+import { computed, ref } from 'vue'
 
 import { MISC_SETTINGS_NAVIGATION_STEP_KEY, type MiscSettingsNavigationPayload } from './navigation'
 
@@ -255,6 +331,52 @@ const rts = useRespawnTimerStore()
 const rt = useInstance(RespawnTimerRenderer)
 const grs = useGameRefocusStore()
 const gr = useInstance(GameRefocusRenderer)
+
+// ===== [lolps] 对局时保持桌面干净 =====
+const dfs = useDesktopFocusStore()
+const df = useInstance(DesktopFocusRenderer)
+const message = useMessage()
+const restoringDesktopIcons = ref(false)
+
+const canPreviewDesktopFocus = computed(
+  () => dfs.state.supported && (dfs.settings.hideDesktopIcons || dfs.settings.blackBackdrop)
+)
+
+const DESKTOP_ICON_RESTORE_MESSAGES: Record<DesktopFocusRestoreResult, string> = {
+  restored: '桌面图标已恢复',
+  'already-visible': '桌面图标本来就是显示的',
+  'nothing-to-restore': '桌面图标本来就是显示的',
+  'hidden-by-setting':
+    'Windows 里的「显示桌面图标」是关闭的：在桌面空白处右键 → 查看 → 显示桌面图标',
+  'not-found': '没有找到桌面图标（资源管理器可能没有在运行）',
+  failed: '恢复没有成功，可以在任务管理器里重新启动「Windows 资源管理器」',
+  unsupported: '当前系统不支持（仅 Windows）'
+}
+
+async function previewDesktopFocus() {
+  try {
+    await df.preview()
+  } catch (error) {
+    message.warning(`预览没有启动：${(error as Error).message}`)
+  }
+}
+
+async function restoreDesktopIcons() {
+  restoringDesktopIcons.value = true
+  try {
+    const result = await df.restoreDesktopIcons()
+    const text = DESKTOP_ICON_RESTORE_MESSAGES[result]
+    if (result === 'restored' || result === 'already-visible' || result === 'nothing-to-restore') {
+      message.success(text)
+    } else {
+      message.warning(text, { duration: 8000 })
+    }
+  } catch (error) {
+    message.warning(`恢复没有成功：${(error as Error).message}`)
+  } finally {
+    restoringDesktopIcons.value = false
+  }
+}
 
 // ===== [lolps] 对局评分权重校准 =====
 const mrs = useMatchRatingStore()
