@@ -76,6 +76,75 @@ describe('OP.GG champion data adapter', () => {
     })
   })
 
+  it('lists every position of a champion when no position is asked for', () => {
+    const lane = (name: string, play: number, roleRate: number, winRate: number) => ({
+      name,
+      stats: {
+        play,
+        win_rate: winRate,
+        pick_rate: play / 1000,
+        role_rate: roleRate,
+        ban_rate: 0.25,
+        kda: 2.5,
+        tier_data: tierData
+      },
+      roles: [],
+      counters: []
+    })
+    const response = {
+      data: [
+        {
+          id: 517,
+          is_rotation: false,
+          is_rip: false,
+          average_stats: {
+            play: 100,
+            win_rate: 0.49,
+            pick_rate: 0.1,
+            ban_rate: 0.25,
+            tier_data: tierData
+          },
+          positions: [lane('MID', 42, 0.42, 0.481), lane('JUNGLE', 40, 0.4, 0.496)]
+        },
+        {
+          id: 805,
+          is_rotation: false,
+          is_rip: false,
+          average_stats: null,
+          positions: null,
+          roles: []
+        }
+      ],
+      meta: { version: '16.23', cached_at: new Date('2026-11-30T00:00:00Z') }
+    } as unknown as OpggChampionsResponse
+
+    const [sylas, unlisted] = adaptOpggChampionOverview(response, {
+      mode: 'ranked',
+      position: 'all'
+    }).sections.champions
+
+    expect(sylas.positions).toEqual([
+      {
+        position: 'middle',
+        share: 0.42,
+        performance: expect.objectContaining({
+          games: 42,
+          winRate: 0.481,
+          pickRate: 0.042,
+          banRate: 0.25
+        })
+      },
+      {
+        position: 'jungle',
+        share: 0.4,
+        performance: expect.objectContaining({ games: 40, winRate: 0.496, pickRate: 0.04 })
+      }
+    ])
+    // 没有任何位置数据的英雄不带这一项，也不影响其它字段
+    expect(unlisted).not.toHaveProperty('positions')
+    expect(unlisted.championId).toBe(805)
+  })
+
   it('keeps champions whose current mode has no aggregate statistics', () => {
     const response = {
       data: [

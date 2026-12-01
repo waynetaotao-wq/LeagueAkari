@@ -101,6 +101,11 @@ export interface ChampionOverviewItem {
   position: ChampionDataPosition
   performance: ChampionPerformance
   counterChampionIds: number[]
+  /**
+   * [lolps] 不指定位置查询时，来源给出的每个位置各自的统计和位置占比。
+   * 指定了位置的查询没有这一项。
+   */
+  positions?: ChampionPositionStats[]
   mayhem?: {
     averageDeathTimeSeconds: number | null
     killParticipationRate: number | null

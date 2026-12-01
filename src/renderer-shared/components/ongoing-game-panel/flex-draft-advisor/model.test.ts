@@ -354,7 +354,8 @@ describe('allied team opportunity cost and constrained draft positions', () => {
 })
 
 describe('Premade five and Clash draft eligibility and live choices', () => {
-  it.each([420, 400, 430, 440, 450, 490, 720])(
+  // 420 / 440 (solo-duo, flex) are covered by the anonymous-draft rules in blind-model.test.ts.
+  it.each([400, 430, 450, 490, 720])(
     'never enables in queue %i even if identities are visible',
     (queueId) => {
       const { game, session } = createDraftFixture()
@@ -458,7 +459,7 @@ describe('Premade five and Clash draft eligibility and live choices', () => {
       const { game, session } = createDraftFixture(queueId)
       Reflect.deleteProperty(session, 'queueId')
       expect(getDraftContext(game, session)?.enemies).toHaveLength(5)
-      if (game.queryStage.phase === 'champ-select') game.queryStage.gameInfo.queueId = 420
+      if (game.queryStage.phase === 'champ-select') game.queryStage.gameInfo.queueId = 450
       expect(getDraftContext(game, session)).toBeNull()
     }
   )

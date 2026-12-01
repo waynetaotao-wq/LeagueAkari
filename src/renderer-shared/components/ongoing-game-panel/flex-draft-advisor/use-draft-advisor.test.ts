@@ -2,18 +2,29 @@ import type { OngoingGameProviderValue } from '@renderer-shared/providers/ongoin
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import type {
   ChampionDataDetails,
-  ChampionDataLoadResult
+  ChampionDataLoadResult,
+  ChampionDataOverview
 } from '@shared/data-adapter/champion-data'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type EffectScope, effectScope, nextTick, reactive } from 'vue'
 
-import { createDraftFixture, historyFixture } from './fixtures'
+import {
+  createDraftFixture,
+  createMatchupFixture,
+  createMetaFixture,
+  historyFixture
+} from './fixtures'
+import { DRAFT_ROLES } from './model'
 import { useDraftAdvisor } from './use-draft-advisor'
 
 let game: OngoingGameProviderValue
 let scope: EffectScope
-const source = vi.hoisted(() => ({ loadPatches: vi.fn(), loadDetails: vi.fn() }))
+const source = vi.hoisted(() => ({
+  loadPatches: vi.fn(),
+  loadDetails: vi.fn(),
+  loadOverview: vi.fn()
+}))
 vi.mock('@renderer-shared/providers/ongoing-game', () => ({ useOngoingGameProvider: () => game }))
 vi.mock('@renderer-shared/shards', () => ({ useInstance: () => source }))
 vi.mock('@renderer-shared/shards/champion-data', () => ({ ChampionDataRenderer: class {} }))
@@ -34,6 +45,45 @@ function response(championId: number): ChampionDataLoadResult<ChampionDataDetail
         matchups: [{ championId: 105, performance: { games: 1000, wins: 540 } }]
       }
     } as ChampionDataDetails
+  }
+}
+
+/** The lanes' statistics as the source answers them, built from the sample lanes. */
+function overviewResponse(patch: string): ChampionDataLoadResult<ChampionDataOverview> {
+  const lanes = createMetaFixture(patch).lanes
+  const champions = new Map<number, ChampionDataOverview['sections']['champions'][number]>()
+  for (const role of DRAFT_ROLES)
+    for (const row of lanes[role]) {
+      const item = champions.get(row.championId) ?? {
+        championId: row.championId,
+        position: 'all',
+        counterChampionIds: [],
+        performance: {} as never,
+        positions: []
+      }
+      item.positions!.push({
+        position: role,
+        share: row.share,
+        performance: {
+          games: row.games,
+          winRate: row.winRate,
+          pickRate: row.pickRate,
+          banRate: row.banRate,
+          strengthTier: row.tier
+        } as never
+      })
+      champions.set(row.championId, item)
+    }
+  return {
+    status: 'success',
+    preferredSource: 'opgg',
+    effectiveSource: 'opgg',
+    fallbackReason: null,
+    attempts: [],
+    data: {
+      metadata: { source: 'opgg', mode: 'ranked', patch, dataDate: null, updatedAt: null },
+      sections: { champions: [...champions.values()] }
+    }
   }
 }
 
@@ -67,6 +117,7 @@ beforeEach(() => {
     data: ['16.18']
   })
   source.loadDetails.mockImplementation(async (_query, id) => response(id))
+  source.loadOverview.mockImplementation(async (query) => overviewResponse(query.patch))
   scope = effectScope()
 })
 
@@ -242,7 +293,14 @@ describe('live draft advice lifecycle', () => {
         roles: ['tank', 'support']
       }
     }
-    game.draftMatchHistory['player-2'].data = historyFixture('player-2', [13, 111, 13, 111])
+    // The same practice and the same results on both, so only the team's needs tell them apart.
+    const ownHistory = historyFixture('player-2', [13, 111, 13, 111])
+    ownHistory.forEach((entry, index) => {
+      if (entry.source !== 'sgp') return
+      entry.data.json.gameCreation = Date.now() - 3_600_000
+      entry.data.json.participants[0].win = index < 2
+    })
+    game.draftMatchHistory['player-2'].data = ownHistory
     const session = store.champSelect.session!
     for (const [cellId, championId] of [
       [0, 103],
@@ -323,8 +381,10 @@ describe('live draft advice lifecycle', () => {
     }
     await nextTick()
     expect(advisor.historyStatuses.value['player-8']).toBeUndefined()
-    if (game.queryStage.phase === 'champ-select') game.queryStage.gameInfo.queueId = 440
+    if (game.queryStage.phase === 'champ-select') game.queryStage.gameInfo.queueId = 400
+    store.champSelect.session!.queueId = 400
     await nextTick()
+    expect(advisor.context.value).toBeNull()
     advisor.retryHistories()
     expect(retry).toHaveBeenCalledTimes(1)
   })
@@ -428,7 +488,7 @@ describe('live draft advice lifecycle', () => {
     expect(advisor.result.value.samples).toEqual({})
   })
 
-  it('loads premade five advice and clears it when switching to ordinary Ranked Flex', async () => {
+  it('loads premade five advice and clears it when switching to a queue without an advisor', async () => {
     const advisor = scope.run(() => useDraftAdvisor())!
     await vi.advanceTimersByTimeAsync(300)
     expect(advisor.picks.value[0]).toMatchObject({ championId: 13, coverage: 1 })
@@ -436,10 +496,10 @@ describe('live draft advice lifecycle', () => {
     Object.assign(game, {
       queryStage: {
         phase: 'champ-select',
-        gameInfo: { queueId: 440, queueType: 'RANKED_FLEX_SR', gameMode: 'CLASSIC', gameId: 101 }
+        gameInfo: { queueId: 400, queueType: 'NORMAL', gameMode: 'CLASSIC', gameId: 101 }
       }
     })
-    useLeagueClientStore().champSelect.session!.queueId = 440
+    useLeagueClientStore().champSelect.session!.queueId = 400
     await nextTick()
     expect(advisor.context.value).toBeNull()
     expect(advisor.picks.value).toEqual([])
@@ -555,15 +615,22 @@ describe('live draft advice lifecycle', () => {
   })
 
   it('retains ban advice on source failure and recovers through retry', async () => {
-    source.loadPatches.mockRejectedValueOnce(new Error('offline'))
+    source.loadPatches.mockRejectedValue(new Error('offline'))
     const advisor = scope.run(() => useDraftAdvisor())!
     await vi.advanceTimersByTimeAsync(300)
     expect(advisor.bans.value[0].championId).toBe(105)
     expect(advisor.failed.value).toBe(true)
+    expect(advisor.metaFailed.value).toBe(true)
     expect(advisor.picks.value[0].score).toBeNull()
+    source.loadPatches.mockResolvedValue({
+      status: 'success',
+      effectiveSource: 'opgg',
+      data: ['16.18']
+    })
     advisor.retry()
     await vi.advanceTimersByTimeAsync(300)
     expect(advisor.failed.value).toBe(false)
+    expect(advisor.metaFailed.value).toBe(false)
     expect(advisor.picks.value[0].score).not.toBeNull()
   })
 
@@ -620,5 +687,429 @@ describe('live draft advice lifecycle', () => {
     expect(source.loadDetails).toHaveBeenCalledTimes(2)
     advisor.selectedRole.value = 'top'
     expect(advisor.picks.value.every((p) => p.score === null)).toBe(true)
+  })
+})
+
+describe('solo/duo and flex: advice without anyone’s identity', () => {
+  const OWN_GAMES = [...Array(22).fill(238), ...Array(9).fill(103), ...Array(4).fill(517)]
+
+  /** A champion's matchup table as the source answers it. */
+  function table(championId: number, patch: string): ChampionDataLoadResult<ChampionDataDetails> {
+    return {
+      status: 'success',
+      preferredSource: 'opgg',
+      effectiveSource: 'opgg',
+      fallbackReason: null,
+      attempts: [],
+      data: {
+        championId,
+        metadata: { source: 'opgg', mode: 'ranked', patch },
+        summary: { championId, position: 'middle' },
+        sections: {
+          positions: [{ position: 'middle' }],
+          matchups: createMatchupFixture([championId])[championId].map((row) => ({
+            championId: row.championId,
+            relationship: 'unknown',
+            performance: { games: row.games, wins: row.wins }
+          }))
+        }
+      } as ChampionDataDetails
+    }
+  }
+
+  function enterAnonymousDraft(queueId: 420 | 440 = 420) {
+    const fixture = createDraftFixture(queueId)
+    Object.assign(game, fixture.game)
+    game.draftMatchHistory['player-2'] = {
+      source: 'sgp',
+      queueId,
+      scannedCount: OWN_GAMES.length,
+      scanLimit: 100,
+      data: historyFixture('player-2', OWN_GAMES, 'middle', Date.now(), 420)
+    }
+    game.draftMatchHistoryLoadingState['player-2'] = 'loaded'
+    const store = useLeagueClientStore()
+    store.champSelect.session = fixture.session
+    const everyone = Object.values(createMetaFixture().lanes).flatMap((lane) =>
+      lane.map((champion) => champion.championId)
+    )
+    store.champSelect.currentPickableChampionIds = new Set(everyone)
+    store.champSelect.currentBannableChampionIds = new Set(everyone)
+    source.loadDetails.mockImplementation(async (query, id) => table(id, query.patch))
+    return { fixture, store }
+  }
+
+  /** The bans are over and the given cells have locked in. */
+  function advance(store: ReturnType<typeof useLeagueClientStore>, locks: Array<[number, number]>) {
+    const session = store.champSelect.session!
+    for (const action of session.actions[0]) {
+      action.completed = true
+      action.isInProgress = false
+    }
+    for (const [cellId, championId] of locks) {
+      const member = [...session.myTeam, ...session.theirTeam].find((p) => p.cellId === cellId)!
+      member.championId = championId
+      for (const action of session.actions.flat())
+        if (action.type === 'pick' && action.actorCellId === cellId) {
+          action.completed = true
+          action.championId = championId
+        }
+    }
+    store.champSelect.session = { ...session }
+  }
+
+  it('reads the lanes for the player’s own server and rank, and matchup tables worldwide', async () => {
+    const { store } = enterAnonymousDraft()
+    store.auth = { region: 'NA', rsoPlatformId: 'NA1' } as never
+    const advisor = scope.run(() => useDraftAdvisor())!
+    expect(advisor.context.value).toMatchObject({ mode: 'blind', queueId: 420 })
+    expect(advisor.population.value).toEqual({
+      region: 'na',
+      tier: 'emerald',
+      bracket: 'emerald_plus',
+      rank: 'EMERALD'
+    })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(source.loadOverview).toHaveBeenCalledTimes(1)
+    expect(source.loadOverview.mock.calls[0][0]).toMatchObject({
+      source: 'opgg',
+      mode: 'ranked',
+      region: 'na',
+      tier: 'emerald',
+      patch: '16.18',
+      position: 'all'
+    })
+    expect(advisor.meta.value).toMatchObject({ region: 'na', tier: 'emerald', patch: '16.18' })
+    expect(advisor.metaFailed.value).toBe(false)
+    expect(
+      source.loadDetails.mock.calls
+        .map(([query, id]) => `${query.region}/${query.tier}/${query.position}/${id}`)
+        .sort()
+    ).toEqual([
+      'global/emerald_plus/middle/103',
+      'global/emerald_plus/middle/238',
+      'global/emerald_plus/middle/517'
+    ])
+    expect(advisor.result.value).toMatchObject({ patch: '16.18', bracket: 'emerald_plus' })
+    // Requests name a region, a rank range, a patch, a lane and champions: never a person.
+    const sent = JSON.stringify([
+      source.loadPatches.mock.calls,
+      source.loadOverview.mock.calls.map(([query]) => query),
+      source.loadDetails.mock.calls.map(([query, id]) => [query, id])
+    ])
+    expect(sent).not.toContain('player-')
+    expect(sent).not.toContain('obfuscated')
+  })
+
+  it('reads nobody’s history but the local player’s own', async () => {
+    enterAnonymousDraft()
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(Object.keys(advisor.histories.value)).toEqual(['player-2'])
+    expect(advisor.histories.value['player-2']).toMatchObject({
+      games: 35,
+      gamesByQueue: { 420: 35 }
+    })
+    expect(Object.keys(advisor.historyStatuses.value)).toEqual(['player-2'])
+    expect(advisor.historyStatuses.value['player-2']).toBe('ready')
+    expect(advisor.playerNames.value).toEqual({})
+    expect(advisor.loadedPlayers.value).toBe(0)
+    expect(advisor.role.value).toBe('middle')
+  })
+
+  it('advises a ban from the pool’s own bad matchups and ranks the pool against the lane', async () => {
+    enterAnonymousDraft()
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    // The team-mode ban planner has nothing to work with here.
+    expect(advisor.bans.value).toEqual([])
+    const bans = advisor.blindBans.value
+    expect(bans.length).toBeGreaterThan(2)
+    expect(bans.some((ban) => OWN_GAMES.includes(ban.championId))).toBe(false)
+    // Zoe beats all three of the player's champions.
+    expect(bans[0]).toMatchObject({ championId: 142, reason: 'lane', role: 'middle' })
+    expect(bans[0].usualWinRate).toBeLessThan(0.5)
+    expect(advisor.target.value?.source).toBe('lane')
+    expect(advisor.picks.value.map((pick) => pick.championId).sort((a, b) => a - b)).toEqual([
+      103, 238, 517
+    ])
+    expect(advisor.picks.value.every((pick) => pick.score !== null && pick.coverage > 0.99)).toBe(
+      true
+    )
+    expect(advisor.failed.value).toBe(false)
+  })
+
+  it('measures the bans against the champion being shown alone', async () => {
+    const { fixture } = enterAnonymousDraft()
+    fixture.session.myTeam[2].championPickIntent = 103
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    const lane = advisor.blindBans.value.filter((ban) => ban.reason === 'lane')
+    expect(lane.length).toBeGreaterThan(0)
+    expect(lane.every((ban) => ban.answer?.championId === 103)).toBe(true)
+    // Katarina beats Ahri; Diana does not, although she beats the player's Zed.
+    expect(lane.some((ban) => ban.championId === 55)).toBe(true)
+    expect(lane.some((ban) => ban.championId === 131)).toBe(false)
+  })
+
+  it('does not repeat a ban a teammate is about to make', async () => {
+    const { fixture } = enterAnonymousDraft()
+    fixture.session.actions[0][0].championId = 142
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.blindBans.value.length).toBeGreaterThan(0)
+    expect(advisor.blindBans.value.some((ban) => ban.championId === 142)).toBe(false)
+  })
+
+  it('follows the lane opponent’s champion once it is locked, or the one the user names', async () => {
+    const { store } = enterAnonymousDraft()
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    advance(store, [
+      [0, 266],
+      [5, 777],
+      [6, 238]
+    ])
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.context.value?.banState).toBe('finished')
+    expect(advisor.blindBans.value).toEqual([])
+    expect(advisor.target.value?.source).toBe('mixed')
+    expect(advisor.target.value?.champions.slice(0, 2).map((row) => row.championId)).toEqual([
+      238, 777
+    ])
+    // Zed is taken: no longer a candidate of the player's.
+    expect(advisor.picks.value.some((pick) => pick.championId === 238)).toBe(false)
+    expect(advisor.picks.value.slice(0, 2).every((pick) => !pick.suggested)).toBe(true)
+
+    advisor.selectedOpponent.value = 'champion:777'
+    expect(advisor.target.value).toMatchObject({
+      source: 'manual',
+      champions: [{ championId: 777, weight: 1 }]
+    })
+    expect(advisor.picks.value.find((pick) => pick.championId === 103)?.rows).toEqual([
+      { championId: 777, weight: 1, games: 1000, winRate: 0.512 }
+    ])
+    // Nobody can be named here: a player id is not a choice.
+    advisor.selectedOpponent.value = 'enemy-slot:5'
+    expect(advisor.target.value?.source).toBe('mixed')
+  })
+
+  it('shows the locked matchup after the local player has picked', async () => {
+    const { store } = enterAnonymousDraft()
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    advance(store, [
+      [0, 266],
+      [5, 103],
+      [6, 62],
+      [1, 254],
+      [2, 238]
+    ])
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.context.value?.self.lockedChampionId).toBe(238)
+    expect(advisor.context.value?.pickOrder).toBeNull()
+    expect(advisor.picks.value.map((pick) => pick.championId)).toEqual([238])
+    expect(advisor.target.value?.source).toBe('locked')
+    expect(advisor.picks.value[0].rows[0]).toMatchObject({ championId: 103, games: 1376 })
+  })
+
+  it('waits a moment for the rank instead of reading all ranks first', async () => {
+    enterAnonymousDraft()
+    delete (game.rankedStats as Record<string, unknown>)['player-2']
+    const advisor = scope.run(() => useDraftAdvisor())!
+    expect(advisor.population.value).toBeNull()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(source.loadOverview).not.toHaveBeenCalled()
+    expect(source.loadDetails).not.toHaveBeenCalled()
+    expect(advisor.loading.value).toBe(true)
+    ;(game.rankedStats as Record<string, unknown>)['player-2'] = {
+      queueMap: { RANKED_SOLO_5x5: { tier: 'SILVER' } }
+    }
+    await vi.advanceTimersByTimeAsync(300)
+    expect(source.loadOverview.mock.calls.map(([query]) => query.tier)).toEqual(['silver'])
+    expect(source.loadDetails.mock.calls.length).toBe(3)
+    expect(source.loadDetails.mock.calls.every(([query]) => query.tier === 'ibsg')).toBe(true)
+    expect(advisor.result.value.bracket).toBe('ibsg')
+    expect(advisor.loading.value).toBe(false)
+  })
+
+  it('reads all ranks when the rank does not come', async () => {
+    enterAnonymousDraft()
+    delete (game.rankedStats as Record<string, unknown>)['player-2']
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(1600)
+    expect(advisor.population.value).toMatchObject({ tier: 'all', bracket: 'all', rank: null })
+    expect(source.loadOverview.mock.calls.map(([query]) => query.tier)).toEqual(['all'])
+    expect(source.loadDetails.mock.calls.every(([query]) => query.tier === 'all')).toBe(true)
+    expect(advisor.blindBans.value.length).toBeGreaterThan(0)
+  })
+
+  it('goes by the flex rank in flex', async () => {
+    enterAnonymousDraft(440)
+    const advisor = scope.run(() => useDraftAdvisor())!
+    expect(advisor.context.value).toMatchObject({ mode: 'blind', queueId: 440 })
+    expect(advisor.population.value).toMatchObject({ tier: 'gold', bracket: 'all', rank: 'GOLD' })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(source.loadOverview.mock.calls[0][0]).toMatchObject({ tier: 'gold', region: 'global' })
+    expect(advisor.histories.value['player-2'].games).toBe(35)
+    expect(Object.keys(advisor.histories.value)).toEqual(['player-2'])
+    expect(advisor.blindBans.value.length).toBeGreaterThan(0)
+  })
+
+  it('does not fill the pool with suggestions while the own record is still being read', async () => {
+    enterAnonymousDraft()
+    delete game.draftMatchHistory['player-2']
+    game.draftMatchHistoryLoadingState['player-2'] = 'loading'
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.picks.value).toEqual([])
+    expect(source.loadDetails).not.toHaveBeenCalled()
+    // The ban advice waits for the record it would rest on…
+    expect(advisor.blindBansPending.value).toBe(true)
+    expect(advisor.blindBans.value).toEqual([])
+    // …but not for long: what is strong in the patch is known without it.
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(advisor.blindBansPending.value).toBe(false)
+    expect(advisor.blindBans.value.length).toBeGreaterThan(0)
+    expect(advisor.blindBans.value.every((ban) => ban.reason === 'strength')).toBe(true)
+
+    game.draftMatchHistory['player-2'] = {
+      source: 'sgp',
+      queueId: 420,
+      scannedCount: 0,
+      scanLimit: 100,
+      data: []
+    }
+    game.draftMatchHistoryLoadingState['player-2'] = 'loaded'
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.historyStatuses.value['player-2']).toBe('empty')
+    expect(advisor.picks.value).toHaveLength(5)
+    expect(advisor.picks.value.every((pick) => pick.suggested && pick.games === 0)).toBe(true)
+    // Suggested champions are not the player's: they may still be worth a ban.
+    const suggested = new Set(advisor.picks.value.map((pick) => pick.championId))
+    expect(advisor.blindBans.value.some((ban) => suggested.has(ban.championId))).toBe(true)
+  })
+
+  it('holds the ban list back until every table of the pool is in, so it does not reshuffle', async () => {
+    enterAnonymousDraft()
+    let finish!: () => void
+    source.loadDetails.mockImplementation(async (query, id) =>
+      id === 517
+        ? new Promise((resolve) => (finish = () => resolve(table(id, query.patch))))
+        : table(id, query.patch)
+    )
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.blindBansPending.value).toBe(true)
+    expect(advisor.blindBans.value).toEqual([])
+    // What has arrived is already used for the picks.
+    expect(advisor.picks.value.find((pick) => pick.championId === 238)?.score).not.toBeNull()
+    expect(advisor.picks.value.find((pick) => pick.championId === 517)?.score).toBeNull()
+    finish()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(advisor.blindBansPending.value).toBe(false)
+    expect(advisor.blindBans.value[0]).toMatchObject({ championId: 142, reason: 'lane' })
+  })
+
+  it('does not hold the ban list back for a table that does not come', async () => {
+    enterAnonymousDraft()
+    source.loadDetails.mockImplementation(async (query, id) =>
+      id === 517 ? new Promise(() => {}) : table(id, query.patch)
+    )
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(3900)
+    expect(advisor.blindBans.value).toEqual([])
+    await vi.advanceTimersByTimeAsync(200)
+    expect(advisor.blindBansPending.value).toBe(false)
+    expect(advisor.blindBans.value.length).toBeGreaterThan(0)
+    expect(advisor.blindBans.value[0].reason).toBe('lane')
+  })
+
+  it('keeps the advice on screen while the five-minute refresh reads everything again', async () => {
+    enterAnonymousDraft()
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    const topThree = () => advisor.blindBans.value.slice(0, 3).map((ban) => ban.championId)
+    const before = topThree()
+    expect(advisor.blindBans.value[0].reason).toBe('lane')
+    // This time the tables take their time.
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    source.loadDetails.mockClear()
+    source.loadDetails.mockImplementation(async (query, id) => {
+      await gate
+      return table(id, query.patch)
+    })
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(source.loadDetails).toHaveBeenCalled()
+    expect(advisor.loading.value).toBe(true)
+    expect(topThree()).toEqual(before)
+    expect(advisor.blindBans.value[0].reason).toBe('lane')
+    expect(advisor.picks.value.every((pick) => pick.score !== null)).toBe(true)
+    release()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(advisor.loading.value).toBe(false)
+    expect(topThree()).toEqual(before)
+  })
+
+  it('does not carry tables of another patch over a refresh', async () => {
+    enterAnonymousDraft()
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.result.value.patch).toBe('16.18')
+    source.loadPatches.mockResolvedValue({
+      status: 'success',
+      effectiveSource: 'opgg',
+      data: ['16.19']
+    })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    source.loadDetails.mockImplementation(async (query, id) => {
+      await gate
+      return table(id, query.patch)
+    })
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    // The new patch has nothing yet: the old tables are not shown under its name.
+    expect(advisor.result.value.patch).toBe('16.19')
+    expect(advisor.result.value.samples).toEqual({})
+    release()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(Object.keys(advisor.result.value.samples).sort()).toEqual(['103', '238', '517'])
+  })
+
+  it('says so when the patch statistics cannot be read, and recovers', async () => {
+    enterAnonymousDraft()
+    source.loadOverview.mockRejectedValue(new Error('offline'))
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.metaFailed.value).toBe(true)
+    expect(advisor.meta.value).toBeNull()
+    expect(advisor.blindBans.value).toEqual([])
+    expect(advisor.target.value?.source).toBe('unresolved')
+    source.loadOverview.mockImplementation(async (query) => overviewResponse(query.patch))
+    advisor.retry()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.metaFailed.value).toBe(false)
+    expect(advisor.blindBans.value.length).toBeGreaterThan(0)
+    expect(advisor.target.value?.source).toBe('lane')
+  })
+
+  it('forgets everything when the draft is over', async () => {
+    enterAnonymousDraft()
+    const advisor = scope.run(() => useDraftAdvisor())!
+    advisor.selectedRole.value = 'top'
+    advisor.comfortable.value = [238]
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.meta.value).not.toBeNull()
+    Object.assign(game, { isConnected: false })
+    await nextTick()
+    expect(advisor.context.value).toBeNull()
+    expect(advisor.meta.value).toBeNull()
+    expect(advisor.population.value).toBeNull()
+    expect(advisor.blindBans.value).toEqual([])
+    expect(advisor.picks.value).toEqual([])
+    expect(advisor.result.value.samples).toEqual({})
+    expect(advisor.selectedRole.value).toBeNull()
+    expect(advisor.comfortable.value).toBeNull()
   })
 })

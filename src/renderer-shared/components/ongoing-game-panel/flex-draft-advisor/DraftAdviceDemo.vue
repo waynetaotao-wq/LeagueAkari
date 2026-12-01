@@ -26,6 +26,8 @@
       :role="role"
       :histories="histories"
       :bans="bans"
+      :blind-bans="[]"
+      :blind-bans-pending="false"
       :picks="picks"
       :champion-names="championNames"
       :pickable-ids="pickableIds"
@@ -35,7 +37,11 @@
       :history-statuses="historyStatuses"
       :history-scans="historyScans"
       :failed="scenario === 'partial'"
+      :meta-failed="false"
       patch="16.18"
+      :pooled-patch="null"
+      :lane-statistics="null"
+      matchup-bracket="emerald_plus"
       :loaded-players="context.enemies.filter((p) => histories[p.puuid]?.games > 0).length"
     />
     <div v-else style="padding: 16px">该模式不显示选人助手</div>
@@ -111,7 +117,8 @@ const scenarios = [
   { label: '五排 · 候选全不利', value: 'unfavorable' },
   { label: '五排 · 我方已锁冷门英雄', value: 'selfLocked' },
   { label: '五排 · 缺少历史', value: 'empty' },
-  { label: '单排 · 不显示', value: 'solo' },
+  // 单双排位和灵活排位见 BlindDraftAdviceDemo.vue
+  { label: '匹配征召 · 不显示', value: 'unsupported' },
   { label: '大乱斗 Clash · 不显示', value: 'aramClash' }
 ]
 const fixture = computed(() => {
@@ -147,8 +154,8 @@ const fixture = computed(() => {
     })
     if (scenario.value === 'clashLockedPool') session.myTeam[2].championPickIntent = 103
   }
-  if (scenario.value === 'solo' && game.queryStage.phase === 'champ-select')
-    game.queryStage.gameInfo.queueId = 420
+  if (scenario.value === 'unsupported' && game.queryStage.phase === 'champ-select')
+    game.queryStage.gameInfo.queueId = 400
   if (scenario.value === 'aramClash' && game.queryStage.phase === 'champ-select') {
     game.queryStage.gameInfo.queueId = 720
     game.queryStage.gameInfo.gameMode = 'ARAM'

@@ -1,5 +1,12 @@
 import type { OngoingGameProviderValue } from '@renderer-shared/providers/ongoing-game/types'
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
+import {
+  ONGOING_GAME_BLIND_DRAFT_QUEUES,
+  ONGOING_GAME_DRAFT_HISTORY_QUEUES,
+  ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES,
+  ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES,
+  isDraftHistoryGame
+} from '@shared/shards/ongoing-game'
 import type {
   Action,
   ChampSelectSession,
@@ -13,10 +20,32 @@ export type DraftRole = (typeof DRAFT_ROLES)[number]
 export const MAX_CANDIDATES = 10
 const DAY = 86_400_000
 const MISSING_MATCHUP_RISK_EDGE = -0.08
+/** A tenth of a win rate point in expectation: below that a matchup is not "the one to watch". */
+const MIN_WATCH_OUT_IMPACT = 0.001
 // LCU identifies 积分对战 五排 as RANKED_PREMADE_5x5 (710), separate from Ranked Flex (440).
 const PREMADE_FIVE_QUEUE_ID = 710
 const CLASH_QUEUE_ID = 700
-export type DraftQueueId = typeof PREMADE_FIVE_QUEUE_ID | typeof CLASH_QUEUE_ID
+const SOLO_DUO_QUEUE_ID = 420
+const FLEX_QUEUE_ID = 440
+export type DraftQueueId =
+  | typeof PREMADE_FIVE_QUEUE_ID
+  | typeof CLASH_QUEUE_ID
+  | typeof SOLO_DUO_QUEUE_ID
+  | typeof FLEX_QUEUE_ID
+/**
+ * [lolps] Queues whose champion select shows the opponents' identities, so their own histories
+ * can be read ("scouted"). In the other supported queues the opponents stay anonymous and only the
+ * champions they lock in are known ("blind"): advice there rests on public statistics, the
+ * local player's own pool and whatever both teams have shown.
+ */
+export const SCOUTED_DRAFT_QUEUES: readonly number[] = [PREMADE_FIVE_QUEUE_ID, CLASH_QUEUE_ID]
+export const BLIND_DRAFT_QUEUES = ONGOING_GAME_BLIND_DRAFT_QUEUES
+/**
+ * Which queues count as evidence for a player's champion pool, and how much one game counts.
+ * A team mode is thinly played, so solo queue games may fill in at half weight; in the anonymous
+ * queues the local player's pool is simply their ranked play.
+ */
+export const DRAFT_HISTORY_QUEUES = ONGOING_GAME_DRAFT_HISTORY_QUEUES
 
 export interface PoolChampion {
   championId: number
@@ -25,6 +54,8 @@ export interface PoolChampion {
   /** Thirty-day half-life evidence; raw games/wins remain the displayed counts. */
   recencyGames?: number
   recencyWins?: number
+  /** Suggested from the lane's statistics because the player's own pool there is too small. */
+  suggested?: boolean
 }
 
 export interface DraftPlayer {
@@ -39,15 +70,25 @@ export interface DraftPlayer {
 export interface DraftContext {
   key: string
   queueId: DraftQueueId
+  /** scouted: opponents are identified and their histories are read. blind: they are anonymous. */
+  mode: 'scouted' | 'blind'
   self: DraftPlayer
   allies: DraftPlayer[]
+  /** Blind drafts list anonymous slots here: only a locked champion is ever known about them. */
   enemies: DraftPlayer[]
   banned: Set<number>
   locked: Set<number>
   allyIntents: Set<number>
+  /** Champions teammates have selected for a ban they have not confirmed yet. */
+  allyBanIntents: Set<number>
   banState: 'active' | 'waiting' | 'finished'
   banBudget: number
   banFinished: boolean
+  /**
+   * How many opposing picks are scheduled before and after the local player's own pick; null
+   * once that pick is done or when the client does not say.
+   */
+  pickOrder: { enemyBefore: number; enemyAfter: number } | null
 }
 
 export interface PlayerHistory {
@@ -56,10 +97,18 @@ export interface PlayerHistory {
   roles: Partial<Record<DraftRole, number>>
   byRole: Partial<Record<DraftRole, PoolChampion[]>>
   unknownRoleGames: number
+  /** Valid games per queue, for telling the user what the pool is made of. */
+  gamesByQueue?: Record<number, number>
 }
 
 export interface TargetPool {
-  source: 'manual' | 'client' | 'assignment' | 'history' | 'unresolved'
+  /**
+   * Scouted drafts: manual / client / assignment / history / unresolved (about a player).
+   * Blind drafts: locked (the lane opponent has locked in), lane (nobody there yet: the lane's
+   * usual picks), mixed (some of both), manual (the user named the champion).
+   */
+  source:
+    'manual' | 'client' | 'assignment' | 'history' | 'unresolved' | 'locked' | 'lane' | 'mixed'
   players: Array<{ player: DraftPlayer; weight: number }>
   champions: Array<{ championId: number; weight: number }>
   unknownRole: boolean
@@ -110,6 +159,23 @@ export interface DraftRankingOptions {
   selfRole?: DraftRole | null
   /** Client champion classes, not lane assignments or measured synergy statistics. */
   championRoles?: Record<number, string[]>
+  /**
+   * 0..1: how likely the lane opponent still picks after the local player and can answer the
+   * pick. It raises the weight of the bad matchups; 0 keeps the plain ranking.
+   */
+  counterExposure?: number
+  /**
+   * For bans: the local player's own candidates with their matchup tables, and how likely each
+   * opponent is the lane opponent. A champion that is bad for the whole pool is worth more as a
+   * ban, one the pool handles well is worth less. Absent = not considered.
+   */
+  laneThreat?: {
+    candidates: PoolChampion[]
+    samples: Record<number, MatchupSample[]>
+    opponents: Array<{ puuid: string; weight: number }>
+  }
+  /** Public win rates per champion, as the neutral expectation for a thin personal record. */
+  championWinRates?: Record<number, number>
 }
 
 export interface BanAdvice extends PoolChampion {
@@ -192,6 +258,145 @@ function draftBanPlan(
   return banBudget > 0 ? { banState: 'active', banBudget, banFinished: false } : waiting
 }
 
+/**
+ * The local player's single ban in the anonymous queues, where everyone bans for themselves at
+ * the same time. Advice is useful from the planning seconds until that ban is confirmed.
+ */
+function ownBanPlan(
+  session: ChampSelectSession
+): Pick<DraftContext, 'banState' | 'banBudget' | 'banFinished'> {
+  const waiting = { banState: 'waiting' as const, banBudget: 0, banFinished: false }
+  const finished = { banState: 'finished' as const, banBudget: 0, banFinished: true }
+  if (['FINALIZATION', 'GAME_STARTING'].includes(session.timer.phase)) return finished
+  const own = session.actions
+    .flat()
+    .filter((action) => action.type === 'ban' && action.actorCellId === session.localPlayerCellId)
+  if (!own.length) return waiting
+  return own.every((action) => action.completed)
+    ? finished
+    : { banState: 'active', banBudget: 1, banFinished: false }
+}
+
+/** Opposing picks scheduled before and after the local player's own unfinished pick. */
+function pickOrder(session: ChampSelectSession): DraftContext['pickOrder'] {
+  // Whoever is not on the local player's team is on the other: the client may not have listed
+  // the other side's seats yet.
+  const alliedCells = new Set(session.myTeam.map((player) => player.cellId))
+  let ownTurn = -1
+  session.actions.forEach((turn, index) => {
+    if (
+      turn.some(
+        (action) =>
+          action.type === 'pick' &&
+          !action.completed &&
+          action.actorCellId === session.localPlayerCellId
+      )
+    )
+      ownTurn = index
+  })
+  if (ownTurn < 0) return null
+  const result = { enemyBefore: 0, enemyAfter: 0 }
+  const seen = new Set<number>()
+  session.actions.forEach((turn, index) => {
+    for (const action of turn) {
+      if (action.type !== 'pick' || alliedCells.has(action.actorCellId) || seen.has(action.id))
+        continue
+      seen.add(action.id)
+      if (index < ownTurn) result.enemyBefore++
+      else if (index > ownTurn) result.enemyAfter++
+    }
+  })
+  return result
+}
+
+/** Ban choices teammates have made but not confirmed: banning the same champion wastes a ban. */
+function allyBanIntents(session: ChampSelectSession) {
+  const alliedCells = new Set(session.myTeam.map((player) => player.cellId))
+  return new Set(
+    session.actions
+      .flat()
+      .filter(
+        (action) =>
+          action.type === 'ban' &&
+          !action.completed &&
+          action.championId > 0 &&
+          alliedCells.has(action.actorCellId) &&
+          action.actorCellId !== session.localPlayerCellId
+      )
+      .map((action) => action.championId)
+  )
+}
+
+/**
+ * [lolps] Solo/duo and flex: nobody on the other side is identified, and in solo/duo neither are
+ * the teammates. Slots are kept by cell so that locked champions, positions and pick intents the
+ * client does show can be used; no identity is looked up or recovered.
+ */
+function blindDraftContext(
+  game: Pick<OngoingGameProviderValue, 'selfPuuid'>,
+  session: ChampSelectSession,
+  queueId: DraftQueueId
+): DraftContext | null {
+  const self = session.myTeam.find((member) => member.cellId === session.localPlayerCellId)
+  if (!self || !game.selfPuuid) return null
+  const actions = session.actions.flat()
+  const lockedCells = new Set(
+    actions
+      .filter((action) => action.type === 'pick' && action.completed)
+      .map((action) => action.actorCellId)
+  )
+  const alliedSlot = (member: ChampSelectTeam): DraftPlayer => ({
+    puuid: member.cellId === self.cellId ? game.selfPuuid! : `ally-slot:${member.cellId}`,
+    name: '',
+    cellId: member.cellId,
+    position: draftRole(member.assignedPosition),
+    lockedChampionId: lockedCells.has(member.cellId) ? member.championId : 0,
+    hoverChampionId: member.championPickIntent || member.championId || 0
+  })
+  // The client never tells which lane an opponent plays, and shows a champion only once locked.
+  const opposingSlot = (member: ChampSelectTeam): DraftPlayer => ({
+    puuid: `enemy-slot:${member.cellId}`,
+    name: '',
+    cellId: member.cellId,
+    position: null,
+    lockedChampionId: lockedCells.has(member.cellId) ? member.championId : 0,
+    hoverChampionId: lockedCells.has(member.cellId) ? member.championId : 0
+  })
+  const roster = [...session.myTeam, ...session.theirTeam]
+  return {
+    key: `${queueId}:${session.id || session.gameId}:${game.selfPuuid}`,
+    queueId,
+    mode: 'blind',
+    self: alliedSlot(self),
+    allies: session.myTeam.map(alliedSlot),
+    enemies: session.theirTeam.map(opposingSlot),
+    banned: new Set(
+      [
+        ...session.bans.myTeamBans,
+        ...session.bans.theirTeamBans,
+        ...actions
+          .filter((action) => action.type === 'ban' && action.completed)
+          .map((action) => action.championId)
+      ].filter((id) => id > 0)
+    ),
+    locked: new Set(
+      roster
+        .filter((member) => lockedCells.has(member.cellId))
+        .map((member) => member.championId)
+        .filter((id) => id > 0)
+    ),
+    allyIntents: new Set(
+      session.myTeam
+        .filter((member) => member.cellId !== self.cellId && !lockedCells.has(member.cellId))
+        .map((member) => member.championPickIntent || member.championId)
+        .filter((id) => id > 0)
+    ),
+    allyBanIntents: allyBanIntents(session),
+    pickOrder: pickOrder(session),
+    ...ownBanPlan(session)
+  }
+}
+
 export function getDraftContext(
   game: Pick<
     OngoingGameProviderValue,
@@ -204,8 +409,12 @@ export function getDraftContext(
     !game.isConnected ||
     game.isSpectating ||
     game.draft ||
-    game.queryStage.phase !== 'champ-select' ||
-    ![PREMADE_FIVE_QUEUE_ID, CLASH_QUEUE_ID].includes(game.queryStage.gameInfo.queueId) ||
+    game.queryStage.phase !== 'champ-select'
+  )
+    return null
+  const blind = BLIND_DRAFT_QUEUES.includes(game.queryStage.gameInfo.queueId)
+  if (
+    (!blind && !SCOUTED_DRAFT_QUEUES.includes(game.queryStage.gameInfo.queueId)) ||
     game.queryStage.gameInfo.gameMode !== 'CLASSIC' ||
     !session ||
     // Gameflow is authoritative; some LCU versions omit queueId on the selection session.
@@ -213,12 +422,17 @@ export function getDraftContext(
     session.isSpectating ||
     session.isCustomGame ||
     session.myTeam.length !== 5 ||
-    session.theirTeam.length !== 5 ||
+    // Identified opponents are all five or the draft is not what it seems. An anonymous draft
+    // needs nothing from them, so seats the client has not listed yet are no obstacle.
+    (blind ? session.theirTeam.length > 5 : session.theirTeam.length !== 5) ||
     (session.gameId > 0 &&
       game.queryStage.gameInfo.gameId > 0 &&
       session.gameId !== game.queryStage.gameInfo.gameId)
   )
     return null
+
+  if (blind)
+    return blindDraftContext(game, session, game.queryStage.gameInfo.queueId as DraftQueueId)
 
   const visible = [...session.myTeam, ...session.theirTeam].filter(visibleMember)
   const uniqueMember = (member: ChampSelectTeam) =>
@@ -254,6 +468,7 @@ export function getDraftContext(
     // Identities arrive incrementally within one session; they must not reset manual choices.
     key: `${queueId}:${session.id || session.gameId}:${self.puuid}`,
     queueId,
+    mode: 'scouted',
     self: player(self),
     allies,
     enemies,
@@ -276,40 +491,40 @@ export function getDraftContext(
         .map((m) => m.championPickIntent || m.championId)
         .filter((id) => id > 0)
     ),
+    allyBanIntents: allyBanIntents(session),
+    pickOrder: pickOrder(session),
     ...draftBanPlan(session)
   }
 }
 
-/** Only the selected queue's valid, recent games. A missing identity/result is not a loss. */
+/**
+ * Only valid, recent games of the given queue(s). A missing identity/result is not a loss.
+ * `queues` is one queue, or several with how much a game of each counts as evidence
+ * (see DRAFT_HISTORY_QUEUES); the displayed game counts stay real counts either way.
+ */
 export function readPlayerHistory(
   puuid: string,
   history: LcuOrSgpGameSummary[] = [],
   now = Date.now(),
-  queueId: DraftQueueId = PREMADE_FIVE_QUEUE_ID
+  queues: number | Readonly<Record<number, number>> = PREMADE_FIVE_QUEUE_ID
 ): PlayerHistory {
+  const evidence: Readonly<Record<number, number>> =
+    typeof queues === 'number' ? { [queues]: 1 } : queues
   const records: Array<{
     gameId: number
     created: number
     championId: number
     win: boolean
     role: DraftRole | null
+    queueId: number
   }> = []
   for (const entry of history) {
     const game = entry.source === 'sgp' ? entry.data.json : entry.data
     if (
       !game ||
-      game.queueId !== queueId ||
-      game.mapId !== 11 ||
-      game.gameMode !== 'CLASSIC' ||
-      !Number.isFinite(game.gameCreation) ||
-      game.gameCreation < now - 90 * DAY ||
-      game.gameCreation > now ||
-      !Number.isFinite(game.gameDuration) ||
-      game.gameDuration < 300 ||
-      !Number.isSafeInteger(game.gameId) ||
-      game.gameId <= 0 ||
-      entry.gameId !== game.gameId ||
-      ['Abort', 'Aborted', 'Remake'].includes(game.endOfGameResult)
+      !((evidence[game.queueId] ?? 0) > 0) ||
+      !isDraftHistoryGame(game, now) ||
+      entry.gameId !== game.gameId
     )
       continue
 
@@ -336,7 +551,14 @@ export function readPlayerHistory(
     }
     if (!Number.isInteger(championId) || !championId || championId < 1 || typeof win !== 'boolean')
       continue
-    records.push({ gameId: game.gameId, created: game.gameCreation, championId, win, role })
+    records.push({
+      gameId: game.gameId,
+      created: game.gameCreation,
+      championId,
+      win,
+      role,
+      queueId: game.queueId
+    })
   }
   const unique = new Map<number, { record: (typeof records)[number]; roles: Set<DraftRole> }>()
   const conflicting = new Set<number>()
@@ -358,14 +580,30 @@ export function readPlayerHistory(
     if (record.role) previous.roles.add(record.role)
   }
   // Resolve repeated evidence before the unique-game limit; input order cannot choose a result.
-  const recent = [...unique.values()]
+  const valid = [...unique.values()]
     .filter(({ record }) => !conflicting.has(record.gameId))
     .map(({ record, roles }) => ({
       ...record,
       role: roles.size === 1 ? [...roles][0] : null
     }))
-    .sort((a, b) => b.created - a.created || a.gameId - b.gameId)
+  // A queue that counts for less than a full game only fills in for a thin record of the mode
+  // itself; with enough of the mode's own games it is left out altogether. The fill-in never
+  // takes the place of a game of the mode: however many solo queue games a scan brought along,
+  // the mode's own latest fifty all stay, and at most thirty of the others join them.
+  const latestFirst = (a: (typeof valid)[number], b: (typeof valid)[number]) =>
+    b.created - a.created || a.gameId - b.gameId
+  const ownMode = valid
+    .filter((record) => evidence[record.queueId] >= 1)
+    .sort(latestFirst)
     .slice(0, 50)
+  const supplement =
+    ownMode.length >= ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES
+      ? []
+      : valid
+          .filter((record) => evidence[record.queueId] < 1)
+          .sort(latestFirst)
+          .slice(0, ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES)
+  const recent = [...ownMode, ...supplement].sort(latestFirst)
   const pool = (rows: typeof recent): PoolChampion[] => {
     const champions = new Map<number, PoolChampion>()
     for (const row of rows) {
@@ -378,7 +616,7 @@ export function readPlayerHistory(
       }
       item.games += 1
       item.wins += Number(row.win)
-      const weight = 2 ** (-(now - row.created) / (30 * DAY))
+      const weight = 2 ** (-(now - row.created) / (30 * DAY)) * evidence[row.queueId]
       item.recencyGames! += weight
       item.recencyWins! += weight * Number(row.win)
       champions.set(row.championId, item)
@@ -397,7 +635,11 @@ export function readPlayerHistory(
     byRole: Object.fromEntries(
       DRAFT_ROLES.map((role) => [role, pool(recent.filter((row) => row.role === role))])
     ),
-    unknownRoleGames: recent.filter((row) => !row.role).length
+    unknownRoleGames: recent.filter((row) => !row.role).length,
+    gamesByQueue: recent.reduce<Record<number, number>>((counts, row) => {
+      counts[row.queueId] = (counts[row.queueId] ?? 0) + 1
+      return counts
+    }, {})
   }
 }
 
@@ -581,10 +823,16 @@ export function pickCandidates(
 ): PoolChampion[] {
   if (!role) return []
   const pool = rolePool(history, role)
+  const hover = context.self.hoverChampionId
   const ids =
     context.self.lockedChampionId > 0
       ? [context.self.lockedChampionId]
-      : (manual ?? pool.filter((p) => p.games >= 2).map((p) => p.championId))
+      : [
+          // [lolps] The champion being shown is a candidate whatever the record says about it:
+          // it is the one most likely to be picked, and the one the bans have to protect.
+          ...(hover > 0 ? [hover] : []),
+          ...(manual ?? pool.filter((p) => p.games >= 2).map((p) => p.championId))
+        ]
   return [...new Set(ids)]
     .filter(
       (id) =>
@@ -602,7 +850,7 @@ export function pickCandidates(
     )
 }
 
-function effectiveGames(champion: PoolChampion) {
+export function effectiveGames(champion: PoolChampion) {
   return champion.recencyGames ?? champion.games
 }
 
@@ -610,10 +858,143 @@ function effectiveWins(champion: PoolChampion) {
   return champion.recencyWins ?? champion.wins
 }
 
-function familiarity(champion: PoolChampion) {
+/**
+ * [lolps] What knowing a champion is worth, in the same unit as a matchup edge (win rate points).
+ *
+ * Practice: published learning curves put a champion's first games some four to seven points
+ * below the same player's well-practised ones, most of the gap closing within ten to twenty
+ * games. The upper part of that is players dropping champions that do not suit them, so 4.5
+ * points is taken, half of it reached after eight games.
+ *
+ * Own results: a record is a noisy sign of how good the player really is on the champion. It is
+ * held against 120 games' worth of doubt (a real spread of four to five points between one
+ * player's champions): 18 wins in 30 count for about two points, 3 in 5 for almost nothing.
+ *
+ * An assumption taken from public figures, not something measured in this app's games.
+ */
+export function familiarity(champion: PoolChampion) {
   const games = effectiveGames(champion)
-  // Recent practice matters more than lifetime volume; performance is strongly shrunk.
-  return (0.018 * games) / (games + 6) + 0.02 * ((effectiveWins(champion) + 5) / (games + 10) - 0.5)
+  return (0.045 * games) / (games + 8) + (effectiveWins(champion) - games / 2) / (games + 120)
+}
+
+/**
+ * One matchup as evidence: the win rate's distance from even, shrunk toward even for small
+ * samples. Null when the pair has too few games or impossible numbers; that is "unknown",
+ * never "even".
+ */
+export function matchupEdge(pair: MatchupSample | undefined) {
+  if (
+    !pair ||
+    !Number.isSafeInteger(pair.games) ||
+    !Number.isSafeInteger(pair.wins) ||
+    pair.games < 50 ||
+    pair.wins < 0 ||
+    pair.wins > pair.games
+  )
+    return null
+  const rate = pair.wins / pair.games
+  return { edge: ((rate - 0.5) * pair.games) / (pair.games + 200), rate, games: pair.games }
+}
+
+export interface PoolOutlook {
+  /** Expected edge of the local player's side of the lane against this champion. */
+  edge: number
+  /** False when no candidate has a usable matchup against it: the edge is then just neutral. */
+  known: boolean
+  /**
+   * The matchup of the champion the player mostly plays (the shown one when there is one), with
+   * its real numbers: what a card can point at as an example.
+   */
+  answer: { championId: number; winRate: number; games: number } | null
+  /**
+   * The real win rate of the usually played champions against it, weighed by how much each is
+   * played (the hovered champion alone when there is one). Null when none of them has the numbers.
+   */
+  usualWinRate: number | null
+}
+
+/**
+ * [lolps] How the local player's candidates fare against one opposing champion.
+ *
+ * Two situations are mixed: picking first, the usual champion meets whatever comes (the hovered
+ * champion if there is one, otherwise the pool by how much each is played); picking second, the
+ * best answer in the pool is available, discounted for being less practised. How much the second
+ * counts is `seeFirst`, the chance that the opponent's pick is on the table before the local
+ * player chooses, scaled down by how one-sided the pool is: a player who shows one champion, or
+ * plays one champion most of the time, rarely switches for a matchup.
+ */
+export function createPoolOutlook(
+  candidates: PoolChampion[],
+  samples: Record<number, MatchupSample[]>,
+  hoverChampionId: number,
+  seeFirst: number
+): (championId: number) => PoolOutlook {
+  const tables = new Map<number, Map<number, NonNullable<ReturnType<typeof matchupEdge>>>>()
+  for (const candidate of candidates) {
+    const rows = samples[candidate.championId]
+    if (!rows) continue
+    const counts = new Map<number, number>()
+    for (const row of rows) counts.set(row.championId, (counts.get(row.championId) ?? 0) + 1)
+    const table = new Map<number, NonNullable<ReturnType<typeof matchupEdge>>>()
+    for (const row of rows) {
+      const known = counts.get(row.championId) === 1 ? matchupEdge(row) : null
+      if (known) table.set(row.championId, known)
+    }
+    tables.set(candidate.championId, table)
+  }
+  const usable = candidates
+    .filter((candidate) => tables.has(candidate.championId))
+    .sort(
+      (a, b) =>
+        effectiveGames(b) - effectiveGames(a) || b.games - a.games || a.championId - b.championId
+    )
+  const hovered = usable.find((candidate) => candidate.championId === hoverChampionId)
+  const total = usable.reduce((sum, candidate) => sum + Math.max(effectiveGames(candidate), 0.5), 0)
+  const first = usable.map((candidate) => ({
+    candidate,
+    weight: hovered
+      ? Number(candidate === hovered)
+      : Math.max(effectiveGames(candidate), 0.5) / (total || 1)
+  }))
+  const best = Math.max(0, ...usable.map(familiarity))
+  // Half of the play on one champion or less: free to answer. All of it on one: no answer at all.
+  const flexibility = hovered
+    ? 0
+    : Math.min(1, 2 * (1 - Math.max(0, ...first.map((row) => row.weight))))
+  const mix =
+    Math.min(1, Math.max(0, Number.isFinite(seeFirst) ? seeFirst : 0.5)) * Math.max(0, flexibility)
+
+  return (championId) => {
+    let blind = 0
+    let counter = -Infinity
+    let usual: PoolOutlook['answer'] = null
+    let usualWeight = 0
+    let ratedWeight = 0
+    let ratedWins = 0
+    for (const { candidate, weight } of first) {
+      const known = tables.get(candidate.championId)!.get(championId)
+      if (!known) continue
+      const shown = { championId: candidate.championId, winRate: known.rate, games: known.games }
+      blind += weight * known.edge
+      ratedWeight += weight
+      ratedWins += weight * known.rate
+      if (weight > usualWeight) {
+        usual = shown
+        usualWeight = weight
+      }
+      counter = Math.max(counter, known.edge + familiarity(candidate) - best)
+    }
+    // Known only through a champion that counts here. With a champion shown the others weigh
+    // nothing: their numbers against this opponent say nothing about the game being drafted.
+    if (!(ratedWeight > 0) || !Number.isFinite(counter))
+      return { edge: 0, known: false, answer: null, usualWinRate: null }
+    return {
+      edge: mix * counter + (1 - mix) * blind,
+      known: true,
+      answer: usual,
+      usualWinRate: ratedWeight > 0 ? ratedWins / ratedWeight : null
+    }
+  }
 }
 
 function championStructure(roles: string[] | undefined) {
@@ -864,6 +1245,23 @@ function rankAvailableBans(
   const enemies = withoutBannedHover(context.enemies)
   const allies = withoutBannedHover(context.allies)
   const unavailable = new Set([...context.banned, ...context.locked])
+  // [lolps] A champion that is bad for the local player's whole pool is worth more as a ban, one
+  // the pool handles well is worth less; only as far as its player is the likely lane opponent.
+  const outlook = options.laneThreat
+    ? createPoolOutlook(
+        options.laneThreat.candidates,
+        options.laneThreat.samples,
+        context.self.lockedChampionId || context.self.hoverChampionId,
+        context.self.lockedChampionId
+          ? 0
+          : context.pickOrder
+            ? context.pickOrder.enemyBefore / 5
+            : 0.5
+      )
+    : null
+  const laneWeights = new Map(
+    (options.laneThreat?.opponents ?? []).map(({ puuid, weight }) => [puuid, weight])
+  )
   const rows = new Map<number, Array<Omit<BanAdvice, 'otherPlayers'>>>()
   for (const { player, history, pool } of pools) {
     if (!history) continue
@@ -891,11 +1289,18 @@ function rankAvailableBans(
         unavailable
       ).score
       const games = effectiveGames(champion)
+      const lane = outlook && (laneWeights.get(player.puuid) ?? 0) > 0 ? outlook(id) : null
+      const laneThreat = lane?.known
+        ? laneWeights.get(player.puuid)! * Math.min(0.6, Math.max(-0.3, -lane.edge * 6))
+        : 0
+      // A thin personal record leans on how the champion does in general, not on a flat 50%.
+      const expected = options.championWinRates?.[id]
+      const prior = Number.isFinite(expected) ? Math.min(0.6, Math.max(0.4, expected!)) : 0.5
       const value =
         (games / total) *
         (total / (total + 10)) *
-        ((effectiveWins(champion) + 5) / (games + 10)) *
-        (1 + replacementGap + compositionScore * 4)
+        ((effectiveWins(champion) + 10 * prior) / (games + 10)) *
+        (1 + replacementGap + compositionScore * 4 + laneThreat)
       // Keep each contribution bounded before combining shared mains. This is utility,
       // not pick probability; the monotone transform preserves each player's ordering.
       const score = value / (1 + value)
@@ -934,6 +1339,36 @@ function rankAvailableBans(
     .sort((a, b) => b.score - a.score || b.games - a.games || a.championId - b.championId)
 }
 
+/**
+ * [lolps] How likely the lane opponent still picks after the local player and can answer the
+ * pick: the chance that they have not locked in yet, times the share of the opponents still to
+ * pick whose turn comes after the local player's. 0 once the local player has picked.
+ */
+export function pickCounterExposure(context: DraftContext, target: TargetPool): number {
+  if (!context.pickOrder) return 0
+  // Without the other side's seats nothing of theirs can be seen locked: all are still to come.
+  const unlocked = context.enemies.length
+    ? context.enemies.filter((slot) => !slot.lockedChampionId).length
+    : context.pickOrder.enemyBefore + context.pickOrder.enemyAfter
+  if (!unlocked) return 0
+  let open: number
+  if (context.mode === 'blind') {
+    const lockedIds = new Set(
+      context.enemies.map((slot) => slot.lockedChampionId).filter((id) => id > 0)
+    )
+    open =
+      1 -
+      target.champions
+        .filter((row) => lockedIds.has(row.championId))
+        .reduce((sum, row) => sum + row.weight, 0)
+  } else {
+    open = target.players
+      .filter(({ player }) => !player.lockedChampionId)
+      .reduce((sum, row) => sum + row.weight, 0)
+  }
+  return Math.min(1, Math.max(0, open)) * Math.min(1, context.pickOrder.enemyAfter / unlocked)
+}
+
 /** Heuristic ordering, not a predicted game win rate. Missing/small pairs remain unknown. */
 export function rankPicks(
   candidates: PoolChampion[],
@@ -952,23 +1387,28 @@ export function rankPicks(
       let worst: PickAdvice['worst'] = null
       let worstImpact = 0
       let worstEdge = 0
-      const rows = target.champions.map((enemy) => {
+      // [lolps] Once this champion is picked the opponent cannot have it: the rest of their
+      // possible picks (known and unknown alike) grows by the share it held. Counting it as a
+      // missing matchup instead would mark down exactly the champions everybody plays.
+      const mirror = target.champions.find((enemy) => enemy.championId === candidate.championId)
+      const scale =
+        mirror && Number.isFinite(mirror.weight) && mirror.weight > 0 && mirror.weight < 1
+          ? 1 / (1 - mirror.weight)
+          : 1
+      const opposing =
+        scale === 1
+          ? target.champions
+          : target.champions
+              .filter((enemy) => enemy !== mirror)
+              .map((enemy) => ({ ...enemy, weight: enemy.weight * scale }))
+      const rows = opposing.map((enemy) => {
         const matches = pairs.filter((p) => p.championId === enemy.championId)
         const pair = matches.length === 1 ? matches[0] : undefined
-        if (
-          !pair ||
-          !Number.isSafeInteger(pair.games) ||
-          !Number.isSafeInteger(pair.wins) ||
-          pair.games < 50 ||
-          pair.wins < 0 ||
-          pair.wins > pair.games ||
-          !Number.isFinite(enemy.weight) ||
-          enemy.weight <= 0
-        )
+        const known = matchupEdge(pair)
+        if (!pair || !known || !Number.isFinite(enemy.weight) || enemy.weight <= 0)
           return { ...enemy, games: pair?.games ?? null, winRate: null }
-        const rate = pair.wins / pair.games
         // Shrink noisy pairs toward neutral; penalize a bad matchup as well as the mean.
-        const edge = ((rate - 0.5) * pair.games) / (pair.games + 200)
+        const { edge, rate } = known
         coverage += enemy.weight
         weightedEdge += enemy.weight * edge
         if (edge > 0.01) favorableCoverage += enemy.weight
@@ -979,6 +1419,9 @@ export function rankPicks(
         const impact = enemy.weight * -edge
         if (
           edge < -0.01 &&
+          // [lolps] Worth a warning only when it costs something: a bad matchup against a
+          // champion that will hardly be there is not what to look out for.
+          impact >= MIN_WATCH_OUT_IMPACT &&
           (!worst ||
             impact > worstImpact ||
             (impact === worstImpact &&
@@ -1002,10 +1445,13 @@ export function rankPicks(
         remaining -= weight
         if (remaining <= 0) break
       }
+      // When the opponent still picks afterwards they can choose the bad matchups on purpose:
+      // the lower tail then weighs up to twice as much.
+      const exposure = Math.min(1, Math.max(0, options.counterExposure ?? 0))
       const matchupScore =
         coverage >= 0.6
           ? weightedEdge +
-            tailEdge * 0.3 +
+            tailEdge * (0.3 + 0.3 * exposure) +
             missingMass * MISSING_MATCHUP_RISK_EDGE -
             uncertainty * 0.35
           : null
@@ -1041,6 +1487,9 @@ export function rankPicks(
     })
     .sort(
       (a, b) =>
+        // [lolps] A champion suggested from the lane's statistics is a reference for a player
+        // who has too few of their own; it never goes before one the player actually plays.
+        Number(Boolean(a.suggested)) - Number(Boolean(b.suggested)) ||
         Number(b.score !== null) - Number(a.score !== null) ||
         (b.score ?? 0) - (a.score ?? 0) ||
         b.games - a.games ||

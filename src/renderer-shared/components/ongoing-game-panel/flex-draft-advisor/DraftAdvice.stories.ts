@@ -40,4 +40,4 @@ export const Partial: Story = { args: { initialScenario: 'partial' } }
 export const Unfavorable: Story = { args: { initialScenario: 'unfavorable' } }
 export const SelfLocked: Story = { args: { initialScenario: 'selfLocked' } }
 export const Empty: Story = { args: { initialScenario: 'empty' } }
-export const Solo: Story = { args: { initialScenario: 'solo' } }
+export const Unsupported: Story = { args: { initialScenario: 'unsupported' } }

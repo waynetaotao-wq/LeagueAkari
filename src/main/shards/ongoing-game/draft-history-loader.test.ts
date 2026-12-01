@@ -128,7 +128,8 @@ describe('visible premade draft history flow', () => {
     const h = harness()
     h.loader.watch()
     await flush()
-    expect(h.sgpApi.mock.calls.map((call) => call[0])).toEqual([
+    const modeCalls = h.sgpApi.mock.calls.filter((call) => call[1].tag === 'q_710')
+    expect(modeCalls.map((call) => call[0])).toEqual([
       'player-0',
       'player-5',
       'player-6',
@@ -140,10 +141,19 @@ describe('visible premade draft history flow', () => {
       'player-3',
       'player-4'
     ])
-    expect(
-      h.sgpApi.mock.calls.every((call) => call[1].tag === 'q_710' && call[1].count === 50)
-    ).toBe(true)
+    expect(modeCalls.every((call) => call[1].count === 50)).toBe(true)
+    // Nobody has twenty games of the mode here, so each also gets a look at solo queue.
+    const supplementCalls = h.sgpApi.mock.calls.filter((call) => call[1].tag !== 'q_710')
+    expect(supplementCalls).toHaveLength(10)
+    expect(supplementCalls.every((call) => call[1].tag === 'q_420' && call[1].count === 30)).toBe(
+      true
+    )
     expect(Object.keys(h.state.draftMatchHistory)).toHaveLength(10)
+    expect(
+      Object.values(h.state.draftMatchHistory).every(
+        (history) => history.queueId === 710 && history.scanLimit === 80
+      )
+    ).toBe(true)
     expect(h.settings.matchHistoryTagPreference).toBe('all')
     expect(h.settings.matchHistoryLoadCount).toBe(1)
     expect(h.state.matchHistory).toEqual({ unrelated: { data: ['preserve'] } })
@@ -171,8 +181,10 @@ describe('visible premade draft history flow', () => {
       h.data.champSelect.session.theirTeam[1].puuid = 'player-6'
     })
     await flush()
-    expect(h.sgpApi.mock.calls.filter((c) => c[0] === 'player-6')).toHaveLength(1)
-    expect(h.sgpApi.mock.calls.filter((c) => c[0] === 'player-0')).toHaveLength(1)
+    const requests = (puuid: string) =>
+      h.sgpApi.mock.calls.filter((c) => c[0] === puuid).map((c) => c[1].tag)
+    expect(requests('player-6')).toEqual(['q_710', 'q_420'])
+    expect(requests('player-0')).toEqual(['q_710', 'q_420'])
   })
 
   it('cancels in-flight reads when authorization becomes unavailable and ignores their late results after recovery', async () => {
@@ -203,7 +215,7 @@ describe('visible premade draft history flow', () => {
     expect(h.state.draftMatchHistoryLoadingState['player-0']).toBe('loaded')
   })
 
-  it.each([440, 720])('does not scout unsupported queue %s', async (queue) => {
+  it.each([400, 430, 450, 720])('does not scout unsupported queue %s', async (queue) => {
     const h = harness()
     runInAction(() => {
       h.data.gameflow.session.gameData.queue.id = queue
@@ -334,7 +346,7 @@ describe('visible premade draft history flow', () => {
           games: {
             games: Array.from({ length: 20 }, (_, i) => ({
               gameId: i + 1,
-              queueId: i === 0 ? 710 : 420
+              queueId: i === 0 ? 710 : 450
             }))
           }
         }
@@ -368,13 +380,13 @@ describe('visible premade draft history flow', () => {
     expect(h.lcuApi.mock.calls[0][0]).toBe('player-5')
   })
 
-  it('stops LCU scanning after 200 records and never borrows another queue as the player pool', async () => {
+  it('stops LCU scanning after 200 records and never takes an unrelated queue as the player pool', async () => {
     const h = harness('lcu')
     h.lcuApi.mockImplementation((_id, start) =>
       Promise.resolve({
         data: {
           games: {
-            games: Array.from({ length: 20 }, (_, i) => ({ gameId: start + i + 1, queueId: 420 }))
+            games: Array.from({ length: 20 }, (_, i) => ({ gameId: start + i + 1, queueId: 450 }))
           }
         }
       })
@@ -515,5 +527,231 @@ describe('visible premade draft history flow', () => {
       [20, 39]
     ])
     expect(h.state.draftMatchHistoryLoadingState['player-5']).toBe('loaded')
+  })
+
+  it('keeps solo queue rows of an LCU scan as supplement evidence for a team mode', async () => {
+    const h = harness('lcu')
+    h.lcuApi.mockImplementation((id, start) =>
+      Promise.resolve({
+        data: {
+          games: {
+            games:
+              id !== 'player-5' || start > 0
+                ? []
+                : [
+                    { gameId: 1, queueId: 710 },
+                    { gameId: 2, queueId: 420 },
+                    { gameId: 3, queueId: 440 },
+                    { gameId: 4, queueId: 700 }
+                  ]
+          }
+        }
+      })
+    )
+    h.loader.watch()
+    await flush()
+    // Flex and Clash games are not evidence for premade five; how much a solo queue game
+    // counts, and whether it is needed at all, is decided where the pool is read.
+    expect(h.state.draftMatchHistory['player-5'].data.map((row) => row.gameId)).toEqual([1, 2])
+  })
+
+  it('asks SGP for solo queue only when the mode itself has fewer than twenty games', async () => {
+    const h = harness()
+    const day = 86_400_000
+    const rows = (queueId: number, count: number, offset = 0, ageInDays = 1) => ({
+      data: {
+        games: Array.from({ length: count }, (_, i) => ({
+          json: {
+            gameId: offset + i + 1,
+            queueId,
+            mapId: 11,
+            gameMode: 'CLASSIC',
+            gameCreation: Date.now() - ageInDays * day,
+            gameDuration: 1800,
+            endOfGameResult: 'GameComplete'
+          }
+        }))
+      }
+    })
+    h.sgpApi.mockImplementation((puuid, options) => {
+      if (options.tag !== 'q_710')
+        // An answer may hold games of other queues; only the queue asked for is kept.
+        return Promise.resolve({
+          data: { games: [...rows(420, 3, 1000).data.games, ...rows(440, 2, 2000).data.games] }
+        })
+      if (puuid === 'player-5') return Promise.resolve(rows(710, 20))
+      if (puuid === 'player-6') return Promise.resolve(rows(710, 19))
+      // Twenty-two games on record, but only four of them recent enough to count.
+      if (puuid === 'player-7')
+        return Promise.resolve({
+          data: { games: [...rows(710, 4).data.games, ...rows(710, 18, 100, 120).data.games] }
+        })
+      return Promise.resolve(rows(710, 0))
+    })
+    h.loader.watch()
+    await flush()
+    const tags = (puuid: string) =>
+      h.sgpApi.mock.calls.filter((call) => call[0] === puuid).map((call) => call[1].tag)
+    expect(tags('player-5')).toEqual(['q_710'])
+    expect(tags('player-6')).toEqual(['q_710', 'q_420'])
+    expect(tags('player-7')).toEqual(['q_710', 'q_420'])
+    expect(h.state.draftMatchHistory['player-7']).toMatchObject({ scannedCount: 27, scanLimit: 80 })
+    expect(h.state.draftMatchHistory['player-5']).toMatchObject({
+      scannedCount: 20,
+      scanLimit: 50
+    })
+    expect(h.state.draftMatchHistory['player-5'].data).toHaveLength(20)
+    expect(h.state.draftMatchHistory['player-6']).toMatchObject({
+      scannedCount: 24,
+      scanLimit: 80
+    })
+    expect(
+      h.state.draftMatchHistory['player-6'].data.map(
+        (row) => (row.data as { json: { queueId: number } }).json.queueId
+      )
+    ).toEqual([...Array(19).fill(710), 420, 420, 420])
+    expect(h.state.draftMatchHistoryLoadingState['player-6']).toBe('loaded')
+  })
+})
+
+describe('anonymous ranked drafts: only the local player’s own history', () => {
+  function anonymous(queueId: 420 | 440, source: 'sgp' | 'lcu' = 'sgp') {
+    const h = harness(source)
+    runInAction(() => {
+      h.data.gameflow.session.gameData.queue.id = queueId
+      h.data.champSelect.session.queueId = queueId
+      h.data.summoner.me.puuid = 'player-2'
+      h.data.champSelect.session.localPlayerCellId = 2
+      for (const member of [
+        ...h.data.champSelect.session.myTeam,
+        ...h.data.champSelect.session.theirTeam
+      ]) {
+        const opponent = member.cellId >= 5
+        if (!opponent && (queueId === 440 || member.cellId === 2)) continue
+        member.puuid = ''
+        member.gameName = ''
+        member.nameVisibilityType = 'HIDDEN'
+        member.obfuscatedPuuid = `obfuscated-${member.cellId}`
+      }
+    })
+    return h
+  }
+
+  it.each([420, 440] as const)(
+    'reads both ranked queues of the local player and nobody else in queue %s',
+    async (queueId) => {
+      const h = anonymous(queueId)
+      h.sgpApi.mockImplementation((_puuid, options) =>
+        Promise.resolve({
+          data: {
+            games: [
+              {
+                json: {
+                  gameId: options.tag === 'q_420' ? 1 : 2,
+                  queueId: Number(options.tag.slice(2))
+                }
+              }
+            ]
+          }
+        })
+      )
+      h.loader.watch()
+      await flush()
+      expect(h.sgpApi.mock.calls.map((call) => [call[0], call[1].tag, call[1].count])).toEqual([
+        ['player-2', `q_${queueId}`, 50],
+        ['player-2', `q_${queueId === 420 ? 440 : 420}`, 50]
+      ])
+      expect(Object.keys(h.state.draftMatchHistory)).toEqual(['player-2'])
+      expect(h.state.draftMatchHistory['player-2']).toMatchObject({
+        source: 'sgp',
+        queueId,
+        scannedCount: 2,
+        scanLimit: 100
+      })
+      expect(h.state.draftMatchHistory['player-2'].data).toHaveLength(2)
+      expect(h.state.draftMatchHistoryLoadingState).toEqual({ 'player-2': 'loaded' })
+      // Not one request named a hidden player, in any form.
+      expect(JSON.stringify(h.sgpApi.mock.calls.map((call) => call[0]))).not.toContain('obfuscated')
+      expect(h.lcuApi).not.toHaveBeenCalled()
+    }
+  )
+
+  it('reads the own history even before the client lists the other side', async () => {
+    const h = anonymous(420)
+    runInAction(() => {
+      h.data.champSelect.session.theirTeam = []
+    })
+    h.loader.watch()
+    await flush()
+    expect(h.sgpApi.mock.calls.map((call) => call[0])).toEqual(['player-2', 'player-2'])
+  })
+
+  it('does not read the teammates either, although flex shows who they are', async () => {
+    const h = anonymous(440)
+    h.loader.watch()
+    await flush()
+    expect(h.data.champSelect.session.myTeam[0].puuid).toBe('player-0')
+    expect(new Set(h.sgpApi.mock.calls.map((call) => call[0]))).toEqual(new Set(['player-2']))
+  })
+
+  it('keeps both ranked queues of an LCU scan and nothing else', async () => {
+    const h = anonymous(420, 'lcu')
+    h.lcuApi.mockImplementation((_id, start) =>
+      Promise.resolve({
+        data: {
+          games: {
+            games:
+              start > 0
+                ? []
+                : [420, 440, 450, 710, 400, 420].map((queueId, index) => ({
+                    gameId: index + 1,
+                    queueId
+                  }))
+          }
+        }
+      })
+    )
+    h.loader.watch()
+    await flush()
+    expect(h.lcuApi.mock.calls.map((call) => call[0])).toEqual(['player-2'])
+    expect(h.state.draftMatchHistory['player-2'].data.map((row) => row.gameId)).toEqual([1, 2, 6])
+    expect(h.sgpApi).not.toHaveBeenCalled()
+  })
+
+  it('waits for the local player’s own identity and seat', async () => {
+    const h = anonymous(420)
+    runInAction(() => {
+      h.data.summoner.me.puuid = ''
+    })
+    h.loader.watch()
+    await flush()
+    expect(h.sgpApi).not.toHaveBeenCalled()
+    runInAction(() => {
+      h.data.summoner.me.puuid = 'player-2'
+      h.data.champSelect.session.localPlayerCellId = 12
+    })
+    await flush()
+    expect(h.sgpApi).not.toHaveBeenCalled()
+    runInAction(() => {
+      h.data.champSelect.session.localPlayerCellId = 2
+    })
+    await flush()
+    expect(h.sgpApi.mock.calls.map((call) => call[0])).toEqual(['player-2', 'player-2'])
+  })
+
+  it('starts over with the right people when the queue changes between drafts', async () => {
+    const h = anonymous(420)
+    h.loader.watch()
+    await flush()
+    expect(Object.keys(h.state.draftMatchHistory)).toEqual(['player-2'])
+    h.sgpApi.mockClear()
+    runInAction(() => {
+      h.data.gameflow.session.gameData.queue.id = 440
+      h.data.champSelect.session.queueId = 440
+    })
+    await flush()
+    expect(h.sendEvent).toHaveBeenCalledWith('ongoing-game-main', 'draft-match-history-clear')
+    expect(h.state.draftMatchHistory['player-2'].queueId).toBe(440)
+    expect(h.sgpApi.mock.calls.map((call) => call[1].tag)).toEqual(['q_440', 'q_420'])
   })
 })

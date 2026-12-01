@@ -4,19 +4,42 @@ import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
+import {
+  type DraftMeta,
+  blindCandidates,
+  buildBlindTargetPool,
+  opponentChampionId,
+  rankBlindBans
+} from './blind-model'
 import { DraftMatchupLoader, type DraftMatchups } from './matchup-loader'
 import {
+  DRAFT_HISTORY_QUEUES,
+  type DraftRankingOptions,
   type DraftRole,
   buildTargetPool,
   getDraftContext,
   inferRole,
   pickCandidates,
+  pickCounterExposure,
   rankBans,
   rankPicks,
   readPlayerHistory
 } from './model'
+import { draftPopulation } from './population'
 
 export type DraftHistoryStatus = 'loading' | 'error' | 'ready' | 'empty' | 'pending' | 'waiting'
+
+/** How long the first statistics wait for the local player's rank before reading all ranks. */
+const RANK_WAIT = 1200
+/** How long ban advice waits for the record and the matchup tables it rests on. */
+const BAN_SETTLE_WAIT = 4000
+const NO_MATCHUPS: DraftMatchups = {
+  patch: null,
+  pooledPatch: null,
+  bracket: null,
+  samples: {},
+  failed: []
+}
 
 export function useDraftAdvisor() {
   const game = useOngoingGameProvider()
@@ -28,11 +51,39 @@ export function useDraftAdvisor() {
   const refresh = ref(0)
   const loading = ref(false)
   const failed = ref(false)
-  const result = shallowRef<DraftMatchups>({ patch: null, samples: {}, failed: [] })
+  const result = shallowRef<DraftMatchups>(NO_MATCHUPS)
   const resultScope = ref<string | null>(null)
+  const meta = shallowRef<DraftMeta | null>(null)
+  const metaFailed = ref(false)
   const context = computed(() => getDraftContext(game, leagueClient.champSelect.session))
+  const blind = computed(() => context.value?.mode === 'blind')
+  // [lolps] Statistics are read for the local player's own server and rank. The rank arrives a
+  // moment after the draft starts; reading "all ranks" first and the right rank a second later
+  // would only make the advice jump, so the first read waits briefly for it.
+  const rankWaited = ref(false)
+  watch(
+    () => context.value?.key,
+    (key, _, onCleanup) => {
+      rankWaited.value = false
+      if (!key) return
+      const timer = setTimeout(() => (rankWaited.value = true), RANK_WAIT)
+      onCleanup(() => clearTimeout(timer))
+    },
+    { immediate: true, flush: 'sync' }
+  )
+  const population = computed(() => {
+    const current = context.value
+    const ownRank = game.selfPuuid ? game.rankedStats[game.selfPuuid] : undefined
+    if (!current || !(ownRank || rankWaited.value)) return null
+    return draftPopulation(leagueClient.auth, ownRank, current.queueId)
+  })
+  // Anonymous drafts read only the local player's own history; nobody else is identified.
   const historyPlayers = computed(() =>
-    context.value ? [...context.value.allies, ...context.value.enemies] : []
+    context.value
+      ? blind.value
+        ? [context.value.self]
+        : [...context.value.allies, ...context.value.enemies]
+      : []
   )
   watch(
     () => context.value?.key,
@@ -46,8 +97,12 @@ export function useDraftAdvisor() {
   watch(
     () => context.value?.enemies,
     (enemies) => {
-      if (selectedOpponent.value && !enemies?.some((p) => p.puuid === selectedOpponent.value))
-        selectedOpponent.value = null
+      if (!selectedOpponent.value) return
+      const championId = opponentChampionId(selectedOpponent.value)
+      const stillThere = championId
+        ? enemies?.some((slot) => slot.lockedChampionId === championId)
+        : enemies?.some((p) => p.puuid === selectedOpponent.value)
+      if (!stillThere) selectedOpponent.value = null
     },
     { flush: 'sync' }
   )
@@ -55,7 +110,7 @@ export function useDraftAdvisor() {
     const current = context.value
     return Object.fromEntries(
       current
-        ? [...current.allies, ...current.enemies].map((player) => [
+        ? historyPlayers.value.map((player) => [
             player.puuid,
             readPlayerHistory(
               player.puuid,
@@ -63,7 +118,7 @@ export function useDraftAdvisor() {
                 ? game.draftMatchHistory[player.puuid].data
                 : undefined,
               Date.now(),
-              current.queueId
+              DRAFT_HISTORY_QUEUES[current.queueId]
             )
           ])
         : []
@@ -75,33 +130,74 @@ export function useDraftAdvisor() {
       context.value?.self.position ??
       inferRole(histories.value[context.value?.self.puuid ?? ''])
   )
-  const target = computed(() =>
-    context.value
-      ? buildTargetPool(
-          context.value,
-          histories.value,
-          role.value,
-          selectedOpponent.value,
-          leagueClient.champSelect.disabledChampionIds
-        )
+  const target = computed(() => {
+    const current = context.value
+    if (!current) return null
+    if (current.mode === 'blind')
+      return buildBlindTargetPool(
+        current,
+        role.value,
+        meta.value,
+        opponentChampionId(selectedOpponent.value) || null,
+        leagueClient.champSelect.disabledChampionIds
+      )
+    return buildTargetPool(
+      current,
+      histories.value,
+      role.value,
+      selectedOpponent.value,
+      leagueClient.champSelect.disabledChampionIds
+    )
+  })
+  const currentScope = computed(() =>
+    context.value && role.value
+      ? `${context.value.key}:${role.value}:${population.value?.bracket ?? ''}`
       : null
   )
-  const currentScope = computed(() =>
-    context.value && role.value ? `${context.value.key}:${role.value}` : null
-  )
-  const candidates = computed(() =>
-    context.value
-      ? pickCandidates(
-          context.value,
-          histories.value[context.value.self.puuid],
+  /** The own record is in, or is known not to come: only then is "too few champions" a fact. */
+  const ownHistorySettled = computed(() => {
+    const current = context.value
+    if (!current) return false
+    const state = game.draftMatchHistoryLoadingState[current.self.puuid]
+    return (
+      state === 'error' ||
+      (state !== 'loading' &&
+        state !== 'waiting' &&
+        game.draftMatchHistory[current.self.puuid]?.queueId === current.queueId)
+    )
+  })
+  const candidates = computed(() => {
+    const current = context.value
+    if (!current) return []
+    const own = histories.value[current.self.puuid]
+    return current.mode === 'blind'
+      ? blindCandidates(
+          current,
+          own,
+          role.value,
+          comfortable.value,
+          leagueClient.champSelect.currentPickableChampionIds,
+          leagueClient.champSelect.disabledChampionIds,
+          // Lane suggestions fill in for a small pool; while the record is still being read the
+          // pool only looks small, and suggesting now would be replaced a second later.
+          ownHistorySettled.value ? meta.value : null
+        )
+      : pickCandidates(
+          current,
+          own,
           role.value,
           comfortable.value,
           leagueClient.champSelect.currentPickableChampionIds,
           leagueClient.champSelect.disabledChampionIds
         )
-      : []
+  })
+  const samples = computed(() =>
+    resultScope.value === currentScope.value ? result.value.samples : {}
   )
-  const rankingOptions = computed(() => ({
+  const counterExposure = computed(() =>
+    context.value && target.value ? pickCounterExposure(context.value, target.value) : 0
+  )
+  const rankingOptions = computed<DraftRankingOptions>(() => ({
     context: context.value ?? undefined,
     selfRole: role.value,
     championRoles: Object.fromEntries(
@@ -109,33 +205,107 @@ export function useDraftAdvisor() {
         champion.id,
         champion.roles
       ])
-    )
+    ),
+    counterExposure: counterExposure.value
   }))
-  const bans = computed(() =>
-    context.value
-      ? rankBans(
-          context.value,
-          histories.value,
-          leagueClient.champSelect.currentBannableChampionIds,
-          leagueClient.champSelect.disabledChampionIds,
-          context.value.self.lockedChampionId
-            ? [context.value.self.lockedChampionId]
-            : [
-                context.value.self.hoverChampionId,
-                ...(comfortable.value ?? candidates.value.map((p) => p.championId))
-              ],
-          rankingOptions.value
-        )
-      : []
+  /** The champion's usual win rate where it is played most: the neutral expectation for a player. */
+  const championWinRates = computed(() => {
+    const rates: Record<number, number> = {}
+    const games: Record<number, number> = {}
+    if (!meta.value) return rates
+    for (const lane of Object.values(meta.value.lanes))
+      for (const row of lane) {
+        if (row.winRate === null || (row.games ?? 0) <= (games[row.championId] ?? -1)) continue
+        rates[row.championId] = row.winRate
+        games[row.championId] = row.games ?? 0
+      }
+    return rates
+  })
+  const bans = computed(() => {
+    const current = context.value
+    if (!current || current.mode === 'blind') return []
+    return rankBans(
+      current,
+      histories.value,
+      leagueClient.champSelect.currentBannableChampionIds,
+      leagueClient.champSelect.disabledChampionIds,
+      current.self.lockedChampionId
+        ? [current.self.lockedChampionId]
+        : [
+            current.self.hoverChampionId,
+            ...(comfortable.value ?? candidates.value.map((p) => p.championId))
+          ],
+      {
+        ...rankingOptions.value,
+        // The local player's own matchups raise or lower the worth of banning what the likely
+        // lane opponent plays; without statistics the ranking is the plain one.
+        ...(candidates.value.length && target.value?.players.length
+          ? {
+              laneThreat: {
+                candidates: candidates.value,
+                samples: samples.value,
+                opponents: target.value.players.map(({ player, weight }) => ({
+                  puuid: player.puuid,
+                  weight
+                }))
+              }
+            }
+          : {}),
+        championWinRates: championWinRates.value
+      }
+    )
+  })
+  // [lolps] The ban list depends on the player's record and on one matchup table per champion,
+  // which arrive one after another in the first seconds. Showing each intermediate list would
+  // reshuffle the advice several times while the player is deciding, so it is held back until
+  // they are in, but never for long: the ban phase is short.
+  const banSettled = ref(false)
+  watch(
+    () => JSON.stringify([context.value?.key, role.value]),
+    (_, __, onCleanup) => {
+      banSettled.value = false
+      const timer = setTimeout(() => (banSettled.value = true), BAN_SETTLE_WAIT)
+      onCleanup(() => clearTimeout(timer))
+    },
+    { immediate: true, flush: 'sync' }
   )
+  const blindBansPending = computed(() => {
+    const current = context.value
+    if (
+      !current ||
+      current.mode !== 'blind' ||
+      current.banState !== 'active' ||
+      !meta.value ||
+      banSettled.value
+    )
+      return false
+    if (!ownHistorySettled.value) return true
+    const pool = candidates.value.filter((champion) => !champion.suggested)
+    return (
+      loading.value &&
+      pool.some(
+        (champion) =>
+          !Object.hasOwn(samples.value, champion.championId) &&
+          !result.value.failed.includes(champion.championId)
+      )
+    )
+  })
+  const blindBans = computed(() => {
+    const current = context.value
+    if (!current || current.mode !== 'blind' || blindBansPending.value) return []
+    return rankBlindBans(
+      current,
+      role.value,
+      candidates.value,
+      samples.value,
+      meta.value,
+      leagueClient.champSelect.currentBannableChampionIds,
+      leagueClient.champSelect.disabledChampionIds
+    )
+  })
   const picks = computed(() =>
     target.value
-      ? rankPicks(
-          candidates.value,
-          target.value,
-          resultScope.value === currentScope.value ? result.value.samples : {},
-          rankingOptions.value
-        )
+      ? rankPicks(candidates.value, target.value, samples.value, rankingOptions.value)
       : []
   )
   const championNames = computed(() =>
@@ -151,14 +321,18 @@ export function useDraftAdvisor() {
     )
   )
   const playerNames = computed(() =>
-    Object.fromEntries(
-      [context.value?.allies ?? [], context.value?.enemies ?? []].flatMap((team) =>
-        team.map((p, i) => [p.puuid, game.streamerMode ? `#${i + 1}` : p.name])
-      )
-    )
+    blind.value
+      ? {}
+      : Object.fromEntries(
+          [context.value?.allies ?? [], context.value?.enemies ?? []].flatMap((team) =>
+            team.map((p, i) => [p.puuid, game.streamerMode ? `#${i + 1}` : p.name])
+          )
+        )
   )
-  const loadedPlayers = computed(
-    () => context.value?.enemies.filter((p) => histories.value[p.puuid]?.games > 0).length ?? 0
+  const loadedPlayers = computed(() =>
+    blind.value
+      ? 0
+      : (context.value?.enemies.filter((p) => histories.value[p.puuid]?.games > 0).length ?? 0)
   )
   const historyLoading = computed(() =>
     historyPlayers.value.some((p) => game.draftMatchHistoryLoadingState[p.puuid] === 'loading')
@@ -192,41 +366,117 @@ export function useDraftAdvisor() {
     if (context.value) game.retryDraftHistories()
   }
 
+  // The lanes' statistics: what an anonymous draft is judged by, and a neutral expectation for
+  // thin personal records in the others.
+  watch(
+    () =>
+      JSON.stringify([
+        context.value?.key,
+        population.value?.region,
+        population.value?.tier,
+        refresh.value
+      ]),
+    (_, __, onCleanup) => {
+      const controller = new AbortController()
+      metaFailed.value = false
+      if (!context.value) {
+        meta.value = null
+        return
+      }
+      const group = population.value
+      // Still waiting for the rank.
+      if (!group) return
+      // Another server or rank: what is on screen describes other people's games.
+      if (
+        meta.value &&
+        (meta.value.tier !== group.tier || ![group.region, 'global'].includes(meta.value.region))
+      )
+        meta.value = null
+      void loader
+        .loadMeta(controller.signal, group)
+        .then((value) => {
+          if (controller.signal.aborted) return
+          // A failed refresh keeps the statistics already on screen.
+          if (value) meta.value = value
+          metaFailed.value = !value
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) metaFailed.value = true
+        })
+      onCleanup(() => controller.abort())
+    },
+    { immediate: true }
+  )
+
   watch(
     () =>
       JSON.stringify([
         context.value?.key,
         role.value,
-        target.value?.champions.length
+        // Anonymous drafts need the tables for the bans too, before anyone has locked in.
+        blind.value || target.value?.champions.length
           ? candidates.value.map((p) => p.championId).sort((a, b) => a - b)
           : [],
+        population.value?.bracket,
         refresh.value
       ]),
     (_, __, onCleanup) => {
       const controller = new AbortController()
-      if (resultScope.value !== currentScope.value)
-        result.value = { patch: null, samples: {}, failed: [] }
+      if (resultScope.value !== currentScope.value) result.value = NO_MATCHUPS
       resultScope.value = currentScope.value
       failed.value = false
       loading.value = false
       const lane = role.value
       const ids = candidates.value.map((p) => p.championId)
-      if (!context.value || !lane || !ids.length || !target.value?.champions.length) {
-        result.value = { patch: null, samples: {}, failed: [] }
+      if (
+        !context.value ||
+        !lane ||
+        !ids.length ||
+        !(blind.value || target.value?.champions.length)
+      ) {
+        result.value = NO_MATCHUPS
         return
       }
       loading.value = true
+      const bracket = population.value?.bracket
+      // Still waiting for the rank that decides which tables fit.
+      if (!bracket) return
+      // A refresh reads every table again. Until each has arrived, the one already on screen
+      // stays (same patch and rank range only): advice must not fall apart and come back
+      // because of a routine reload.
+      const kept = result.value
+      const withKept = (next: DraftMatchups): DraftMatchups =>
+        kept.patch !== null && kept.patch === next.patch && kept.bracket === next.bracket
+          ? {
+              ...next,
+              pooledPatch: next.pooledPatch ?? kept.pooledPatch,
+              samples: {
+                ...Object.fromEntries(
+                  ids
+                    .filter((id) => Object.hasOwn(kept.samples, id))
+                    .map((id) => [id, kept.samples[id]])
+                ),
+                ...next.samples
+              }
+            }
+          : next
       const timer = setTimeout(async () => {
         try {
-          const data = await loader.load(lane, ids, controller.signal, (partial) => {
-            if (!controller.signal.aborted) result.value = partial
-          })
+          const data = await loader.load(
+            lane,
+            ids,
+            controller.signal,
+            (partial) => {
+              if (!controller.signal.aborted) result.value = withKept(partial)
+            },
+            bracket
+          )
           if (controller.signal.aborted) return
           result.value = data
           failed.value = data.failed.length > 0 || !data.patch
         } catch {
           if (!controller.signal.aborted) {
-            result.value = { patch: null, samples: {}, failed: ids }
+            result.value = { ...NO_MATCHUPS, bracket, failed: ids }
             failed.value = true
           }
         } finally {
@@ -261,6 +511,8 @@ export function useDraftAdvisor() {
     role,
     target,
     bans,
+    blindBans,
+    blindBansPending,
     picks,
     championNames,
     pickableIds,
@@ -271,6 +523,9 @@ export function useDraftAdvisor() {
     loading,
     failed,
     result,
+    meta,
+    metaFailed,
+    population,
     loadedPlayers,
     historyLoading,
     historyStatuses,

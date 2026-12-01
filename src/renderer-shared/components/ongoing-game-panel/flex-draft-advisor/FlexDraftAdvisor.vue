@@ -9,6 +9,8 @@
     :role="role"
     :histories="histories"
     :bans="bans"
+    :blind-bans="blindBans"
+    :blind-bans-pending="blindBansPending"
     :picks="picks"
     :champion-names="championNames"
     :pickable-ids="pickableIds"
@@ -17,8 +19,12 @@
     :history-loading="historyLoading"
     :history-statuses="historyStatuses"
     :history-scans="historyScans"
-    :failed="failed"
+    :failed="failed || metaFailed"
+    :meta-failed="metaFailed"
     :patch="result.patch"
+    :pooled-patch="result.pooledPatch"
+    :lane-statistics="meta"
+    :matchup-bracket="result.bracket"
     :loaded-players="loadedPlayers"
     @retry="retry"
     @retry-histories="retryHistories"
@@ -35,6 +41,8 @@ const {
   role,
   target,
   bans,
+  blindBans,
+  blindBansPending,
   picks,
   championNames,
   pickableIds,
@@ -45,6 +53,8 @@ const {
   loading,
   failed,
   result,
+  meta,
+  metaFailed,
   loadedPlayers,
   historyLoading,
   historyStatuses,

@@ -136,6 +136,7 @@ function overviewItem(
   requestedPosition?: ChampionDataPosition
 ): ChampionOverviewItem {
   const selectedPosition = findPosition(item.positions, requestedPosition)
+  const everyPosition = !requestedPosition || ['all', 'none'].includes(requestedPosition)
   return {
     championId: item.id,
     position: selectedPosition
@@ -148,7 +149,23 @@ function overviewItem(
             ? null
             : item.average_stats
         ),
-    counterChampionIds: selectedPosition?.counters.map((counter) => counter.champion_id) ?? []
+    counterChampionIds: selectedPosition?.counters.map((counter) => counter.champion_id) ?? [],
+    // [lolps] 不指定位置时附上每个位置各自的统计：一次请求就能知道各路的登场率和英雄的位置分布。
+    ...(everyPosition && item.positions?.length
+      ? {
+          positions: item.positions.flatMap((position) =>
+            OPGG_POSITION_TO_UNIFIED[position.name]
+              ? [
+                  {
+                    position: OPGG_POSITION_TO_UNIFIED[position.name],
+                    share: position.stats.role_rate ?? null,
+                    performance: positionPerformance(position)
+                  }
+                ]
+              : []
+          )
+        }
+      : {})
   }
 }
 

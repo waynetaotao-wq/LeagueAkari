@@ -1,5 +1,13 @@
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
-import type { OngoingGameDraftHistory } from '@shared/shards/ongoing-game'
+import {
+  ONGOING_GAME_BLIND_DRAFT_QUEUES,
+  ONGOING_GAME_DRAFT_HISTORY_QUEUES,
+  ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES,
+  ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES,
+  type OngoingGameDraftHistory,
+  type OngoingGameDraftQueueId,
+  isDraftHistoryGame
+} from '@shared/shards/ongoing-game'
 import { isAbortError } from '@shared/utils/queue-keeper'
 import { compareStructural, runInAction } from 'mobx'
 
@@ -7,7 +15,9 @@ import { ONGOING_GAME_MAIN_NAMESPACE, type OngoingGameMainContext } from './cont
 
 type DraftHistoryContext = {
   key: string
-  queueId: 700 | 710
+  queueId: OngoingGameDraftQueueId
+  /** Opponents are anonymous: only the local player's own history can be read. */
+  blind: boolean
   source: 'sgp' | 'lcu'
   ready: boolean
   players: string[]
@@ -39,45 +49,60 @@ export class OngoingGameDraftHistoryLoader {
       !leagueClient.state.isConnected ||
       state.draft ||
       stage.phase !== 'champ-select' ||
-      (stage.gameInfo.queueId !== 700 && stage.gameInfo.queueId !== 710) ||
+      !Object.hasOwn(ONGOING_GAME_DRAFT_HISTORY_QUEUES, stage.gameInfo.queueId) ||
       stage.gameInfo.gameMode !== 'CLASSIC' ||
       !session ||
       session.isSpectating ||
       session.isCustomGame ||
       session.myTeam.length !== 5 ||
-      session.theirTeam.length !== 5 ||
+      // An anonymous draft reads nobody on the other side, so their seats need not be listed.
+      (ONGOING_GAME_BLIND_DRAFT_QUEUES.includes(stage.gameInfo.queueId)
+        ? session.theirTeam.length > 5
+        : session.theirTeam.length !== 5) ||
       (session.queueId > 0 && session.queueId !== stage.gameInfo.queueId) ||
       (session.gameId > 0 && stage.gameInfo.gameId > 0 && session.gameId !== stage.gameInfo.gameId)
     )
       return null
 
-    const visible = [...session.myTeam, ...session.theirTeam].filter(
-      (member) =>
-        member.nameVisibilityType !== 'HIDDEN' &&
-        member.gameName?.trim() &&
-        member.puuid &&
-        !/^0+(?:-0+)*$/.test(member.puuid)
-    )
-    if (
-      !visible.some(
-        (member) => member.puuid === self && member.cellId === session.localPlayerCellId
+    const queueId = stage.gameInfo.queueId as OngoingGameDraftQueueId
+    const blind = ONGOING_GAME_BLIND_DRAFT_QUEUES.includes(queueId)
+    let players: string[]
+    if (blind) {
+      // Solo/duo and flex: the opponents are anonymous (and in solo/duo the teammates too).
+      // Only the local player's own history is read; no hidden identity is looked up.
+      if (!self || !session.myTeam.some((member) => member.cellId === session.localPlayerCellId))
+        return null
+      players = [self]
+    } else {
+      const visible = [...session.myTeam, ...session.theirTeam].filter(
+        (member) =>
+          member.nameVisibilityType !== 'HIDDEN' &&
+          member.gameName?.trim() &&
+          member.puuid &&
+          !/^0+(?:-0+)*$/.test(member.puuid)
       )
-    )
-      return null
-    const publicIds = visible
-      .map((member) => member.puuid)
-      .filter((puuid, _, all) => all.indexOf(puuid) === all.lastIndexOf(puuid))
-    if (!publicIds.includes(self!)) return null
-    const players = [
-      self!,
-      ...session.theirTeam.map((member) => member.puuid),
-      ...session.myTeam.filter((member) => member.puuid !== self).map((member) => member.puuid)
-    ].filter((puuid) => publicIds.includes(puuid))
+      if (
+        !visible.some(
+          (member) => member.puuid === self && member.cellId === session.localPlayerCellId
+        )
+      )
+        return null
+      const publicIds = visible
+        .map((member) => member.puuid)
+        .filter((puuid, _, all) => all.indexOf(puuid) === all.lastIndexOf(puuid))
+      if (!publicIds.includes(self!)) return null
+      players = [
+        self!,
+        ...session.theirTeam.map((member) => member.puuid),
+        ...session.myTeam.filter((member) => member.puuid !== self).map((member) => member.puuid)
+      ].filter((puuid) => publicIds.includes(puuid))
+    }
     const source = state.apiShouldUse
     const auth = leagueClient.state.auth
     return {
-      key: `${auth?.region}:${auth?.rsoPlatformId}:${self}:${stage.gameInfo.queueId}:${session.id || session.gameId}:${source}`,
-      queueId: stage.gameInfo.queueId,
+      key: `${auth?.region}:${auth?.rsoPlatformId}:${self}:${queueId}:${session.id || session.gameId}:${source}`,
+      queueId,
+      blind,
       source,
       ready: source !== 'sgp' || sgp.state.isTokenReady,
       players
@@ -155,7 +180,19 @@ export class OngoingGameDraftHistoryLoader {
     const previous = context.source === 'lcu' ? state.draftMatchHistory[puuid] : undefined
     const data: LcuOrSgpGameSummary[] = [...(previous?.data ?? [])]
     const seen = new Set(data.map((row) => row.gameId))
-    const scanLimit = context.source === 'sgp' ? 50 : 200
+    // [lolps] Which queues are evidence in this mode (the mode itself first), see the shared table.
+    const evidence = ONGOING_GAME_DRAFT_HISTORY_QUEUES[context.queueId]
+    const otherQueues = Object.keys(evidence)
+      .map(Number)
+      .filter((queueId) => queueId !== context.queueId)
+    // SGP is asked queue by queue. In the anonymous queues the other ranked queue always belongs
+    // to the pool; in a team mode solo queue is added below only when the mode itself is thin.
+    const sgpRequests = [
+      { queueId: context.queueId as number, count: 50 },
+      ...(context.blind ? otherQueues.map((queueId) => ({ queueId, count: 50 })) : [])
+    ]
+    let scanLimit =
+      context.source === 'sgp' ? sgpRequests.reduce((sum, request) => sum + request.count, 0) : 200
     let scannedCount = previous?.scannedCount ?? 0
     const deadline = AbortSignal.timeout(30_000)
     this._setStatus(puuid, 'loading')
@@ -166,22 +203,24 @@ export class OngoingGameDraftHistoryLoader {
       this._setStatus(puuid, 'error')
     }, 30_000)
     try {
-      for (let start = scannedCount; start < scanLimit; start += 20) {
+      for (let start = scannedCount, step = 0; start < scanLimit; start += 20, step++) {
         if (!isCurrent()) return
-        const pageSize = context.source === 'sgp' ? 50 : 20
+        const sgpRequest = context.source === 'sgp' ? sgpRequests[step] : undefined
+        if (context.source === 'sgp' && !sgpRequest) break
+        const pageSize = sgpRequest?.count ?? 20
         const rows = await queueKeeper.add(
           'match-history',
           `draft-history:${++this._sequence}`,
           async ({ signal }) => {
             const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
             combinedSignal.throwIfAborted()
-            if (context.source === 'sgp') {
+            if (sgpRequest) {
               const response = await sgp.api.matchHistoryQuery.getMatchHistorySummaryByPlayerPuuid(
                 puuid,
                 {
                   startIndex: 0,
-                  count: 50,
-                  tag: `q_${context.queueId}`,
+                  count: sgpRequest.count,
+                  tag: `q_${sgpRequest.queueId}`,
                   signal: combinedSignal
                 }
               )
@@ -215,7 +254,26 @@ export class OngoingGameDraftHistoryLoader {
           const game = row.source === 'sgp' ? row.data.json : row.data
           // Preserve repeated evidence across pages so the renderer can reject conflicts,
           // merge compatible positions, and then select its latest 50 valid unique games.
-          if (game.queueId === context.queueId) data.push(row)
+          // An SGP answer is kept only for the queue it was asked for.
+          if (
+            sgpRequest ? game.queueId === sgpRequest.queueId : Object.hasOwn(evidence, game.queueId)
+          )
+            data.push(row)
+        }
+        // [lolps] A team mode is thinly played. When a player has few games of the mode itself
+        // that can count (old games and remakes cannot), their recent solo queue games are read
+        // as well; they count for less (see the shared queue table).
+        if (sgpRequest && !context.blind && step === 0) {
+          const now = Date.now()
+          const usable = rows.filter((row) => {
+            const game = row.source === 'sgp' ? row.data.json : row.data
+            return game.queueId === context.queueId && isDraftHistoryGame(game, now)
+          }).length
+          if (usable < ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES)
+            for (const queueId of otherQueues) {
+              sgpRequests.push({ queueId, count: ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES })
+              scanLimit += ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES
+            }
         }
         const result: OngoingGameDraftHistory = {
           source: context.source,
@@ -231,7 +289,7 @@ export class OngoingGameDraftHistoryLoader {
         // Queue matches may still be remakes/invalid samples. The renderer selects its latest
         // 50 valid games; keep scanning LCU within the 200-record budget instead of stopping at
         // 50 raw queue matches. No per-game details/timelines are needed.
-        if (context.source === 'sgp' || rows.length < pageSize || !hasFresh) break
+        if (sgpRequest ? step >= sgpRequests.length - 1 : rows.length < pageSize || !hasFresh) break
       }
       if (isCurrent()) this._setStatus(puuid, 'loaded')
     } catch (error) {

@@ -7,11 +7,20 @@
           <strong>{{ t('ongoingGame.flexDraft.title', { mode: modeName }) }}</strong>
           <div class="draft-muted">
             {{
-              t('ongoingGame.flexDraft.samples', {
-                players: loadedPlayers,
-                visible: context.enemies.length,
-                mode: modeName
-              })
+              isBlind
+                ? t(
+                    ownGames
+                      ? 'ongoingGame.flexDraft.blindSamples'
+                      : selfHistoryStatus === 'empty'
+                        ? 'ongoingGame.flexDraft.blindSamplesNone'
+                        : 'ongoingGame.flexDraft.blindSamplesEmpty',
+                    { count: ownGames }
+                  )
+                : t('ongoingGame.flexDraft.samples', {
+                    players: loadedPlayers,
+                    visible: context.enemies.length,
+                    mode: modeName
+                  })
             }}
           </div>
         </div>
@@ -42,8 +51,15 @@
           :options="opponentOptions"
           size="small"
           clearable
-          :placeholder="targetLabel"
-          :aria-label="t('ongoingGame.flexDraft.chooseOpponent')"
+          :placeholder="isBlind ? t('ongoingGame.flexDraft.chooseOpponentChampion') : targetLabel"
+          :disabled="isBlind && !opponentOptions.length"
+          :aria-label="
+            t(
+              isBlind
+                ? 'ongoingGame.flexDraft.chooseOpponentChampion'
+                : 'ongoingGame.flexDraft.chooseOpponent'
+            )
+          "
           @update:value="emit('update:selectedOpponent', $event)"
         />
         <NButton size="small" secondary :aria-expanded="expanded" @click="expanded = !expanded">
@@ -56,12 +72,60 @@
       <div class="draft-section">
         <div class="draft-section-title">
           <span class="draft-dot draft-dot-ban" />{{ t('ongoingGame.flexDraft.bans')
-          }}<span v-if="context.banState === 'active'" class="draft-muted">
-            {{ t('ongoingGame.flexDraft.banRemaining', { count: context.banBudget }) }} ·
-            {{ t('ongoingGame.flexDraft.banBasis') }}
+          }}<span
+            v-if="context.banState === 'active' && (!isBlind || blindBans.length)"
+            class="draft-muted"
+          >
+            <template v-if="isBlind">{{
+              t(
+                blindBans.slice(0, 3).some((ban) => ban.reason === 'lane')
+                  ? 'ongoingGame.flexDraft.blindBanBasis'
+                  : 'ongoingGame.flexDraft.blindBanBasisStrength'
+              )
+            }}</template>
+            <template v-else>
+              {{ t('ongoingGame.flexDraft.banRemaining', { count: context.banBudget }) }} ·
+              {{ t('ongoingGame.flexDraft.banBasis') }}
+            </template>
           </span>
         </div>
-        <div v-if="bans.length" class="draft-cards">
+        <div v-if="isBlind && blindBans.length" class="draft-cards">
+          <div
+            v-for="(ban, index) in blindBans.slice(0, 3)"
+            :key="ban.championId"
+            class="draft-card"
+          >
+            <ChampionIcon :champion-id="ban.championId" class="draft-champion" />
+            <div class="draft-card-copy">
+              <strong>{{ index + 1 }}. {{ championName(ban.championId) }}</strong>
+              <template v-if="ban.reason === 'lane'">
+                <span class="draft-negative">{{ laneBanReason(ban) }}</span>
+                <span v-if="expanded && ban.answer && !shownChampion" class="draft-muted">{{
+                  t('ongoingGame.flexDraft.blindBan.answer', {
+                    champion: championName(ban.answer.championId),
+                    rate: decimal(ban.answer.winRate),
+                    count: ban.answer.games
+                  })
+                }}</span>
+              </template>
+              <span v-else>{{
+                t('ongoingGame.flexDraft.blindBan.strength', {
+                  rate: ban.winRate === null ? '—' : decimal(ban.winRate)
+                })
+              }}</span>
+              <span class="draft-muted">{{
+                t('ongoingGame.flexDraft.blindBan.lane', {
+                  role: t(`ongoingGame.flexDraft.roles.${ban.role}`),
+                  share: decimal(ban.laneShare)
+                })
+              }}</span>
+              <span v-if="expanded && ban.banRate !== null" class="draft-muted">{{
+                t('ongoingGame.flexDraft.blindBan.banRate', { rate: decimal(ban.banRate) })
+              }}</span>
+            </div>
+          </div>
+        </div>
+        <div v-else-if="!isBlind && bans.length" class="draft-cards">
           <div v-for="(ban, index) in bans" :key="ban.championId" class="draft-card">
             <ChampionIcon :champion-id="ban.championId" class="draft-champion" />
             <div class="draft-card-copy">
@@ -100,18 +164,7 @@
           </div>
         </div>
         <div v-else class="draft-empty">
-          {{
-            t(
-              context.banState === 'finished'
-                ? 'ongoingGame.flexDraft.banFinished'
-                : context.banState === 'waiting'
-                  ? 'ongoingGame.flexDraft.banWaiting'
-                  : historyLoading
-                    ? 'ongoingGame.flexDraft.historyLoading'
-                    : 'ongoingGame.flexDraft.noBans',
-              { mode: modeName }
-            )
-          }}
+          {{ t(banEmptyText, { mode: modeName }) }}
         </div>
       </div>
       <div class="draft-section">
@@ -134,7 +187,7 @@
             <ChampionIcon :champion-id="pick.championId" class="draft-champion" />
             <div class="draft-card-copy">
               <strong
-                >{{ pick.score !== null ? `${index + 1}. ` : ''
+                >{{ pick.score !== null ? `${rankOf(index)}. ` : ''
                 }}{{ championName(pick.championId) }}</strong
               >
               <span
@@ -145,38 +198,43 @@
                       ? 'draft-negative'
                       : 'draft-muted'
                 "
+                >{{ outlookLabel(pick) }}</span
+              >
+              <span
+                v-if="pick.coverage > 0 && (expanded || pick.coverage < 0.9)"
+                class="draft-muted"
                 >{{
-                  t(
-                    pick.score !== null
-                      ? `ongoingGame.flexDraft.outlook.${pick.outlook}`
-                      : loading
-                        ? 'ongoingGame.flexDraft.loading'
-                        : 'ongoingGame.flexDraft.insufficient'
-                  )
+                  t('ongoingGame.flexDraft.coverage', {
+                    rate: Math.floor(Math.min(1, pick.coverage + Number.EPSILON * 32) * 1000) / 10
+                  })
                 }}</span
               >
-              <span v-if="pick.coverage > 0" class="draft-muted">{{
-                t('ongoingGame.flexDraft.coverage', {
-                  rate: Math.floor(Math.min(1, pick.coverage + Number.EPSILON * 32) * 1000) / 10
-                })
-              }}</span>
               <span class="draft-muted">{{
                 t(
-                  pick.games
-                    ? 'ongoingGame.flexDraft.familiarGames'
-                    : 'ongoingGame.flexDraft.noRoleHistory',
-                  { count: pick.games, mode: modeName }
+                  pick.suggested
+                    ? 'ongoingGame.flexDraft.suggestedPick'
+                    : pick.games
+                      ? 'ongoingGame.flexDraft.familiarGames'
+                      : 'ongoingGame.flexDraft.noRoleHistory',
+                  { count: pick.games, mode: historyLabel(context.self.puuid) }
                 )
               }}</span>
-              <span v-if="pick.worst && pick.score !== null" class="draft-caution">{{
-                t('ongoingGame.flexDraft.watchOut', {
-                  champion: championName(pick.worst.championId)
-                })
-              }}</span>
+              <!-- Not for the settled lane opponent: the line above already gives that matchup. -->
+              <span
+                v-if="
+                  pick.worst && pick.score !== null && pick.worst.championId !== settledOpponent
+                "
+                class="draft-caution"
+                >{{
+                  t('ongoingGame.flexDraft.watchOut', {
+                    champion: championName(pick.worst.championId)
+                  })
+                }}</span
+              >
               <span
                 v-for="signal in expanded
                   ? pick.composition.signals
-                  : pick.composition.signals.slice(0, 1)"
+                  : pick.composition.signals.filter((item) => item !== 'limited-data').slice(0, 1)"
                 :key="signal"
                 class="draft-caution"
               >
@@ -214,7 +272,9 @@
     <div class="draft-footer">
       <span v-if="!role">{{ t('ongoingGame.flexDraft.chooseRoleHint') }}</span>
       <span v-else-if="target.source === 'unresolved'">{{
-        t('ongoingGame.flexDraft.chooseOpponentHint')
+        isBlind
+          ? t(metaFailed ? 'ongoingGame.flexDraft.metaFailed' : 'ongoingGame.flexDraft.metaLoading')
+          : t('ongoingGame.flexDraft.chooseOpponentHint')
       }}</span>
       <span v-else
         >{{ t('ongoingGame.flexDraft.target', { target: targetLabel })
@@ -222,7 +282,15 @@
           · {{ t('ongoingGame.flexDraft.unknownRole') }}</span
         ></span
       >
-      <span v-if="patch">{{ t('ongoingGame.flexDraft.source', { patch, mode: modeName }) }}</span>
+      <span v-if="isBlind ? laneSource : patch"
+        >{{
+          isBlind
+            ? t('ongoingGame.flexDraft.blindSource', laneSource!)
+            : t('ongoingGame.flexDraft.source', { patch, mode: modeName, bracket: bracketName })
+        }}<span v-if="pooledPatch">
+          · {{ t('ongoingGame.flexDraft.pooledSource', { patch: pooledPatch }) }}</span
+        ></span
+      >
       <span v-if="loading">{{
         t(patch ? 'ongoingGame.flexDraft.updating' : 'ongoingGame.flexDraft.loading')
       }}</span>
@@ -254,7 +322,13 @@
           >{{ t('ongoingGame.flexDraft.autoPool') }}</NButton
         >
       </div>
-      <div class="draft-muted">{{ t('ongoingGame.flexDraft.method', { mode: modeName }) }}</div>
+      <div class="draft-muted">
+        {{
+          t(isBlind ? 'ongoingGame.flexDraft.blindMethod' : 'ongoingGame.flexDraft.method', {
+            mode: modeName
+          })
+        }}
+      </div>
       <div v-for="group in historyGroups" :key="group.side" class="draft-history-group">
         <strong>{{ t(`ongoingGame.flexDraft.historyTeams.${group.side}`) }}</strong>
         <div class="draft-history-players">
@@ -272,9 +346,12 @@
             {{
               t('ongoingGame.flexDraft.familiarGames', {
                 count: histories[player.puuid]?.games ?? 0,
-                mode: modeName
+                mode: historyLabel(player.puuid)
               })
             }}
+            <span v-if="queueBreakdown(player.puuid)" class="draft-muted">
+              · {{ queueBreakdown(player.puuid) }}</span
+            >
             <span v-if="historyScans[player.puuid]" class="draft-muted">
               ·
               {{
@@ -299,11 +376,11 @@
         <span class="draft-muted">{{
           t('ongoingGame.flexDraft.tableScope', {
             shown: visibleMatchups.length,
-            count: target.champions.length
+            count: tableMatchups.length
           })
         }}</span>
         <NButton
-          v-if="target.champions.length > 12"
+          v-if="tableMatchups.length > 12"
           text
           type="primary"
           size="small"
@@ -323,12 +400,23 @@
         <table class="draft-table">
           <caption>
             {{
-              t('ongoingGame.flexDraft.tableCaption')
+              t(
+                isBlind
+                  ? 'ongoingGame.flexDraft.blindTableCaption'
+                  : 'ongoingGame.flexDraft.tableCaption',
+                { bracket: bracketName }
+              )
             }}
           </caption>
           <thead>
             <tr>
-              <th>{{ t('ongoingGame.flexDraft.matchup') }}</th>
+              <th>
+                {{
+                  t(
+                    isBlind ? 'ongoingGame.flexDraft.blindMatchup' : 'ongoingGame.flexDraft.matchup'
+                  )
+                }}
+              </th>
               <th v-for="pick in picks" :key="pick.championId">
                 {{ championName(pick.championId) }}
               </th>
@@ -357,6 +445,7 @@ import { TranslationComponent, useTranslation } from 'i18next-vue'
 import { NButton, NSelect, useThemeVars } from 'naive-ui'
 import { computed, ref, watch } from 'vue'
 
+import { type BlindBanAdvice, championOpponent } from './blind-model'
 import {
   DRAFT_ROLES,
   MAX_CANDIDATES,
@@ -375,6 +464,18 @@ const props = defineProps<{
   role: DraftRole | null
   histories: Record<string, PlayerHistory>
   bans: BanAdvice[]
+  /** Anonymous drafts (solo/duo, flex): what to ban without knowing who the opponents are. */
+  blindBans: BlindBanAdvice[]
+  /** The record and tables the ban advice rests on are still arriving. */
+  blindBansPending: boolean
+  /** The lanes' statistics could not be read. */
+  metaFailed: boolean
+  /** The older patch thin matchup tables were filled in from, if any. */
+  pooledPatch: string | null
+  /** Whose games the lanes' statistics are: the source's region name, rank and patch. */
+  laneStatistics: { region: string; tier: string; patch: string } | null
+  /** The worldwide rank range the matchup tables were read for. */
+  matchupBracket: string | null
   picks: PickAdvice[]
   championNames: Record<number, string>
   pickableIds: number[]
@@ -398,14 +499,60 @@ const emit = defineEmits<{
   retryHistories: []
 }>()
 const { t } = useTranslation()
+const MODE_KEYS: Record<DraftContext['queueId'], string> = {
+  700: 'clash',
+  710: 'premadeFive',
+  420: 'solo',
+  440: 'flex'
+}
+const isBlind = computed(() => props.context.mode === 'blind')
 const modeName = computed(() =>
-  t(`ongoingGame.flexDraft.modes.${props.context.queueId === 700 ? 'clash' : 'premadeFive'}`)
+  t(`ongoingGame.flexDraft.modes.${MODE_KEYS[props.context.queueId]}`)
+)
+/**
+ * Whose games a player's "N games" count is: ranked play in the anonymous queues; otherwise the
+ * mode itself, said together with solo queue when solo queue games were needed to fill it in.
+ */
+function historyLabel(puuid: string) {
+  if (isBlind.value) return t('ongoingGame.flexDraft.modes.ranked')
+  return props.histories[puuid]?.gamesByQueue?.[420]
+    ? t('ongoingGame.flexDraft.modes.withSolo', { mode: modeName.value })
+    : modeName.value
+}
+const ownGames = computed(() => props.histories[props.context.self.puuid]?.games ?? 0)
+/** "NA Gold" / "Worldwide Gold": whose games the lanes' statistics describe. */
+const laneSource = computed(() => {
+  const statistics = props.laneStatistics
+  if (!statistics) return null
+  return {
+    patch: statistics.patch,
+    region:
+      statistics.region === 'global'
+        ? t('ongoingGame.flexDraft.population.global')
+        : statistics.region.toUpperCase(),
+    tier: ['all', 'master_plus'].includes(statistics.tier)
+      ? t(`ongoingGame.flexDraft.population.${statistics.tier}`)
+      : t(`shortTiers.${statistics.tier.toUpperCase()}`, { ns: 'common' })
+  }
+})
+const bracketName = computed(() =>
+  props.matchupBracket ? t(`ongoingGame.flexDraft.brackets.${props.matchupBracket}`) : ''
 )
 const themeVars = useThemeVars()
 const expanded = ref(false)
 const showAllMatchups = ref(false)
+/**
+ * The rows of the detail table. An anonymous draft spreads what is still open over a whole
+ * lane's picks; once the lane opponent is on the table those are dozens of rows of a fraction
+ * of a percent each, which are counted but not worth a line.
+ */
+const tableMatchups = computed(() =>
+  isBlind.value
+    ? props.target.champions.filter((row) => row.weight >= 0.005)
+    : props.target.champions
+)
 const visibleMatchups = computed(() =>
-  showAllMatchups.value ? props.target.champions : props.target.champions.slice(0, 12)
+  showAllMatchups.value ? tableMatchups.value : tableMatchups.value.slice(0, 12)
 )
 watch(
   [
@@ -416,12 +563,66 @@ watch(
       props.target.players
         .map(({ player }) => player.puuid)
         .sort()
-        .join(',')
+        .join(','),
+    () => props.target.source
   ],
   () => (showAllMatchups.value = false)
 )
 const percent = (value: number) => Math.round(value * 100)
+/** One decimal: lane shares of a few percent and win rates near 50% need it to tell apart. */
+const decimal = (value: number) => (value * 100).toFixed(1)
 const championName = (id: number) => props.championNames[id] ?? `#${id}`
+/** Why a champion is bad for the player: named by the champion being shown when there is one. */
+const shownChampion = computed(() => props.context.self.hoverChampionId > 0)
+function laneBanReason(ban: BlindBanAdvice) {
+  if (shownChampion.value && ban.answer)
+    // One line either way; the details add how many games the number rests on.
+    return t(
+      expanded.value
+        ? 'ongoingGame.flexDraft.blindBan.answer'
+        : 'ongoingGame.flexDraft.blindBan.shown',
+      {
+        champion: championName(ban.answer.championId),
+        rate: decimal(ban.answer.winRate),
+        count: ban.answer.games
+      }
+    )
+  return ban.usualWinRate === null
+    ? ''
+    : t('ongoingGame.flexDraft.blindBan.usual', { rate: decimal(ban.usualWinRate) })
+}
+const banEmptyText = computed(() => {
+  const state = props.context.banState
+  if (isBlind.value)
+    return state === 'finished'
+      ? 'ongoingGame.flexDraft.blindBanFinished'
+      : state === 'waiting'
+        ? 'ongoingGame.flexDraft.blindBanWaiting'
+        : props.blindBansPending
+          ? 'ongoingGame.flexDraft.blindBanLoading'
+          : props.laneStatistics
+            ? 'ongoingGame.flexDraft.blindNoBans'
+            : props.metaFailed
+              ? 'ongoingGame.flexDraft.metaFailed'
+              : 'ongoingGame.flexDraft.metaLoading'
+  return state === 'finished'
+    ? 'ongoingGame.flexDraft.banFinished'
+    : state === 'waiting'
+      ? 'ongoingGame.flexDraft.banWaiting'
+      : props.historyLoading
+        ? 'ongoingGame.flexDraft.historyLoading'
+        : 'ongoingGame.flexDraft.noBans'
+})
+/** What a pool is made of, when more than the mode's own games went into it. */
+function queueBreakdown(puuid: string) {
+  const counts = props.histories[puuid]?.gamesByQueue ?? {}
+  if (isBlind.value)
+    return [
+      t('ongoingGame.flexDraft.blindQueueSolo', { count: counts[420] ?? 0 }),
+      t('ongoingGame.flexDraft.blindQueueFlex', { count: counts[440] ?? 0 })
+    ].join(' · ')
+  return counts[420] ? t('ongoingGame.flexDraft.supplementGames', { count: counts[420] }) : ''
+}
 const hasHistoryErrors = computed(() => Object.values(props.historyStatuses).includes('error'))
 const selfHistoryStatus = computed(
   () => props.historyStatuses[props.context.self.puuid] ?? 'pending'
@@ -429,13 +630,19 @@ const selfHistoryStatus = computed(
 const selfHistoryUnavailable = computed(() =>
   ['loading', 'waiting', 'pending', 'error'].includes(selfHistoryStatus.value)
 )
-const historyGroups = computed(() => [
-  { side: 'allies', players: props.context.allies },
-  { side: 'enemies', players: props.context.enemies }
-])
+const historyGroups = computed(() =>
+  // An anonymous draft reads nobody's history but the local player's.
+  isBlind.value
+    ? [{ side: 'self', players: [props.context.self] }]
+    : [
+        { side: 'allies', players: props.context.allies },
+        { side: 'enemies', players: props.context.enemies }
+      ]
+)
 const noFavorablePick = computed(
   () =>
     !props.loading &&
+    (!isBlind.value || ['locked', 'manual'].includes(props.target.source)) &&
     !props.context.self.lockedChampionId &&
     props.picks.length > 0 &&
     props.picks.every((p) => p.score !== null && p.outlook !== 'favorable')
@@ -448,12 +655,21 @@ const roleOptions = computed(() =>
   DRAFT_ROLES.map((value) => ({ label: t(`ongoingGame.flexDraft.roles.${value}`), value }))
 )
 const opponentOptions = computed(() =>
-  props.context.enemies.map((p) => ({ label: props.playerNames[p.puuid], value: p.puuid }))
+  isBlind.value
+    ? // Nobody is identified: the user can only say which locked champion is in their lane.
+      props.context.enemies
+        .filter((slot) => slot.lockedChampionId > 0)
+        .map((slot) => ({
+          label: championName(slot.lockedChampionId),
+          value: championOpponent(slot.lockedChampionId)
+        }))
+    : props.context.enemies.map((p) => ({ label: props.playerNames[p.puuid], value: p.puuid }))
 )
 const selectedPool = computed(() =>
   props.context.self.lockedChampionId
     ? [props.context.self.lockedChampionId]
-    : (props.comfortable ?? props.picks.map((p) => p.championId))
+    : // Champions suggested from the lane's statistics are not the player's own pool.
+      (props.comfortable ?? props.picks.filter((p) => !p.suggested).map((p) => p.championId))
 )
 const championOptions = computed(() =>
   [...new Set([...props.pickableIds, ...selectedPool.value])]
@@ -467,6 +683,22 @@ const championOptions = computed(() =>
     .sort((a, b) => a.label.localeCompare(b.label))
 )
 const targetLabel = computed(() => {
+  if (isBlind.value) {
+    const lockedIds = new Set(props.context.enemies.map((slot) => slot.lockedChampionId))
+    // The likely lane opponents among the champions the other side has locked in.
+    const likely = props.target.champions.filter((row) => lockedIds.has(row.championId))
+    const named = likely.filter((row) => row.weight >= 0.1).slice(0, 2)
+    // Locked champions that hardly belong in this lane leave it as open as before.
+    const source = props.target.source === 'mixed' && !named.length ? 'lane' : props.target.source
+    return t(`ongoingGame.flexDraft.blindTargetSources.${source}`, {
+      champion: likely.length ? championName(likely[0].championId) : '',
+      rate: likely.length ? percent(likely[0].weight) : 0,
+      champions: named
+        .map((row) => `${championName(row.championId)} ${percent(row.weight)}%`)
+        .join(' / '),
+      role: props.role ? t(`ongoingGame.flexDraft.roles.${props.role}`) : ''
+    })
+  }
   const player = props.target.players.length === 1 ? props.target.players[0].player : null
   return player
     ? t(`ongoingGame.flexDraft.targetSources.${props.target.source}`, {
@@ -474,6 +706,41 @@ const targetLabel = computed(() => {
       })
     : t(`ongoingGame.flexDraft.targetSources.${props.target.source}`)
 })
+/**
+ * The champion the other side has locked into the local player's lane, once that is settled:
+ * from then on a card can say the matchup's own numbers instead of a general leaning.
+ */
+const settledOpponent = computed(() => {
+  const top = props.target.champions[0]
+  return top &&
+    top.weight >= 0.9 &&
+    props.context.enemies.some((slot) => slot.lockedChampionId === top.championId)
+    ? top.championId
+    : 0
+})
+/** The place of a card among the ranked ones: unranked cards carry no number and use none. */
+function rankOf(index: number) {
+  return props.picks.slice(0, index + 1).filter((pick) => pick.score !== null).length
+}
+function outlookLabel(pick: PickAdvice) {
+  if (pick.score === null)
+    return t(
+      // In an anonymous draft nothing can be ranked before the lanes' statistics are in.
+      props.loading || (isBlind.value && !props.laneStatistics && !props.metaFailed)
+        ? 'ongoingGame.flexDraft.loading'
+        : 'ongoingGame.flexDraft.insufficient'
+    )
+  const row = settledOpponent.value
+    ? pick.rows.find((item) => item.championId === settledOpponent.value)
+    : undefined
+  if (row && row.winRate !== null && row.games)
+    return t('ongoingGame.flexDraft.versus', {
+      champion: championName(row.championId),
+      rate: (row.winRate * 100).toFixed(1),
+      count: row.games
+    })
+  return t(`ongoingGame.flexDraft.outlook.${pick.outlook}`)
+}
 function pairLabel(pick: PickAdvice, id: number) {
   const row = pick.rows.find((row) => row.championId === id)
   if (row?.winRate === null || row?.winRate === undefined)
