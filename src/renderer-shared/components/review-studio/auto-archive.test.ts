@@ -55,6 +55,7 @@ function setup(gameIds: number[]) {
       historyCount: 20,
       maxGames: 5,
       skipped: new Set(),
+      failures: new Map(),
       // 每个测试用自己的缓存，避免互相借到对局。
       loader: createReviewDataLoader(api, undefined, new ReviewMatchCache()),
       ...options
@@ -182,6 +183,77 @@ describe('runReviewAutoArchive', () => {
     expect(await archivedIds()).toEqual([3])
     await expect(run({ skipped })).resolves.toMatchObject({ archived: 2, failed: 0 })
     expect(await archivedIds()).toEqual([3, 2, 1])
+  })
+
+  it('gives up on a game after three failed reads in a row so the games behind it get archived', async () => {
+    const { run, api, archivedIds } = setup([1, 2, 3])
+    // 最新的一局每次都读不出来，服务器一直报错。
+    const original = api.details.getMockImplementation()!
+    api.details.mockImplementation(async (target: unknown, gameId: number) => {
+      if (gameId === 3) throw Object.assign(new Error('broken'), { response: { status: 500 } })
+      return original(target, gameId)
+    })
+    const skipped = new Set<number>()
+    const failures = new Map<number, number>()
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(run({ skipped, failures })).resolves.toEqual({
+        scanned: 3,
+        archived: 0,
+        failed: 1,
+        remaining: 2
+      })
+    }
+    expect(skipped.size).toBe(0)
+    expect(await archivedIds()).toEqual([])
+
+    // 第三次还是读不出来：本次启动里不再试它，排在后面的对局照常存档。
+    await expect(run({ skipped, failures })).resolves.toEqual({
+      scanned: 3,
+      archived: 2,
+      failed: 1,
+      remaining: 0
+    })
+    expect([...skipped]).toEqual([3])
+    expect(await archivedIds()).toEqual([2, 1])
+
+    api.details.mockClear()
+    await expect(run({ skipped, failures })).resolves.toMatchObject({ archived: 0, failed: 0 })
+    expect(api.details).not.toHaveBeenCalled()
+  })
+
+  it('reads a game whose numbers cannot be kept only once, also beyond the per-run limit', async () => {
+    const { run, api, storage } = setup([1, 2, 3, 4, 5, 6, 7])
+    // 这些对局的单局数字里有一个存不下来的值，存档后等于没有单局数字。不用缓存，每次读取都会请求。
+    const loader = createReviewDataLoader(api, undefined, new ReviewMatchCache(0))
+    const loadMatch: typeof loader.loadMatch = async (...args) => {
+      const result = await loader.loadMatch(...args)
+      if (result.ok) result.match.digest!.metrics.csPerMinute = Number.NaN
+      return result
+    }
+    const skipped = new Set<number>()
+
+    await expect(run({ skipped, loader: { loadMatch } })).resolves.toMatchObject({
+      archived: 5,
+      remaining: 2
+    })
+    await expect(run({ skipped, loader: { loadMatch } })).resolves.toMatchObject({
+      archived: 2,
+      remaining: 0
+    })
+    const records = await readReviewArchive(storage, scope)
+    expect(records.map((record) => record.match.meta.gameId)).toEqual([7, 6, 5, 4, 3, 2, 1])
+    expect(records.every((record) => record.match.digest === null)).toBe(true)
+
+    // 之后再看战绩，这些对局不会被重新下载，也就不会引出下一轮。
+    api.details.mockClear()
+    await expect(run({ skipped, loader: { loadMatch } })).resolves.toEqual({
+      scanned: 7,
+      archived: 0,
+      failed: 0,
+      remaining: 0
+    })
+    expect(api.details).not.toHaveBeenCalled()
   })
 
   it('fails without touching the archive when history cannot be read', async () => {

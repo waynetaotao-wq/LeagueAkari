@@ -1,11 +1,13 @@
 import {
   AI_COACH_ANTHROPIC_BASE_URL,
+  AI_COACH_REDIRECT_MESSAGE,
   type AiCoachChatRequest,
   type AiCoachChatResult,
   type AiCoachProvider
 } from '@shared/shards/ai-coach'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { executeAnthropicChat } from './anthropic-executor'
 import { AiCoachChatController } from './chat-controller'
 import {
   AI_COACH_CONNECT_TIMEOUT_MS,
@@ -15,10 +17,14 @@ import {
   type AiCoachExecutor,
   type AiCoachFetch
 } from './context'
+import type { AiCoachCredentialLoader } from './credential-loader'
+import { executeOpenAiCompatibleChat } from './openai-compatible-executor'
 import { AiCoachSettings } from './state'
+import { startTestServer } from './test-server'
 
 const KEY = 'sk-test-0123456789abcdef'
 const DOCUMENT = '这是对局资料：中路，十五分钟补刀一百二。'
+const cleanups: Array<() => unknown> = []
 
 const request = (values: Partial<AiCoachChatRequest> = {}): AiCoachChatRequest => ({
   requestId: 'review-1',
@@ -57,6 +63,8 @@ function createHarness(
   options: {
     executors?: Partial<Record<AiCoachProvider, AiCoachExecutor>>
     keys?: Partial<Record<AiCoachProvider, string>>
+    /** Replaces parts of the key store, which by default holds `keys` for whatever address is set. */
+    keyStore?: Partial<Pick<AiCoachCredentialLoader, 'get' | 'has' | 'looksLikeKey'>>
     fetch?: AiCoachFetch
   } = {}
 ) {
@@ -68,7 +76,12 @@ function createHarness(
   const fetch = vi.fn<AiCoachFetch>(options.fetch ?? (async () => new Response('')))
   const controller = new AiCoachChatController(
     { settings, logger: logger as never },
-    { get: (provider) => keys[provider] ?? null },
+    {
+      get: (provider) => keys[provider] ?? null,
+      has: (provider) => provider in keys,
+      looksLikeKey: () => false,
+      ...options.keyStore
+    },
     { anthropic, 'openai-compatible': openai, ...options.executors },
     fetch
   )
@@ -83,8 +96,9 @@ beforeEach(() => {
   vi.useFakeTimers()
 })
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers()
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
 describe('AiCoachChatController', () => {
@@ -139,6 +153,96 @@ describe('AiCoachChatController', () => {
       })
       expect(anthropic).not.toHaveBeenCalled()
       expect(openai).not.toHaveBeenCalled()
+    })
+
+    it('sends nothing when the saved key was entered for another address', async () => {
+      const { controller, settings, openai, fetch } = createHarness({
+        // Like the real key store: the key is handed out only for the address it was entered for.
+        keyStore: { get: (_, origin) => (origin === 'https://api.deepseek.com' ? KEY : null) }
+      })
+      Object.assign(settings, {
+        provider: 'openai-compatible',
+        openaiBaseUrl: 'https://api.deepseek.com',
+        openaiModel: 'deepseek-chat'
+      })
+      await expect(controller.chat(request(), () => {})).resolves.toMatchObject({ result: 'ok' })
+
+      // Another service is picked while the key of the first one is still saved.
+      settings.openaiBaseUrl = 'https://api.openai.com/v1'
+
+      await expect(controller.chat(request(), () => {})).resolves.toEqual({
+        result: 'failed',
+        code: 'key-mismatch',
+        message: '',
+        text: ''
+      })
+      expect(openai).toHaveBeenCalledTimes(1)
+      expect(fetch).not.toHaveBeenCalled()
+
+      settings.openaiBaseUrl = 'https://api.deepseek.com'
+      await expect(controller.chat(request(), () => {})).resolves.toMatchObject({ result: 'ok' })
+    })
+
+    it.each([
+      ['the official Claude address', {}, 'https://api.anthropic.com'],
+      [
+        'a Claude relay',
+        { anthropicBaseUrl: 'https://relay.example.com/claude/' },
+        'https://relay.example.com'
+      ],
+      [
+        'another service under a path',
+        {
+          provider: 'openai-compatible' as const,
+          openaiBaseUrl: 'https://dashscope.example.com/compatible-mode/v1',
+          openaiModel: 'some-model'
+        },
+        'https://dashscope.example.com'
+      ],
+      [
+        'a model server on this computer',
+        {
+          provider: 'openai-compatible' as const,
+          openaiBaseUrl: 'http://localhost:11434/v1',
+          openaiModel: 'some-model'
+        },
+        'http://localhost:11434'
+      ]
+    ])(
+      'asks for the key of exactly the address it is about to call: %s',
+      async (_, values, origin) => {
+        const asked: string[] = []
+        const { controller, settings, anthropic, openai } = createHarness({
+          keyStore: {
+            get: (_provider, askedOrigin) => {
+              asked.push(askedOrigin)
+              return KEY
+            }
+          }
+        })
+        Object.assign(settings, values)
+
+        await controller.chat(request(), () => {})
+
+        expect(asked).toEqual([origin])
+        const [input] = [...anthropic.mock.calls, ...openai.mock.calls].map(([value]) => value)
+        expect(new URL(input.baseUrl).origin).toBe(origin)
+      }
+    )
+
+    it('treats a key sitting in the model field as no model and keeps it out of the log', async () => {
+      const strayKey = 'sk-stray-0123456789abcdef'
+      const { controller, settings, anthropic, logged } = createHarness({
+        keyStore: { looksLikeKey: (value) => value === strayKey }
+      })
+      settings.anthropicModel = ` ${strayKey} `
+
+      await expect(controller.chat(request(), () => {})).resolves.toMatchObject({
+        result: 'failed',
+        code: 'not-configured'
+      })
+      expect(anthropic).not.toHaveBeenCalled()
+      expect(logged()).not.toContain(strayKey)
     })
   })
 
@@ -234,6 +338,20 @@ describe('AiCoachChatController', () => {
       expect(pending.calls).toHaveLength(2)
       pending.finish()
       await expect(third).resolves.toMatchObject({ result: 'ok' })
+    })
+
+    it('lets go of the connection once the answer is there', async () => {
+      const pending = createPendingExecutor()
+      const { controller } = createHarness({ executors: { anthropic: pending.executor } })
+      const result = controller.chat(request(), () => {})
+      const [input] = pending.calls
+
+      pending.finish()
+      expect(input.signal.aborted).toBe(false)
+      await expect(result).resolves.toMatchObject({ result: 'ok' })
+
+      // A service that keeps the connection open after its last word does not keep it for long.
+      expect(input.signal.aborted).toBe(true)
     })
 
     it('stops the answer it is asked to stop, and no other', async () => {
@@ -344,6 +462,156 @@ describe('AiCoachChatController', () => {
       controller.cancel()
 
       await expect(result).resolves.toMatchObject({ result: 'failed', code: 'cancelled' })
+    })
+  })
+
+  describe('an address that answers with a redirect', () => {
+    const realExecutors = {
+      anthropic: executeAnthropicChat,
+      'openai-compatible': executeOpenAiCompatibleChat
+    }
+    /** How a fetch that must not follow redirects fails when it meets one. */
+    const blockedRedirect = {
+      // Observed on Electron 43, whose fetch the app uses.
+      electron: () => new Error("Attempted to redirect, but redirect policy was 'error'"),
+      node: () => new TypeError('fetch failed', { cause: new Error('unexpected redirect') })
+    }
+
+    it('tells every request not to follow redirects', async () => {
+      const { controller, fetch } = createHarness({
+        executors: {
+          anthropic: async (input) => {
+            await input.fetch('https://api.example.com/v1/messages', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: '{}'
+            })
+            await input.fetch('https://api.example.com/v1/messages')
+            return ok()
+          }
+        }
+      })
+
+      await controller.chat(request(), () => {})
+
+      expect(fetch).toHaveBeenNthCalledWith(1, 'https://api.example.com/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+        redirect: 'error'
+      })
+      expect(fetch).toHaveBeenNthCalledWith(2, 'https://api.example.com/v1/messages', {
+        redirect: 'error'
+      })
+    })
+
+    it.each(['anthropic', 'openai-compatible'] as const)(
+      'sends nothing to where the redirect points (%s)',
+      async (provider) => {
+        vi.useRealTimers()
+        const elsewhere = await startTestServer((_, response) => void response.end())
+        const configured = await startTestServer((_, response) => {
+          response.writeHead(307, { location: `${elsewhere.url}/v1/elsewhere` })
+          response.end()
+        })
+        cleanups.push(
+          () => configured.close(),
+          () => elsewhere.close()
+        )
+        const { controller, settings } = createHarness({
+          executors: realExecutors,
+          fetch: (input, init) => globalThis.fetch(input, init)
+        })
+        Object.assign(settings, {
+          provider,
+          anthropicBaseUrl: configured.url,
+          openaiBaseUrl: configured.url,
+          openaiModel: 'some-model'
+        })
+
+        await expect(controller.chat(request(), () => {})).resolves.toEqual({
+          result: 'failed',
+          code: 'not-found',
+          message: AI_COACH_REDIRECT_MESSAGE,
+          text: ''
+        })
+        // The key went to the address the user filled in, once, and nowhere else.
+        expect(configured.requests).toHaveLength(1)
+        expect(elsewhere.requests).toEqual([])
+      }
+    )
+
+    it.each([
+      ['anthropic', 'electron'],
+      ['anthropic', 'node'],
+      ['openai-compatible', 'electron'],
+      ['openai-compatible', 'node']
+    ] as const)(
+      'reports it as a wrong address instead of trying again (%s, %s fetch)',
+      async (provider, runtime) => {
+        vi.useRealTimers()
+        const { controller, settings, fetch, logger } = createHarness({
+          executors: realExecutors,
+          fetch: async () => {
+            throw blockedRedirect[runtime]()
+          }
+        })
+        Object.assign(settings, {
+          provider,
+          openaiBaseUrl: 'https://www.example.com',
+          openaiModel: 'some-model'
+        })
+
+        await expect(controller.chat(request(), () => {})).resolves.toEqual({
+          result: 'failed',
+          code: 'not-found',
+          message: AI_COACH_REDIRECT_MESSAGE,
+          text: ''
+        })
+        expect(fetch).toHaveBeenCalledTimes(1)
+        expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('not-found'))
+      }
+    )
+
+    it('reports it the same way when the provider code lets the failure through', async () => {
+      const { controller } = createHarness({
+        executors: {
+          anthropic: async (input) => {
+            await input.fetch('https://www.example.com/v1/messages')
+            return ok()
+          }
+        },
+        fetch: async () => {
+          throw blockedRedirect.electron()
+        }
+      })
+
+      await expect(controller.chat(request(), () => {})).resolves.toEqual({
+        result: 'failed',
+        code: 'not-found',
+        message: AI_COACH_REDIRECT_MESSAGE,
+        text: ''
+      })
+    })
+
+    it('leaves a connection that fails for another reason a network problem', async () => {
+      vi.useRealTimers()
+      const { controller, settings } = createHarness({
+        executors: realExecutors,
+        fetch: async () => {
+          throw new TypeError('fetch failed', { cause: new Error('connect ECONNREFUSED') })
+        }
+      })
+      Object.assign(settings, {
+        provider: 'openai-compatible',
+        openaiBaseUrl: 'https://api.example.com/v1',
+        openaiModel: 'some-model'
+      })
+
+      await expect(controller.chat(request(), () => {})).resolves.toMatchObject({
+        result: 'failed',
+        code: 'network'
+      })
     })
   })
 

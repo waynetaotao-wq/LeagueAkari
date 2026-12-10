@@ -215,8 +215,15 @@
                     ? 'ongoingGame.flexDraft.suggestedPick'
                     : pick.games
                       ? 'ongoingGame.flexDraft.familiarGames'
-                      : 'ongoingGame.flexDraft.noRoleHistory',
-                  { count: pick.games, mode: historyLabel(context.self.puuid) }
+                      : pick.fromMastery
+                        ? 'ongoingGame.flexDraft.masteryPick'
+                        : 'ongoingGame.flexDraft.noRoleHistory',
+                  {
+                    count: pick.games,
+                    mode: historyLabel(context.self.puuid),
+                    wan: ((pick.masteryPoints ?? 0) / 10_000).toFixed(1),
+                    k: Math.round((pick.masteryPoints ?? 0) / 1000)
+                  }
                 )
               }}</span>
               <!-- Not for the settled lane opponent: the line above already gives that matchup. -->

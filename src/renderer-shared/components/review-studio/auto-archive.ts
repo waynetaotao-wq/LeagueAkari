@@ -20,6 +20,8 @@ export const REVIEW_AUTO_ARCHIVE_MAX_GAMES = 5
 /** 程序启动后的第一次多看一些，把没开程序时打的对局补上。 */
 export const REVIEW_AUTO_ARCHIVE_CATCH_UP_HISTORY_COUNT = 60
 export const REVIEW_AUTO_ARCHIVE_CATCH_UP_MAX_GAMES = 12
+/** 同一局连着这么多次没读出来，本次启动里就不再试它，免得一直挡住排在后面的对局。 */
+export const REVIEW_AUTO_ARCHIVE_MAX_FAILURES = 3
 
 export interface ReviewAutoArchiveResult {
   /** History entries looked at. */
@@ -32,7 +34,7 @@ export interface ReviewAutoArchiveResult {
 
 /**
  * The games worth reading now, newest first: review-eligible, not on this device with their
- * per-game numbers yet, and not already known to be unreadable.
+ * per-game numbers yet, and not among the games that are not read again.
  */
 export function planReviewAutoArchive(
   summaries: readonly SgpGameSummaryLol[],
@@ -54,7 +56,9 @@ export function planReviewAutoArchive(
 /**
  * Reads recent history and archives the games that are missing. Games are read one after another
  * so the background work never crowds out what the player is doing in the studio.
- * `skipped` collects games the server cannot provide; the caller keeps it between runs.
+ * `skipped` collects the games that are not read again and `failures` counts how often in a row
+ * each game could not be read. The caller keeps both between runs, in memory only, so every game
+ * gets a fresh try after the program is started again.
  */
 export async function runReviewAutoArchive(options: {
   identity: ReviewIdentity
@@ -65,9 +69,10 @@ export async function runReviewAutoArchive(options: {
   historyCount: number
   maxGames: number
   skipped: Set<number>
+  failures: Map<number, number>
   loader?: Pick<ReturnType<typeof createReviewDataLoader>, 'loadMatch'>
 }): Promise<ReviewAutoArchiveResult> {
-  const { identity, scope, api, storage, signal, skipped } = options
+  const { identity, scope, api, storage, signal, skipped, failures } = options
   const loader = options.loader ?? createReviewDataLoader(api)
   assertReviewNotAborted(signal)
 
@@ -88,19 +93,35 @@ export async function runReviewAutoArchive(options: {
       const gameId = summary.json.gameId
       const result = await loader.loadMatch(identity, gameId, signal, summary)
       if (result.ok) {
+        failures.delete(gameId)
         matches.push(result.match)
         continue
       }
       failed++
-      // 网络问题下一次再试；服务器明确给不出或数据不合格的，不再反复请求。
-      if (result.failure.kind === 'network') break
+      if (result.failure.kind === 'network') {
+        // 网络问题下一次再试。可同一局连着几次都没读出来，多半是这一局本身读不了：
+        // 不再让它排在最前面挡住后面的对局。
+        const count = (failures.get(gameId) ?? 0) + 1
+        failures.set(gameId, count)
+        if (count < REVIEW_AUTO_ARCHIVE_MAX_FAILURES) break
+      }
+      // 服务器明确给不出、数据不合格或屡次读不出来的，本次启动里不再请求。
       skipped.add(gameId)
     }
   } catch (error) {
     if (!isReviewAbort(error)) throw error
   } finally {
     // 被打断时也保住已经读到的对局。
-    if (matches.length) await writeReviewArchive(storage, scope, matches)
+    if (matches.length) {
+      const saved = await writeReviewArchive(storage, scope, matches)
+      // 存下去以后单局数字没能留住的对局，下一次还会被当成没存过：本次启动里不再重复下载。
+      const kept = new Set(
+        saved.filter((record) => record.match.digest).map((record) => record.match.meta.gameId)
+      )
+      for (const match of matches) {
+        if (!kept.has(match.meta.gameId)) skipped.add(match.meta.gameId)
+      }
+    }
   }
   assertReviewNotAborted(signal)
   return {

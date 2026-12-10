@@ -22,10 +22,11 @@
       <SettingsSection setting-id="misc.game-refocus" title="复活自动切回游戏">
         <SettingsRow
           setting-id="misc.game-refocus.enabled"
-          label="死亡后若在其他窗口，复活前 2 秒自动切回游戏"
+          label="阵亡后切到别的窗口的，复活前 2 秒自动切回游戏"
           :label-description="
             grs.state.supported
-              ? '只做窗口切换（等价于 Alt+Tab），不模拟任何按键；人已在游戏里时不会有任何动作。' +
+              ? '只做窗口切换（等价于 Alt+Tab），不模拟任何按键；人已在游戏里时不会有任何动作，' +
+                '活着时就已经切到别处的（比如回消息）这次阵亡也不打扰。' +
                 '判断“是否在游戏里”需要以管理员身份运行，否则每次复活都会执行一次无害的切换。' +
                 (grs.state.lastTriggeredAt ? ' 本局已触发。' : '')
               : '当前系统不支持（仅 Windows）'

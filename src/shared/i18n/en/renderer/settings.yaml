@@ -63,7 +63,7 @@ settings:
           butter: Butter Yellow
     selfUpdate:
       title: Application Update
-      temporarilyUnsupported: In-app updates are not currently supported on this platform. Update checks and automatic updates are disabled.
+      temporarilyUnsupported: 'This customised build does not use the official update channel (an official update would replace it with the official build); new versions are provided separately. Update checks and automatic updates are disabled.'
       autoCheckUpdates:
         label: Auto Check Updates
         description: Periodically check for new versions

@@ -105,7 +105,7 @@ export class ChampionDataMain implements IAkariShardInitDispose {
       lolpsApi,
       {
         http: this._opggWebHttpClient,
-        getSlug: (id) => this._counterIntel.getChampionSlug(id)
+        getSlug: (id, signal) => this._counterIntel.getChampionSlug(id, signal)
       }
     )
     this._context = {

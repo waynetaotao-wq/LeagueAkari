@@ -35,6 +35,17 @@ export const AI_COACH_MAX_MESSAGES = 40
 export const AI_COACH_MAX_REQUEST_CHARS = 400_000
 export const AI_COACH_MAX_KEY_LENGTH = 500
 
+/**
+ * The `message` of a failure caused by an address that answers with a redirect. A redirect is
+ * never followed: it would carry the key and the game document to another address. The window
+ * shows its own wording for this message.
+ */
+export const AI_COACH_REDIRECT_MESSAGE =
+  'The address redirects to another address. Enter the API address of the service.'
+
+/** Error code of a model name the main process refused to save because it looks like a key. */
+export const AI_COACH_MODEL_LOOKS_LIKE_KEY = 'AiCoachModelLooksLikeKey'
+
 export interface AiCoachMessage {
   role: 'user' | 'assistant'
   content: string
@@ -51,6 +62,8 @@ export type AiCoachErrorCode =
   /** Provider, model or address not filled in. */
   | 'not-configured'
   | 'no-key'
+  /** A key is saved, but it was entered for another address than the one in use. */
+  | 'key-mismatch'
   | 'invalid-request'
   /** Another answer is still being written. */
   | 'busy'
@@ -70,6 +83,8 @@ export type AiCoachErrorCode =
   | 'refused'
   /** The provider answered with nothing. */
   | 'empty'
+  /** The whole answer length went into the model's thinking; no text was written. */
+  | 'output-limit'
   | 'unknown'
 
 export interface AiCoachUsage {
@@ -83,7 +98,7 @@ export type AiCoachChatResult =
   | {
       result: 'ok'
       text: string
-      /** The answer hit the length limit and stops mid-way. */
+      /** The answer stops mid-way: it hit the length limit, or the stream ended unfinished. */
       truncated: boolean
       usage: AiCoachUsage
       /** Model name as the provider reports it. */
@@ -109,7 +124,11 @@ export type AiCoachKeyResult =
       /** false when the system offers no encryption: the key then lives until the app closes. */
       persisted: boolean
     }
-  | { result: 'failed'; reason: 'invalid-key' | 'invalid-provider' | 'write-failed' }
+  | {
+      result: 'failed'
+      /** `no-address`: the provider has no usable address yet, so the key cannot be tied to one. */
+      reason: 'invalid-key' | 'invalid-provider' | 'write-failed' | 'no-address'
+    }
 
 const isProvider = (value: unknown): value is AiCoachProvider =>
   AI_COACH_PROVIDERS.includes(value as AiCoachProvider)
@@ -148,6 +167,31 @@ export function normalizeAiCoachBaseUrl(value: unknown) {
   url.hash = ''
   url.search = ''
   return url.toString().replace(/\/+$/, '')
+}
+
+/**
+ * The address a provider is called at with the given settings, cleaned up; null when none is
+ * usable. An empty Claude address means the official one.
+ */
+export function resolveAiCoachBaseUrl(
+  provider: AiCoachProvider,
+  settings: { anthropicBaseUrl: string; openaiBaseUrl: string }
+) {
+  if (provider === 'anthropic' && !settings.anthropicBaseUrl.trim()) {
+    return AI_COACH_ANTHROPIC_BASE_URL
+  }
+  return normalizeAiCoachBaseUrl(
+    provider === 'anthropic' ? settings.anthropicBaseUrl : settings.openaiBaseUrl
+  )
+}
+
+/**
+ * Scheme, host and port of a service address; null when the address is not usable. A saved key
+ * is tied to this and is sent nowhere else.
+ */
+export function readAiCoachOrigin(baseUrl: unknown) {
+  const normalized = normalizeAiCoachBaseUrl(baseUrl)
+  return normalized ? new URL(normalized).origin : null
 }
 
 /** The chat endpoint of an OpenAI-compatible service; the address may already point at it. */

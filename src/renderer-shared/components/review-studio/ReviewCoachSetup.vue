@@ -35,8 +35,11 @@
             filterable
             tag
             :aria-label="t('coach.setup.model')"
-            @update:value="(value: string) => coach.setSetting('anthropicModel', value ?? '')"
+            @update:value="(value: string) => saveModel('anthropicModel', value ?? '')"
           />
+          <NText v-if="modelLooksLikeKey" type="error" class="text-xs">{{
+            t('coach.setup.modelLooksLikeKey')
+          }}</NText>
           <NText depth="3" class="text-xs">{{ t('coach.setup.customModel') }}</NText>
         </div>
       </div>
@@ -95,9 +98,13 @@
             v-model:value="openaiModel"
             size="small"
             :placeholder="t('coach.setup.modelPlaceholder')"
+            :status="modelLooksLikeKey ? 'error' : undefined"
             :input-props="plainInput"
-            @change="(value: string) => coach.setSetting('openaiModel', value)"
+            @change="(value: string) => saveModel('openaiModel', value)"
           />
+          <NText v-if="modelLooksLikeKey" type="error" class="text-xs">{{
+            t('coach.setup.modelLooksLikeKey')
+          }}</NText>
         </div>
       </div>
     </template>
@@ -151,6 +158,9 @@
             t('coach.restartNo')
           }}</NButton>
         </div>
+        <NText v-if="keyMismatch" type="warning" class="text-xs">{{
+          t('coach.errors.key-mismatch')
+        }}</NText>
         <NText v-if="keyProblem" type="error" class="text-xs">{{
           t(`coach.setup.${keyProblem}`)
         }}</NText>
@@ -178,6 +188,7 @@ import { AiCoachRenderer } from '@renderer-shared/shards/ai-coach'
 import { useAiCoachStore } from '@renderer-shared/shards/ai-coach/store'
 import {
   AI_COACH_ANTHROPIC_MODELS,
+  AI_COACH_MODEL_LOOKS_LIKE_KEY,
   AI_COACH_OPENAI_PRESETS,
   AI_COACH_PROVIDERS,
   type AiCoachProvider,
@@ -268,13 +279,33 @@ function applyPreset(id: string) {
   void coach.setSetting('openaiBaseUrl', preset.baseUrl)
 }
 
+// 密钥被填进了模型一栏：主进程不收，这里提示它该填到哪里。
+const modelLooksLikeKey = ref(false)
+async function saveModel(key: 'anthropicModel' | 'openaiModel', value: string) {
+  modelLooksLikeKey.value = false
+  try {
+    await coach.setSetting(key, value)
+  } catch (error) {
+    // 没存下的内容不留在输入框里：万一是密钥，它在这里是明文。
+    openaiModel.value = settings.openaiModel
+    modelLooksLikeKey.value =
+      (error as { code?: unknown } | null)?.code === AI_COACH_MODEL_LOOKS_LIKE_KEY
+  }
+}
+
+// 为别的地址填的密钥不算「已保存」：它不会被发到现在这个地址，要重新填。
 const hasKey = computed(() =>
   settings.provider === 'anthropic' ? state.hasAnthropicKey : state.hasOpenaiKey
+)
+const keyMismatch = computed(() =>
+  settings.provider === 'anthropic' ? state.anthropicKeyMismatch : state.openaiKeyMismatch
 )
 const keyInput = ref('')
 const replacingKey = ref(false)
 const savingKey = ref(false)
-const keyProblem = ref<'keyInvalid' | 'keyWriteFailed' | null>(null)
+const keyProblem = ref<
+  'keyInvalid' | 'keyWriteFailed' | 'keyRemoveFailed' | 'keyNeedsAddress' | null
+>(null)
 
 function resetKeyForm() {
   keyInput.value = ''
@@ -283,6 +314,7 @@ function resetKeyForm() {
 }
 function setProvider(provider: AiCoachProvider) {
   resetKeyForm()
+  modelLooksLikeKey.value = false
   void coach.setSetting('provider', provider)
 }
 function cancelReplace() {
@@ -300,6 +332,9 @@ async function saveKey() {
       // 密钥本次仍可用，只是没能写进本机。
       resetKeyForm()
       keyProblem.value = 'keyWriteFailed'
+    } else if (result.reason === 'no-address') {
+      // 密钥只认填写时的地址：地址还没填好，先不收，输入框里的内容留着。
+      keyProblem.value = 'keyNeedsAddress'
     } else {
       keyProblem.value = 'keyInvalid'
     }
@@ -310,8 +345,10 @@ async function saveKey() {
   }
 }
 async function removeKey() {
-  await coach.clearApiKey(settings.provider)
+  // 文件没改成时密钥还在这台电脑上：照实说，不当成已经删掉。
+  const removed = await coach.clearApiKey(settings.provider).catch(() => false)
   resetKeyForm()
+  if (!removed) keyProblem.value = 'keyRemoveFailed'
 }
 
 const missing = computed(() => {

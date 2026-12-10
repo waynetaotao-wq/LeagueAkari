@@ -16,6 +16,7 @@ import {
   ONGOING_GAME_MAIN_NAMESPACE,
   type OngoingGameMainContext
 } from './context'
+import { gameIdsWorthDetails } from './game-details-selection'
 
 export class OngoingGameMatchHistoryLoader {
   private readonly _gameSummaryLruMap = new LRUMap<string, LcuOrSgpGameSummary>({
@@ -120,8 +121,9 @@ export class OngoingGameMatchHistoryLoader {
       () =>
         ({
           apiSource: state.apiShouldUse,
-          gameIds: Object.values(state.matchHistory).flatMap((m) =>
-            m.data.map((g) => g.gameId).slice(0, settings.gameDetailsLoadCount)
+          gameIds: gameIdsWorthDetails(
+            Object.values(state.matchHistory),
+            settings.gameDetailsLoadCount
           )
         }) as const,
       ({ apiSource, gameIds }) => {

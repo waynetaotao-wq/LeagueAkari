@@ -219,11 +219,50 @@ describe('summarizeRankLog', () => {
 
   it('uses the moment a change was seen for a game whose match is unknown', () => {
     const summary = summarize([
-      played(0, false),
+      played(0, false, { lpDelta: -19, ...reading(1421, MINUTE) }),
       entry({ occurredAt: NOON + 40 * MINUTE, win: false, lpDelta: -20 })
     ])
     expect(summary.sessions).toHaveLength(1)
     expect(summary.games[1]).toMatchObject({ startedAt: NOON + 40 * MINUTE, lossesBefore: 1 })
+  })
+
+  it('counts a game once when its rank change was recorded without the game', () => {
+    // 段位读数恰好落在这一局结束和段位更新之间：对局没有胜点，随后的变化认不出对局。
+    const change = entry({
+      occurredAt: NOON + 3 * MINUTE,
+      win: true,
+      lpDelta: 21,
+      ...reading(1461, 3 * MINUTE)
+    })
+    const summary = summarize([
+      played(0, true),
+      entry({ kind: 'baseline', occurredAt: NOON + 2 * MINUTE, ...reading(1440, 2 * MINUTE) }),
+      change
+    ])
+
+    expect(summary.total).toEqual({ games: 1, wins: 1, losses: 0, lpDelta: 0, lpGames: 0 })
+    expect(summary.streak).toEqual({ win: true, length: 1 })
+    expect(summary.sessions.map((session) => session.tally.games)).toEqual([1])
+    // 变化本身照样留在读数、曲线和当天的净胜点里。
+    expect(summary.current).toBe(change)
+    expect(summary.points.map((point) => point.absoluteLp)).toEqual([1440, 1461])
+    expect(summary.days).toMatchObject([{ tally: { games: 1, wins: 1 }, net: 21 }])
+  })
+
+  it('keeps counting a change without a game when the game before it has its own change or another result', () => {
+    const change = (at: number, win: boolean) => entry({ occurredAt: NOON + at, win, lpDelta: 20 })
+
+    // 前一局已经有自己的胜点：这次变化是另一局的。
+    expect(
+      summarize([played(0, true, { lpDelta: 22, ...reading(1462, MINUTE) }), change(HOUR, true)])
+        .total.games
+    ).toBe(2)
+    // 前一局的胜负对不上。
+    expect(summarize([played(0, false), change(HOUR, true)]).total.games).toBe(2)
+    // 连着两次认不出对局的变化，只有一次能算作前一局的。
+    expect(
+      summarize([played(0, true), change(HOUR, true), change(2 * HOUR, true)]).total
+    ).toMatchObject({ games: 2, wins: 2 })
   })
 
   it('reports the last session only while it may still be running', () => {

@@ -68,8 +68,13 @@ export class QueueKeeper {
     try {
       return await queue.add<T>((o) => task(o), enqueueOptions)
     } finally {
-      this._tasks.delete(taskId)
-      this._removeTags(tags, taskId)
+      // [lolps] A cancelled task settles after cancelById already removed it, and by then a
+      // replacement may be registered under the same id (the loaders cancel and add again at
+      // once). Removing by id here would make that replacement impossible to find or cancel.
+      if (this._tasks.get(taskId) === taskRecord) {
+        this._tasks.delete(taskId)
+        this._removeTags(tags, taskId)
+      }
     }
   }
 

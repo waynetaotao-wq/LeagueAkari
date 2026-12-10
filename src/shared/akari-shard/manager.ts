@@ -214,6 +214,9 @@ export class AkariManager {
       throw new Error('Not setup yet')
     }
 
+    // [lolps] 一个模块清理失败不能挡住其余模块的清理（恢复桌面、断开连接等）：
+    // 全部走完后再把失败的一并抛出，由调用方记入日志
+    const failures: { id: string | symbol; error: unknown }[] = []
     const reversed = this._initialization.order.toReversed()
     for (const id of reversed) {
       const instance = this._instances.get(id)
@@ -221,9 +224,7 @@ export class AkariManager {
         try {
           await instance.onDispose()
         } catch (error) {
-          throw new Error(`Failed to trigger onDispose hook of shard ${id.toString()}`, {
-            cause: error
-          })
+          failures.push({ id, error })
         }
       }
     }
@@ -231,6 +232,18 @@ export class AkariManager {
     this._instances.clear()
     this._initialization = this._createEmptyInitializationReport()
     this._isSetup = false
+
+    if (failures.length > 0) {
+      const details = failures
+        .map(
+          ({ id, error }) =>
+            `${id.toString()} (${error instanceof Error ? error.message : String(error)})`
+        )
+        .join(', ')
+      throw new Error(`Failed to trigger onDispose hook of shard ${details}`, {
+        cause: failures[0].error
+      })
+    }
   }
 
   /**
@@ -382,8 +395,7 @@ export class AkariManager {
 
     const configParamIndex = Reflect.getMetadata('akari:configParamIndex', target) || -1
     const depOverrides = Reflect.getMetadata('akari:depOverrides', target) as
-      | Map<number, string | Constructor>
-      | undefined
+      Map<number, string | Constructor> | undefined
 
     const paramTypes: any[] = Reflect.getMetadata('design:paramtypes', target) || []
     const ctorParamDepIds = paramTypes.map((p: Function) => {

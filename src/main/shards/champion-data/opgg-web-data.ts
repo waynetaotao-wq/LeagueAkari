@@ -18,16 +18,55 @@ export function readOpggFlightRoots(raw: string): unknown[] {
   }
   const text = chunks.length ? chunks.join('') : raw
   const roots: unknown[] = []
-  for (const line of text.split('\n')) {
+  let offset = 0
+  while (offset < text.length) {
+    let end = text.indexOf('\n', offset)
+    if (end < 0) end = text.length
+    const line = text.slice(offset, end)
     const colon = line.indexOf(':')
-    if (colon < 0 || !/^[\da-f]+$/i.test(line.slice(0, colon))) continue
-    try {
-      roots.push(JSON.parse(line.slice(colon + 1)))
-    } catch {
-      /* Non-JSON Flight record. */
+    if (colon >= 0 && /^[\da-f]+$/i.test(line.slice(0, colon))) {
+      // A text row is `id:T<hex byte length>,<text>`: the text may contain newlines and no newline
+      // follows it, so the next record starts right where the declared length ends.
+      const textRow = /^T([\da-fA-F]+),/.exec(line.slice(colon + 1))
+      if (textRow) {
+        const next = skipUtf8Bytes(
+          text,
+          offset + colon + 1 + textRow[0].length,
+          parseInt(textRow[1], 16)
+        )
+        // Cut short: what follows cannot be told apart from text, so it is not a data source.
+        if (next < 0) break
+        offset = next
+        continue
+      }
+      try {
+        roots.push(JSON.parse(line.slice(colon + 1)))
+      } catch {
+        /* Non-JSON Flight record. */
+      }
     }
+    offset = end + 1
   }
   return roots
+}
+
+/** Index just past `byteLength` UTF-8 bytes of `text` counted from `start`; -1 if they are not there. */
+function skipUtf8Bytes(text: string, start: number, byteLength: number): number {
+  let index = start
+  let remaining = byteLength
+  while (remaining > 0) {
+    if (index >= text.length) return -1
+    const code = text.charCodeAt(index)
+    if (code < 0x80) remaining -= 1
+    else if (code < 0x800) remaining -= 2
+    else if (code >= 0xd800 && code <= 0xdbff && (text.charCodeAt(index + 1) & 0xfc00) === 0xdc00) {
+      // A surrogate pair is one 4-byte character.
+      remaining -= 4
+      index++
+    } else remaining -= 3
+    index++
+  }
+  return remaining === 0 ? index : -1
 }
 
 export function walkOpggObjects(value: unknown, visit: (record: RecordValue) => void) {

@@ -1,10 +1,11 @@
 import {
-  AI_COACH_ANTHROPIC_BASE_URL,
+  AI_COACH_REDIRECT_MESSAGE,
   type AiCoachChatRequest,
   type AiCoachChatResult,
   type AiCoachErrorCode,
   type AiCoachProvider,
-  normalizeAiCoachBaseUrl,
+  readAiCoachOrigin,
+  resolveAiCoachBaseUrl,
   validateAiCoachRequest
 } from '@shared/shards/ai-coach'
 
@@ -25,6 +26,13 @@ const failed = (code: AiCoachErrorCode, message = ''): AiCoachChatResult => ({
   text: ''
 })
 
+/** Whether a fetch that was told not to follow redirects failed because the address sent one. */
+function isBlockedRedirect(error: unknown) {
+  // Electron 把原因写在错误本身，Node 写在它的 cause 里。
+  const cause = error instanceof Error ? error.cause : undefined
+  return [error, cause].some((value) => value instanceof Error && /redirect/i.test(value.message))
+}
+
 export type AiCoachChatContext = Pick<AiCoachMainContext, 'logger' | 'settings'>
 
 /**
@@ -36,7 +44,10 @@ export class AiCoachChatController {
 
   constructor(
     private readonly _context: AiCoachChatContext,
-    private readonly _credentialLoader: Pick<AiCoachCredentialLoader, 'get'>,
+    private readonly _credentialLoader: Pick<
+      AiCoachCredentialLoader,
+      'get' | 'has' | 'looksLikeKey'
+    >,
     private readonly _executors: Record<AiCoachProvider, AiCoachExecutor>,
     private readonly _fetch: AiCoachFetch
   ) {}
@@ -79,19 +90,17 @@ export class AiCoachChatController {
 
     const provider = settings.provider
     const model = (provider === 'anthropic' ? settings.anthropicModel : settings.openaiModel).trim()
-    const baseUrl =
-      provider === 'anthropic'
-        ? settings.anthropicBaseUrl.trim()
-          ? normalizeAiCoachBaseUrl(settings.anthropicBaseUrl)
-          : AI_COACH_ANTHROPIC_BASE_URL
-        : normalizeAiCoachBaseUrl(settings.openaiBaseUrl)
-    if (!model || !baseUrl) {
+    const baseUrl = resolveAiCoachBaseUrl(provider, settings)
+    const origin = readAiCoachOrigin(baseUrl)
+    // 模型一栏里存的其实是密钥：当作没填，它也就不会出现在下面的日志里。
+    if (!model || !baseUrl || !origin || this._credentialLoader.looksLikeKey(model)) {
       return failed('not-configured')
     }
 
-    const apiKey = this._credentialLoader.get(provider)
+    // 密钥只发往填写它时的那个地址：地址换过就什么都不发，让用户重新填。
+    const apiKey = this._credentialLoader.get(provider, origin)
     if (!apiKey) {
-      return failed('no-key')
+      return failed(this._credentialLoader.has(provider) ? 'key-mismatch' : 'no-key')
     }
 
     const controller = new AbortController()
@@ -103,13 +112,22 @@ export class AiCoachChatController {
       controller.abort()
     }
     const totalTimer = setTimeout(expire, AI_COACH_REQUEST_TIMEOUT_MS)
+    let redirected = false
     // 每次连接（含自动重试的那几次）都单独限时：服务迟迟不回应就不再等。
     const connectTimers = new Set<NodeJS.Timeout>()
     const fetchWithConnectTimeout: AiCoachFetch = async (input, init) => {
       const timer = setTimeout(expire, AI_COACH_CONNECT_TIMEOUT_MS)
       connectTimers.add(timer)
       try {
-        return await this._fetch(input, init)
+        // 不跟随跳转：跟过去就把密钥和对局资料带到了另一个地址。
+        return await this._fetch(input, { ...init, redirect: 'error' })
+      } catch (error) {
+        if (isBlockedRedirect(error)) {
+          // 地址每次都会跳转，重试没有意义：直接结束这次请求。
+          redirected = true
+          controller.abort()
+        }
+        throw error
       } finally {
         clearTimeout(timer)
         connectTimers.delete(timer)
@@ -151,7 +169,10 @@ export class AiCoachChatController {
       })
       flush()
 
-      if (result.result === 'failed' && result.code === 'cancelled' && timedOut) {
+      if (result.result === 'failed' && redirected) {
+        // 会跳转的多半是服务的网站而不是接口：按地址填错来提示，并说明是跳转。
+        result = { ...result, code: 'not-found', message: AI_COACH_REDIRECT_MESSAGE }
+      } else if (result.result === 'failed' && result.code === 'cancelled' && timedOut) {
         result = { ...result, code: 'timeout' }
       }
 
@@ -172,10 +193,12 @@ export class AiCoachChatController {
     } catch (error) {
       flush()
       logger.warn(`Chat failed unexpectedly: ${error instanceof Error ? error.name : 'error'}`)
-      return failed('unknown')
+      return redirected ? failed('not-found', AI_COACH_REDIRECT_MESSAGE) : failed('unknown')
     } finally {
       clearTimeout(totalTimer)
       connectTimers.forEach((timer) => clearTimeout(timer))
+      // 这次请求已经有了结果：还没断开的连接（比如说完了却不挂断的服务）一并关掉。
+      controller.abort()
       if (this._active?.controller === controller) {
         this._active = null
       }

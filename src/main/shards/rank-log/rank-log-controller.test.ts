@@ -1,4 +1,5 @@
 import { type RankLogGameFacts, type RankSnapshot, toAbsoluteLp } from '@shared/shards/rank-log'
+import { summarizeRankLog } from '@shared/shards/rank-log/stats'
 import { observable, reaction, runInAction } from 'mobx'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -283,6 +284,33 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
         lpDelta: 21
       })
     })
+
+    it('counts a game once when the first reading fell between its end and the rank update', async () => {
+      const harness = await createHarness()
+      // 这一局在程序启动前两分钟结束，客户端这时显示的还是旧段位。
+      harness.remote.history = [game(13, START - 2 * MINUTE)]
+      await harness.controller.sync()
+      harness.clock.now += 10_000
+      harness.remote.snapshots = [rank({ wins: 11, leaguePoints: 61 })]
+      await harness.controller.observe()
+      harness.clock.now += 60 * MINUTE
+      await harness.controller.sync()
+
+      // 这一局结束在起点之前，变化认不到它头上；但统计里它只能算一局。
+      expect(await harness.gameRow(13)).toMatchObject({ observedAt: null, lpDelta: null })
+      expect((await harness.rows()).at(-1)).toMatchObject({
+        kind: 'game',
+        gameId: null,
+        win: true,
+        lpDelta: 21
+      })
+      const summary = summarizeRankLog(
+        await harness.entryLoader.query({ puuid: 'self', sgpServerId: 'NA1' }),
+        { queueType: 'RANKED_SOLO_5x5', now: harness.clock.now, timezoneOffsetMinutes: 0 }
+      )
+      expect(summary.total).toMatchObject({ games: 1, wins: 1, losses: 0 })
+      expect(summary.streak).toEqual({ win: true, length: 1 })
+    })
   })
 
   describe('a game played with the program running', () => {
@@ -452,23 +480,44 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       expect(harness.loadSnapshots).toHaveBeenCalledTimes(2)
     })
 
-    it('hands two finished games their changes in the order they were played', async () => {
+    it('does not guess between two finished games and lets history settle the first change', async () => {
       const harness = await createHarness()
       await harness.controller.sync()
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      harness.clock.now += 25 * MINUTE
       harness.play(harness.controller, 508)
       harness.clock.now += 30 * MINUTE
       harness.play(harness.controller, 509)
 
-      harness.clock.now += 30 * MINUTE
+      // 两局都打完了才等到第一次变化：说不准是哪一局的，谁也不认。
+      harness.clock.now += 5 * MINUTE
       harness.remote.snapshots = [rank({ wins: 11, leaguePoints: 60 })]
       await harness.controller.observe()
+      expect(await harness.gameRow(508)).toBeNull()
+      expect(await harness.gameRow(509)).toBeNull()
+      expect((await harness.rows()).at(-1)).toMatchObject({
+        kind: 'game',
+        gameId: null,
+        win: true,
+        lpDelta: 20
+      })
+
+      // 变化按对局先后到来，接下来这一次只可能是后一局的。
       harness.clock.now += MINUTE
       harness.remote.snapshots = [rank({ wins: 11, losses: 9, leaguePoints: 41 })]
       await harness.controller.observe()
+      expect(await harness.gameRow(509)).toMatchObject({ win: false, lpDelta: -19 })
+      expect(await harness.gameRow(508)).toBeNull()
 
+      // 战绩读到以后，没认出来的那次变化归到前一局。
+      harness.remote.history = [
+        game(509, START + 54 * MINUTE, { win: false }),
+        game(508, START + 24 * MINUTE)
+      ]
+      await harness.controller.sync(RANK_LOG_HISTORY_RECENT_COUNT)
       expect(await harness.gameRow(508)).toMatchObject({ win: true, lpDelta: 20 })
       expect(await harness.gameRow(509)).toMatchObject({ win: false, lpDelta: -19 })
+      expect((await harness.rows()).filter((row) => row.kind === 'game')).toHaveLength(2)
     })
 
     it('uses the known results to match two finished games', async () => {
@@ -511,6 +560,47 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       expect(await harness.gameRow(512)).toBeNull()
       expect((await harness.rows()).at(-1)).toMatchObject({ kind: 'game', gameId: null })
     })
+
+    it('does not let a game that never got a change take the points of the games after it', async () => {
+      const harness = await createHarness()
+      await harness.controller.sync()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+
+      // 看着 513 结束却一直没等到变化，战绩里也始终没有它。
+      harness.clock.now += 10 * MINUTE
+      harness.play(harness.controller, 513)
+
+      // 两个多小时后打完 514，变化到了，战绩里暂时还没有这一局。
+      harness.clock.now += 150 * MINUTE
+      harness.play(harness.controller, 514)
+      harness.clock.now += MINUTE
+      harness.remote.snapshots = [rank({ wins: 11, leaguePoints: 61 })]
+      await harness.controller.observe()
+      expect(await harness.gameRow(513)).toBeNull()
+      expect((await harness.rows()).at(-1)).toMatchObject({
+        kind: 'game',
+        gameId: null,
+        win: true,
+        lpDelta: 21
+      })
+
+      // 战绩到了：变化归到真正打的那一局。
+      harness.remote.history = [game(514, START + 160 * MINUTE)]
+      await harness.controller.sync(RANK_LOG_HISTORY_RECENT_COUNT)
+      expect(await harness.gameRow(514)).toMatchObject({ win: true, lpDelta: 21 })
+
+      // 再下一局的变化还是它自己的，没有被前面的对局顺走。
+      harness.clock.now += 10 * MINUTE
+      harness.play(harness.controller, 515)
+      harness.clock.now += MINUTE
+      harness.remote.snapshots = [rank({ wins: 11, losses: 9, leaguePoints: 43 })]
+      await harness.controller.observe()
+      expect(await harness.gameRow(515)).toMatchObject({ win: false, lpDelta: -18 })
+      expect(await harness.gameRow(513)).toBeNull()
+      expect(
+        (await harness.rows()).filter((row) => row.kind === 'game' && row.gameId === null)
+      ).toEqual([])
+    })
   })
 
   describe('remakes', () => {
@@ -542,12 +632,10 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       harness.remote.isHistoryAvailable = false
       harness.play(harness.controller, 603)
-      harness.clock.now += 5 * MINUTE
-      harness.play(harness.controller, 604)
-      harness.clock.now += 30 * MINUTE
+      // 下一局（604）这台电脑没有看着打完：变化到的时候，名单里只有其实是重开的 603。
+      harness.clock.now += 35 * MINUTE
       harness.remote.snapshots = [rank({ wins: 11, leaguePoints: 61 })]
       await harness.controller.observe()
-      // 战绩读不到时，变化先落在最早结束的那一局（其实是重开）上。
       expect(await harness.gameRow(603)).toMatchObject({ win: true, lpDelta: 21 })
 
       harness.remote.isHistoryAvailable = true
@@ -575,6 +663,50 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
         (await harness.rows()).filter((row) => row.gameId === null && row.kind === 'game')
       ).toEqual([])
       expect(harness.logger.warn).toHaveBeenCalledWith(expect.stringContaining('603'))
+    })
+
+    it('does not put a change on a remake when the game after it was watched too', async () => {
+      const harness = await createHarness()
+      await harness.controller.sync()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      harness.remote.isHistoryAvailable = false
+      harness.play(harness.controller, 606)
+      harness.clock.now += 5 * MINUTE
+      harness.play(harness.controller, 607)
+      harness.clock.now += 30 * MINUTE
+      harness.remote.snapshots = [rank({ losses: 9, leaguePoints: 22 })]
+      await harness.controller.observe()
+      // 战绩读不到时，分不清这次变化是 606（其实是重开）的还是 607 的：两局都不认。
+      expect(await harness.gameRow(606)).toBeNull()
+      expect(await harness.gameRow(607)).toBeNull()
+      expect((await harness.rows()).at(-1)).toMatchObject({
+        kind: 'game',
+        gameId: null,
+        win: false,
+        lpDelta: -18
+      })
+
+      harness.remote.isHistoryAvailable = true
+      harness.remote.history = [
+        game(607, START + 34 * MINUTE, { win: false }),
+        game(606, START + 4 * MINUTE, { remake: true, win: false })
+      ]
+      harness.clock.now += MINUTE
+      await harness.controller.sync(RANK_LOG_HISTORY_RECENT_COUNT)
+
+      expect(await harness.gameRow(606)).toMatchObject({
+        remake: true,
+        lpDelta: null,
+        observedAt: null
+      })
+      expect(await harness.gameRow(607)).toMatchObject({
+        win: false,
+        lpDelta: -18,
+        observedAt: START + 35 * MINUTE
+      })
+      expect(
+        (await harness.rows()).filter((row) => row.gameId === null && row.kind === 'game')
+      ).toEqual([])
     })
 
     it('detaches a change when history reports the opposite result', async () => {
@@ -793,9 +925,14 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       expect(await harness.gameRow(802)).toBeNull()
     })
 
-    it('neither records nor trusts an all-empty reading', async () => {
+    // 客户端对「未定级」的写法不止一种：别处的界面代码把空、NONE 和 NA 都当成未定级。
+    it.each([
+      ['no tier', ''],
+      ['the placeholder NONE', 'NONE'],
+      ['the placeholder NA', 'NA']
+    ])('neither records nor trusts an all-empty reading with %s', async (_, tier) => {
       const harness = await createHarness()
-      const empty = rank({ tier: '', division: 'NA', leaguePoints: 0, wins: 0, losses: 0 })
+      const empty = rank({ tier, division: 'NA', leaguePoints: 0, wins: 0, losses: 0 })
 
       // 客户端刚启动：先是空的，然后才是真数据。
       harness.remote.snapshots = [empty]
@@ -952,6 +1089,45 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       await harness.controller.observe()
       expect((await harness.rows()).map((row) => row.kind)).toEqual(['baseline'])
     })
+
+    it('records a game once after the system clock was set back behind the last reading', async () => {
+      const harness = await createHarness()
+      await harness.controller.sync()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+
+      // 上一条读数是时钟快了 8 小时的时候记下的；之后系统对时，把时钟调了回去。
+      harness.clock.now = START - 8 * 60 * MINUTE
+      harness.play(harness.controller, 905)
+      harness.clock.now += 30 * MINUTE
+      harness.remote.snapshots = [rank({ wins: 11, leaguePoints: 62 })]
+      await harness.controller.observe()
+
+      // 段位没有再变，只是又读了两次。
+      harness.clock.now += MINUTE
+      await harness.controller.observe()
+      harness.clock.now += MINUTE
+      await harness.controller.observe()
+
+      const rows = await harness.rows()
+      expect(rows.map((row) => [row.kind, row.gameId])).toEqual([
+        ['baseline', null],
+        ['game', 905]
+      ])
+      expect(rows[1]).toMatchObject({
+        win: true,
+        lpDelta: 22,
+        occurredAt: START - 8 * 60 * MINUTE
+      })
+      expect(rows[1].observedAt).toBeGreaterThan(START)
+
+      // 下一局接着这次读数算，不再去和调回之前的那一条比。
+      harness.play(harness.controller, 906)
+      harness.clock.now += 30 * MINUTE
+      harness.remote.snapshots = [rank({ wins: 11, losses: 9, leaguePoints: 44 })]
+      await harness.controller.observe()
+      expect(await harness.gameRow(906)).toMatchObject({ win: false, lpDelta: -18 })
+      expect(await harness.rows()).toHaveLength(3)
+    })
   })
 
   describe('after a game ends', () => {
@@ -1010,6 +1186,30 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       await harness.controller.observe()
 
       expect(await harness.gameRow(1101)).toMatchObject({ win: true, lpDelta: 20 })
+    })
+
+    it('watches a game that was already running when the account became known', async () => {
+      const harness = await createHarness()
+      runInAction(() => (harness.client.puuid = null))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      harness.controller.watch()
+
+      // 程序在对局中途才连上客户端：对局阶段先到，账号晚一步。
+      runInAction(() => {
+        harness.client.session = session(1103)
+        harness.client.phase = 'InProgress'
+      })
+      runInAction(() => (harness.client.puuid = 'self'))
+      await harness.controller.observe()
+      expect((await harness.rows()).map((row) => row.kind)).toEqual(['baseline'])
+
+      runInAction(() => (harness.client.phase = 'WaitingForStats'))
+      harness.clock.now += 20 * MINUTE
+      harness.remote.snapshots = [rank({ wins: 11, leaguePoints: 60 })]
+      harness.remote.isHistoryAvailable = false
+      await harness.controller.observe()
+
+      expect(await harness.gameRow(1103)).toMatchObject({ win: true, lpDelta: 20 })
     })
 
     it('forgets watched games when the account changes', async () => {

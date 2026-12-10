@@ -103,7 +103,8 @@
     </div>
 
     <div class="mt-1 text-[10px] text-[#666666]/80 dark:text-[#b2b2b2]/70">
-      队伍胜率 = 五人本模式胜率均值 + 协同净增量 + 你的熟练度修正（括号为较当前手持的增减；"熟/生"为个人修正标记）；点"换TA"直接换取
+      队伍胜率 = 五人本模式胜率均值 + 协同净增量 +
+      你的熟练度修正（括号为较当前手持的增减；"熟/生"为个人修正标记）；点"换TA"直接换取
     </div>
   </div>
 </template>
@@ -131,6 +132,8 @@ const ipc = useInstance(AkariIpcRenderer)
 /** 本人熟练度表（championId → 点数）；拉取失败保持空表=零修正 */
 const masteries = shallowRef<Record<number, number>>({})
 let masteriesInFlight: Promise<void> | null = null
+/** 换号后递增；仍在途的上一个账号的请求不得再写入熟练度表 */
+let masteriesAccount = 0
 
 /**
  * 拉取熟练度。OP.GG 窗口常在 LCU 尚未连接时就已挂载，首次必空；
@@ -138,16 +141,22 @@ let masteriesInFlight: Promise<void> | null = null
  */
 function ensureMasteries() {
   if (Object.keys(masteries.value).length > 0 || masteriesInFlight) return
+  const account = masteriesAccount
   masteriesInFlight = (async () => {
     try {
       const got = await ipc.call('window-manager-main/draftgap-window', 'getMasteries')
-      if (got && typeof got === 'object' && Object.keys(got).length > 0) {
+      if (
+        account === masteriesAccount &&
+        got &&
+        typeof got === 'object' &&
+        Object.keys(got).length > 0
+      ) {
         masteries.value = got as Record<number, number>
       }
     } catch {
       // 保持空表=零修正；下次可见时再试
     } finally {
-      masteriesInFlight = null
+      if (account === masteriesAccount) masteriesInFlight = null
     }
   })()
 }
@@ -157,7 +166,10 @@ const { overview } = useOpgg()
 
 const sections = computed(() => (overview.value as any)?.sections ?? null)
 
-/** 数据驱动显示：只有 Mayhem 数据面（含协同/增益区）+ 处于选人 + 有板凳可换时出现 */
+/**
+ * 数据驱动显示：概览里带英雄组合协同（synergies）+ 处于选人 + 有板凳可换时出现。
+ * 协同数据只有腾讯 101（qq101）数据源提供；默认的 OP.GG 数据源没有，此区块不会出现。
+ */
 const currentChampionId = computed(() => lcs.champSelect.currentChampion ?? 0)
 
 const benchIds = computed(() => {
@@ -215,6 +227,17 @@ watch(
   { immediate: true }
 )
 
+// 换了账号：上一个账号的熟练度不能再用来给“熟/生”修正，清空后按新账号重新拉取。
+watch(
+  () => lcs.summoner.me?.puuid,
+  () => {
+    masteriesAccount++
+    masteriesInFlight = null
+    masteries.value = {}
+    if (isMayhemData.value && lcs.gameflow.phase === 'ChampSelect') ensureMasteries()
+  }
+)
+
 const swapping = ref(false)
 
 async function handleSwap(championId: number) {
@@ -235,9 +258,7 @@ const bestAugments = computed(() => {
   const cur = currentChampionId.value
   if (!s2 || !Array.isArray(s2.augments) || cur <= 0) return []
   return s2.augments
-    .filter(
-      (ag: any) => Array.isArray(ag?.bestChampionIds) && ag.bestChampionIds.includes(cur)
-    )
+    .filter((ag: any) => Array.isArray(ag?.bestChampionIds) && ag.bestChampionIds.includes(cur))
     .sort(
       (a: any, b: any) =>
         (a.rank ?? Number.POSITIVE_INFINITY) - (b.rank ?? Number.POSITIVE_INFINITY)
@@ -252,8 +273,7 @@ function championName(id: number) {
 function synergyTitle(a: MayhemPickAdvice) {
   return a.synergyHits
     .map(
-      (h) =>
-        `与 ${h.withIds.map(championName).join('+')} 组合胜率 ${(h.winRate * 100).toFixed(1)}%`
+      (h) => `与 ${h.withIds.map(championName).join('+')} 组合胜率 ${(h.winRate * 100).toFixed(1)}%`
     )
     .join('；')
 }

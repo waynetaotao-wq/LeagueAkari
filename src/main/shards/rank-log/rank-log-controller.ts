@@ -5,7 +5,8 @@ import {
   type RankSnapshot,
   pickRankLogGame,
   readRankLogTrackedGame,
-  reconcileRankSnapshots
+  reconcileRankSnapshots,
+  toAbsoluteLp
 } from '@shared/shards/rank-log'
 import { compareShallow } from 'mobx'
 
@@ -133,9 +134,9 @@ const describeError = (error: unknown) => (error instanceof Error ? error.messag
 /**
  * Turns rank readings and match history into rank log rows.
  *
- * 一次胜点变化认领对局的顺序：先认本机亲眼看着打完的那一局；没有的话（程序当时没开），
- * 再到战绩里找「上一次读数之后结束、胜负相同」的唯一一局；都认不出来就先记成未识别，
- * 以后读到战绩再补。认不准时宁可留空，不往错的对局上记。
+ * 一次胜点变化认领对局的顺序：先认本机亲眼看着打完的那一局（打完还没认领的不止一局时不认）；
+ * 没有的话（程序当时没开），再到战绩里找「上一次读数之后结束、胜负相同」的唯一一局；
+ * 都认不出来就先记成未识别，以后读到战绩再补。认不准时宁可留空，不往错的对局上记。
  */
 export class RankLogController {
   private _trackedGames: TrackedGame[] = []
@@ -175,11 +176,14 @@ export class RankLogController {
       { equals: compareShallow, fireImmediately: true }
     )
 
+    // 账号也要盯着：程序或客户端在对局中途才连上时，对局阶段可能比账号先到，账号认出来之后
+    // 要回头把正在打的这一局记上。上面的监听先建立，换账号时由它先清空旧名单，这里再记。
     mobxUtils.reaction(
       () =>
         [
           leagueClient.data.gameflow.phase,
-          leagueClient.data.gameflow.session?.gameData?.gameId ?? 0
+          leagueClient.data.gameflow.session?.gameData?.gameId ?? 0,
+          this._readOwnerKey()
         ] as const,
       ([phase]) => this.trackGameflow(phase, leagueClient.data.gameflow.session),
       { equals: compareShallow, fireImmediately: true }
@@ -351,7 +355,11 @@ export class RankLogController {
   ) {
     // 客户端刚启动或重连时，可能先给出一份全空的段位（没有段位、0 胜 0 负），随后才是真数据。
     // 全空的读数既不记录也不当参照，否则会凭空多出「漏记了上百局」。
-    if (!snapshot.tier && snapshot.wins + snapshot.losses === 0) {
+    // 「没有段位」看的是胜点刻度认不认得：除了空字符串，NONE 这类占位值也算。
+    if (
+      toAbsoluteLp(snapshot.tier, snapshot.division, snapshot.leaguePoints) === null &&
+      snapshot.wins + snapshot.losses === 0
+    ) {
       return false
     }
 
@@ -373,10 +381,20 @@ export class RankLogController {
     }
 
     const now = this._now()
+    // 读数的先后靠 observedAt 排。系统时钟被往回调过的话，新读数也得排在上一条之后，
+    // 否则「最新读数」一直是调回之前的那一条，同一次变化每读一次就会再记一遍。
+    const observedAt = Math.max(now, (previous?.observedAt ?? 0) + 1)
     this._context.logger.info(`Rank reading changed in ${snapshot.queueType}: ${change.kind}`)
 
     if (change.kind === 'game') {
-      await this._recordGame(owner, snapshot, change, previous!.observedAt!, now, isHistoryFresh)
+      await this._recordGame(
+        owner,
+        snapshot,
+        change,
+        { previous: previous!.observedAt!, current: observedAt },
+        now,
+        isHistoryFresh
+      )
       return true
     }
 
@@ -386,7 +404,7 @@ export class RankLogController {
         queueType: snapshot.queueType,
         occurredAt: now,
         games: change.kind === 'gap' ? change.games : null,
-        ...rankOf(snapshot, now, change.kind === 'baseline' ? null : change.lpDelta)
+        ...rankOf(snapshot, observedAt, change.kind === 'baseline' ? null : change.lpDelta)
       })
     )
     if (change.kind !== 'adjustment') {
@@ -398,23 +416,27 @@ export class RankLogController {
     return true
   }
 
+  /**
+   * @param observedAt when the rank before this game and the rank after it were read
+   * @param now the wall clock; unlike `observedAt.current` it may lie before the previous reading
+   */
   private async _recordGame(
     owner: RankLogOwner,
     snapshot: RankSnapshot,
     change: { win: boolean; lpDelta: number | null },
-    previousObservedAt: number,
+    observedAt: { previous: number; current: number },
     now: number,
     isHistoryFresh: boolean
   ) {
-    const rank = rankOf(snapshot, now, change.lpDelta)
+    const rank = rankOf(snapshot, observedAt.current, change.lpDelta)
     let row = await this._takeTrackedRow(owner, snapshot.queueType, change.win, now)
     if (!row) {
       if (!isHistoryFresh) {
         await this._loadHistory(owner, RANK_LOG_HISTORY_RECENT_COUNT)
       }
       row = await this._pickHistoryRow(owner, snapshot.queueType, {
-        after: previousObservedAt,
-        before: now,
+        after: observedAt.previous,
+        before: observedAt.current,
         win: change.win
       })
     }
@@ -432,7 +454,10 @@ export class RankLogController {
     )
   }
 
-  /** The oldest finished game this client watched that can still own a rank change. */
+  /**
+   * The finished game this client watched that owns a rank change. null when there is none, and
+   * also when more than one could own it: 认不准就不认，这次变化先记成未识别，等战绩来分。
+   */
   private async _takeTrackedRow(
     owner: RankLogOwner,
     queueType: RankLogQueueType,
@@ -443,6 +468,7 @@ export class RankLogController {
       (game) => game.endedAt === null || now - game.endedAt <= RANK_LOG_TRACKED_GAME_TTL_MS
     )
 
+    const candidates: Array<{ gameId: number; endedAt: number; row: RankLogEntry | null }> = []
     for (const game of [...this._trackedGames]) {
       if (game.queueType !== queueType || game.endedAt === null) {
         continue
@@ -458,18 +484,35 @@ export class RankLogController {
         continue
       }
 
-      this._untrack(game.gameId)
-      return (
-        row ??
-        createEntry(owner, {
-          kind: 'game',
-          queueType,
-          occurredAt: game.endedAt,
-          gameId: game.gameId
-        })
-      )
+      candidates.push({ gameId: game.gameId, endedAt: game.endedAt, row })
     }
-    return null
+
+    if (candidates.length > 1) {
+      // 不止一局都可能是这次变化的主人（比如前一局其实是重开，战绩还没读到）：认不准就不认。
+      // 变化按对局先后到来，更早的几局要么就是这次的主人，要么等不到变化了，不再留着；
+      // 只有最后打完的那一局可能还在等自己的那一次。
+      candidates.slice(0, -1).forEach((candidate) => this._untrack(candidate.gameId))
+      this._context.logger.info(
+        `Rank change in ${queueType} fits ${candidates.length} watched games, none was picked`
+      )
+      return null
+    }
+
+    const [candidate] = candidates
+    if (!candidate) {
+      return null
+    }
+
+    this._untrack(candidate.gameId)
+    return (
+      candidate.row ??
+      createEntry(owner, {
+        kind: 'game',
+        queueType,
+        occurredAt: candidate.endedAt,
+        gameId: candidate.gameId
+      })
+    )
   }
 
   private async _pickHistoryRow(

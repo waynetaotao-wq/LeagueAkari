@@ -94,7 +94,9 @@ export function useReviewAutoArchive() {
   let isQueued = false
   /** 本次启动里已经补过历史的账号。 */
   let caughtUpKey = ''
+  // 每个账号各自的「不再读」名单和连续失败次数：只记在内存里，下次启动程序后重新试。
   const skipped = new Map<string, Set<number>>()
+  const failures = new Map<string, Map<number, number>>()
 
   function schedule(delay = START_DELAY_MS) {
     if (timer) clearTimeout(timer)
@@ -116,6 +118,8 @@ export function useReviewAutoArchive() {
     const isCatchUp = caughtUpKey !== key
     let skippedGames = skipped.get(key)
     if (!skippedGames) skipped.set(key, (skippedGames = new Set()))
+    let failedGames = failures.get(key)
+    if (!failedGames) failures.set(key, (failedGames = new Map()))
     isRunning = true
     controller = new AbortController()
     try {
@@ -136,7 +140,8 @@ export function useReviewAutoArchive() {
         maxGames: isCatchUp
           ? REVIEW_AUTO_ARCHIVE_CATCH_UP_MAX_GAMES
           : REVIEW_AUTO_ARCHIVE_MAX_GAMES,
-        skipped: skippedGames
+        skipped: skippedGames,
+        failures: failedGames
       })
       caughtUpKey = key
       if (result.archived || result.failed) {

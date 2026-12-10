@@ -665,7 +665,7 @@ reviewStudio:
     restartYes: 重新复盘
     restartNo: 取消
     incomplete:
-      length: 回答写到长度上限，没写完。
+      length: 回答没写完：写到了长度上限，或者连接中途断了。
       stopped: 已停止，回答不完整。
     full: 这次对话已经很长了。想继续问，请重新复盘，开始一段新的对话。
     saveFailed: 这段对话没能保存到本机，关闭程序后会丢失。
@@ -674,6 +674,7 @@ reviewStudio:
     disclaimer: AI 只看得到战绩和时间线数据，看不到录像。它的结论可能有错，仅供参考。
     unknownTime: 发给教练的资料里没有这个时刻：可能是它估的，也可能是记错了
     detail: '服务返回：{{message}}'
+    redirect: 这个地址会跳转到别的地址。请填写服务的接口地址，而不是它的网站地址。
     quick:
       laning: 对线期怎么打更好？
       deaths: 每次阵亡分别错在哪？
@@ -683,6 +684,7 @@ reviewStudio:
     errors:
       not-configured: 接口还没填完整。
       no-key: 还没有填写密钥。
+      key-mismatch: 保存的密钥不是为现在这个地址填写的，需要重新填写一次。
       invalid-request: 请求内容不完整，请重新复盘。
       busy: 另一局的回答还在写，稍后再试。
       auth: 密钥无效或已过期，请检查后重新填写。
@@ -698,6 +700,7 @@ reviewStudio:
       cancelled: 已停止。
       refused: AI 拒绝回答这次请求。
       empty: AI 没有返回任何内容，请重试。
+      output-limit: 模型把回答长度全用在了思考上，正文还没写就到了上限。请重试，或换一个模型。
       unknown: 出了点意外，请重试。
     setup:
       title: 接口设置
@@ -712,6 +715,7 @@ reviewStudio:
       model: 模型
       modelPlaceholder: 填模型名，以服务商的文档为准，例如 deepseek-chat
       customModel: 也可以直接输入别的模型名，按回车确认。
+      modelLooksLikeKey: 这看起来是密钥，请填到下面的「密钥」一栏。
       models:
         claude-opus-5-5: Claude Opus 5.5 · 分析最强
         claude-sonnet-5-5: Claude Sonnet 5.5 · 均衡
@@ -742,6 +746,8 @@ reviewStudio:
       keyRemoveConfirm: 删除保存在这台电脑上的密钥？
       keyInvalid: 这不像一个密钥：应为一串不含空格的英文字符。
       keyWriteFailed: 密钥没能写入本机。这次打开期间仍可使用，关闭程序后需要重新填写。
+      keyRemoveFailed: 密钥没能从这台电脑上删除，请再试一次。
+      keyNeedsAddress: 请先填好接口地址，再保存密钥。
       keyNote: 密钥只保存在这台电脑上，由系统加密，不写进日志，也不随设置导出。请求从本程序直接发往你选的服务。
       ollamaKey: 本机 Ollama 不校验密钥，随便填 8 个以上的英文字符即可。
       done: 完成

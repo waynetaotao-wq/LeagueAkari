@@ -1,14 +1,17 @@
 import { IAkariShardInitDispose, Shard } from '@shared/akari-shard'
 import {
+  AI_COACH_MODEL_LOOKS_LIKE_KEY,
   AI_COACH_PROVIDERS,
   type AiCoachProvider,
-  normalizeAiCoachBaseUrl
+  normalizeAiCoachBaseUrl,
+  readAiCoachOrigin,
+  resolveAiCoachBaseUrl
 } from '@shared/shards/ai-coach'
 import { app, safeStorage } from 'electron'
 import { join } from 'node:path'
 import { z } from 'zod'
 
-import { AkariIpcMain } from '../ipc'
+import { AkariIpcError, AkariIpcMain } from '../ipc'
 import { AkariLogger, LoggerFactoryMain } from '../logger-factory'
 import { MobxUtilsMain } from '../mobx-utils'
 import { NetworkMain } from '../network'
@@ -27,9 +30,6 @@ import { executeOpenAiCompatibleChat } from './openai-compatible-executor'
 import { AiCoachSettings, AiCoachState } from './state'
 
 const modelSchema = z.string().max(200)
-// 转换发生在类型校验之前，传进来的不一定是文字：不是文字的原样交给校验去拒绝。
-const trimSetting = ({ value }: { value: string }) =>
-  typeof value === 'string' ? value.trim() : value
 /** 地址写错时存成空，界面会提示还没填好，而不是带着错误的地址去请求。 */
 const normalizeUrlSetting = ({ value }: { value: string }) =>
   typeof value === 'string' ? (normalizeAiCoachBaseUrl(value) ?? '') : value
@@ -59,6 +59,30 @@ export class AiCoachMain implements IAkariShardInitDispose {
     _settingFactory: SettingFactoryMain
   ) {
     this._logger = _loggerFactory.create(AiCoachMain.id)
+    this._credentialLoader = new AiCoachCredentialLoader(
+      join(app.getPath('userData'), AI_COACH_CREDENTIAL_FILE),
+      safeStorage,
+      this._logger,
+      // 密钥认的是保存那一刻这家服务实际会被请求的地址。
+      (provider) => readAiCoachOrigin(resolveAiCoachBaseUrl(provider, this.settings))
+    )
+
+    // 转换发生在类型校验之前，传进来的不一定是文字：不是文字的原样交给校验去拒绝。
+    const acceptModel = ({ value }: { value: string }) => {
+      if (typeof value !== 'string') {
+        return value
+      }
+
+      const model = value.trim()
+      if (this._credentialLoader.looksLikeKey(model)) {
+        // 密钥被填进了模型一栏：不保存、不同步、不记日志，只让界面知道没收下。
+        throw new AkariIpcError(
+          'The model name looks like an API key',
+          AI_COACH_MODEL_LOOKS_LIKE_KEY
+        )
+      }
+      return model
+    }
     this._settingService = _settingFactory.register(
       AiCoachMain.id,
       {
@@ -69,7 +93,7 @@ export class AiCoachMain implements IAkariShardInitDispose {
         anthropicModel: {
           default: this.settings.anthropicModel,
           schema: modelSchema,
-          transform: trimSetting
+          transform: acceptModel
         },
         anthropicBaseUrl: {
           default: this.settings.anthropicBaseUrl,
@@ -84,7 +108,7 @@ export class AiCoachMain implements IAkariShardInitDispose {
         openaiModel: {
           default: this.settings.openaiModel,
           schema: modelSchema,
-          transform: trimSetting
+          transform: acceptModel
         }
       },
       this.settings
@@ -98,11 +122,6 @@ export class AiCoachMain implements IAkariShardInitDispose {
       settings: this.settings,
       state: this.state
     }
-    this._credentialLoader = new AiCoachCredentialLoader(
-      join(app.getPath('userData'), AI_COACH_CREDENTIAL_FILE),
-      safeStorage,
-      this._logger
-    )
     this._chatController = new AiCoachChatController(
       this._context,
       this._credentialLoader,
@@ -130,6 +149,8 @@ export class AiCoachMain implements IAkariShardInitDispose {
     this._mobxUtils.propSync(AiCoachMain.id, 'state', this.state, [
       'hasAnthropicKey',
       'hasOpenaiKey',
+      'anthropicKeyMismatch',
+      'openaiKeyMismatch',
       'canPersistKeys'
     ])
     this._ipcHandlers.register()

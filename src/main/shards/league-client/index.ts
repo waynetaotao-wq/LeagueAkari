@@ -159,8 +159,9 @@ export class LeagueClientMain implements IAkariShardInitDispose {
       const p2 = await getPidsByName(LeagueClientMain.PROCESS_NAME)
 
       if (p1.length === 0 && p2.length === 1) {
-        const { certificate, ...rest } = lastConnectedClient
-        this._logger.info('Trying to resume connection', rest)
+        // [lolps] 日志只记端口、pid 和大区；authToken / riotClientAuthToken 是客户端密码，不能进日志
+        const { port, pid, region, rsoPlatformId } = lastConnectedClient
+        this._logger.info('Trying to resume connection', { port, pid, region, rsoPlatformId })
 
         this._shouldHaveOneAttempt = true
         this.state.setConnectingClient(lastConnectedClient)
@@ -360,8 +361,9 @@ export class LeagueClientMain implements IAkariShardInitDispose {
       () => [this.state.auth, this.state.connectionState] as const,
       ([a, s]) => {
         if (a) {
-          const { certificate, ...rest } = a
-          this._logger.debug(`LCU state changed: ${s}`, rest)
+          // [lolps] 同上：任何日志级别都不记 authToken / riotClientAuthToken
+          const { port, pid, region, rsoPlatformId } = a
+          this._logger.debug(`LCU state changed: ${s}`, { port, pid, region, rsoPlatformId })
         } else {
           this._logger.debug(`LCU state changed: ${s}`, a)
         }
@@ -476,9 +478,10 @@ export class LeagueClientMain implements IAkariShardInitDispose {
       return
     }
 
-    const { certificate, ...rest } = cmd
+    // [lolps] 连不上时每 2 秒会重试一次并再记一行：只记端口、pid 和大区，不记两个 token
+    const { port, pid, region, rsoPlatformId } = cmd
 
-    this._logger.info('Target client', rest)
+    this._logger.info('Target client', { port, pid, region, rsoPlatformId })
 
     this.state.setConnecting()
 

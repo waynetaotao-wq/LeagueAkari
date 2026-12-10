@@ -280,7 +280,7 @@ import {
   NText,
   useThemeVars
 } from 'naive-ui'
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Line } from 'vue-chartjs'
 
 import { normalizeReviewPosition } from './analysis'
@@ -291,6 +291,8 @@ ChartJS.register(LinearScale, PointElement, LineElement, Tooltip)
 const PAGE_SIZE = 40
 /** 曲线最多画最近这么多次读数，再多就看不清单局了。 */
 const MAX_CHART_POINTS = 400
+/** 页面开着的时候，隔这么久对一次表。 */
+const NOW_REFRESH_MS = 60_000
 
 const props = defineProps<{ puuid: string; sgpServerId: string; active: boolean }>()
 const emit = defineEmits<{ open: [gameId: number] }>()
@@ -367,6 +369,17 @@ watch(
 )
 watch(queueType, () => {
   visibleCount.value = PAGE_SIZE
+})
+
+// 连败提醒和「今天」那一行都按当前时间算：只在读取日志时对表的话，页面一直开着就会停在旧时刻。
+let nowTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  nowTimer = setInterval(() => {
+    now.value = Date.now()
+  }, NOW_REFRESH_MS)
+})
+onBeforeUnmount(() => {
+  if (nowTimer !== undefined) clearInterval(nowTimer)
 })
 
 const RESULT_KEYS: Record<NonNullable<RankLogSyncResult['reason']>, string> = {

@@ -8,6 +8,7 @@ import {
   type DraftMeta,
   blindCandidates,
   buildBlindTargetPool,
+  extendCandidates,
   opponentChampionId,
   rankBlindBans
 } from './blind-model'
@@ -166,10 +167,19 @@ export function useDraftAdvisor() {
         game.draftMatchHistory[current.self.puuid]?.queueId === current.queueId)
     )
   })
+  /** [lolps] The local player's champion mastery: practice the recent ranked games do not show. */
+  const ownMastery = computed(() =>
+    game.selfPuuid ? (game.championMastery[game.selfPuuid] ?? null) : null
+  )
   const candidates = computed(() => {
     const current = context.value
     if (!current) return []
     const own = histories.value[current.self.puuid]
+    // Older mains and lane suggestions fill in for a small pool. While the record or the
+    // mastery is still being read the pool only looks small, and what is added now would be
+    // replaced a second later; the mastery gets the same short wait as the rank.
+    const lanes =
+      ownHistorySettled.value && (ownMastery.value || rankWaited.value) ? meta.value : null
     return current.mode === 'blind'
       ? blindCandidates(
           current,
@@ -178,17 +188,27 @@ export function useDraftAdvisor() {
           comfortable.value,
           leagueClient.champSelect.currentPickableChampionIds,
           leagueClient.champSelect.disabledChampionIds,
-          // Lane suggestions fill in for a small pool; while the record is still being read the
-          // pool only looks small, and suggesting now would be replaced a second later.
-          ownHistorySettled.value ? meta.value : null
+          lanes,
+          ownMastery.value
         )
-      : pickCandidates(
+      : extendCandidates(
+          pickCandidates(
+            current,
+            own,
+            role.value,
+            comfortable.value,
+            leagueClient.champSelect.currentPickableChampionIds,
+            leagueClient.champSelect.disabledChampionIds
+          ),
           current,
-          own,
           role.value,
           comfortable.value,
           leagueClient.champSelect.currentPickableChampionIds,
-          leagueClient.champSelect.disabledChampionIds
+          leagueClient.champSelect.disabledChampionIds,
+          lanes,
+          ownMastery.value,
+          Date.now(),
+          false
         )
   })
   const samples = computed(() =>

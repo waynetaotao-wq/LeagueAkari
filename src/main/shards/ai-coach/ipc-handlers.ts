@@ -1,4 +1,8 @@
-import type { AiCoachChatRequest, AiCoachDeltaEvent } from '@shared/shards/ai-coach'
+import {
+  AI_COACH_PROVIDERS,
+  type AiCoachChatRequest,
+  type AiCoachDeltaEvent
+} from '@shared/shards/ai-coach'
 
 import type { AiCoachChatController } from './chat-controller'
 import type { AiCoachMainContext } from './context'
@@ -12,7 +16,7 @@ export class AiCoachIpcHandlers {
   ) {}
 
   register() {
-    const { ipc, namespace, state } = this._context
+    const { ipc, mobxUtils, namespace, settings, state } = this._context
 
     // 回答的片段只发回发起请求的那个窗口。
     ipc.onCall(namespace, 'chat', (event, request: AiCoachChatRequest) => {
@@ -48,11 +52,17 @@ export class AiCoachIpcHandlers {
 
     state.setCanPersistKeys(this._credentialLoader.canPersist)
     this._syncKeyState()
+    // 密钥只认填写时的地址：地址一变，就重新判断存着的密钥还能不能用。
+    mobxUtils.reaction(
+      () => [settings.anthropicBaseUrl, settings.openaiBaseUrl],
+      () => this._syncKeyState()
+    )
   }
 
   private _syncKeyState() {
     const { state } = this._context
-    state.setHasKey('anthropic', this._credentialLoader.has('anthropic'))
-    state.setHasKey('openai-compatible', this._credentialLoader.has('openai-compatible'))
+    for (const provider of AI_COACH_PROVIDERS) {
+      state.setKeyStatus(provider, this._credentialLoader.status(provider))
+    }
   }
 }

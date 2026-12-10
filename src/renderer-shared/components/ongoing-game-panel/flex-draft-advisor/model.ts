@@ -56,6 +56,59 @@ export interface PoolChampion {
   recencyWins?: number
   /** Suggested from the lane's statistics because the player's own pool there is too small. */
   suggested?: boolean
+  /**
+   * [lolps] Practice that the recent games do not show: what the client's champion mastery says
+   * about older games on the champion, in recent games' worth (see masteryExperience).
+   */
+  experience?: number
+  /** The client's mastery points on the champion, to tell the user why it is listed. */
+  masteryPoints?: number
+  /** Listed for its mastery: an older main the recent ranked games of this lane do not contain. */
+  fromMastery?: boolean
+}
+
+/** What the advisor reads from the client's champion mastery. */
+export interface ChampionMastery {
+  championPoints: number
+  /** Epoch milliseconds of the last game on the champion, in any queue. */
+  lastPlayTime: number
+}
+
+/**
+ * A game earns some hundreds of mastery points, more for a win and a good grade. 750 is taken as
+ * the usual amount; it only has to be right to within a factor, since practice saturates.
+ */
+const MASTERY_POINTS_PER_GAME = 750
+/** Beyond this many older games nothing more is learnt that still counts. */
+const MASTERY_MAX_OLDER_GAMES = 300
+/** One game from before the recent record is worth this much of a recent one. */
+const OLDER_GAME_WORTH = 0.15
+/** What was learnt fades when the champion is left alone: half of it in a year. */
+const MASTERY_RUST_HALF_LIFE_DAYS = 365
+
+/**
+ * [lolps] How much practice the champion mastery adds to the recent record, in recent games'
+ * worth. The recent games (the last fifty ranked ones) say nothing about a main of last season
+ * or a champion played in normal games; the mastery points do. Older games count for less than
+ * recent ones and fade while the champion is not played. An estimate, not a measurement.
+ */
+export function masteryExperience(
+  mastery: ChampionMastery | undefined,
+  recentGames: number,
+  now = Date.now()
+) {
+  if (!mastery || !Number.isFinite(mastery.championPoints) || mastery.championPoints <= 0) return 0
+  const older = Math.max(
+    0,
+    Math.min(MASTERY_MAX_OLDER_GAMES, mastery.championPoints / MASTERY_POINTS_PER_GAME) -
+      Math.max(0, recentGames)
+  )
+  // No date: assume one half-life rather than "played yesterday".
+  const idleDays =
+    Number.isFinite(mastery.lastPlayTime) && mastery.lastPlayTime > 0
+      ? Math.max(0, (now - mastery.lastPlayTime) / DAY)
+      : MASTERY_RUST_HALF_LIFE_DAYS
+  return OLDER_GAME_WORTH * older * 0.5 ** (idleDays / MASTERY_RUST_HALF_LIFE_DAYS)
 }
 
 export interface DraftPlayer {
@@ -874,7 +927,11 @@ function effectiveWins(champion: PoolChampion) {
  */
 export function familiarity(champion: PoolChampion) {
   const games = effectiveGames(champion)
-  return (0.045 * games) / (games + 8) + (effectiveWins(champion) - games / 2) / (games + 120)
+  // Older games known from the champion mastery add to the practice, never to the results.
+  const practised = games + Math.max(0, champion.experience ?? 0)
+  return (
+    (0.045 * practised) / (practised + 8) + (effectiveWins(champion) - games / 2) / (games + 120)
+  )
 }
 
 /**
@@ -1493,6 +1550,8 @@ export function rankPicks(
         Number(b.score !== null) - Number(a.score !== null) ||
         (b.score ?? 0) - (a.score ?? 0) ||
         b.games - a.games ||
+        // [lolps] Neither has recent games: the one practised more in the past goes first.
+        (b.experience ?? 0) - (a.experience ?? 0) ||
         a.championId - b.championId
     )
 }

@@ -1,8 +1,10 @@
 /**
  * [lolps] 海克斯大乱斗（ARAM: Mayhem）阵容选择打分器
  *
- * 数据：OP.GG Mayhem 专属面（原版已接入）——
+ * 数据：当前数据源的 Mayhem 概览——
  *   champions（该模式英雄胜率）+ synergies（英雄组合协同胜率）。
+ *   只有腾讯 101（qq101）数据源提供这两项；OP.GG 的 Mayhem 概览只有英雄强度分级，
+ *   没有胜率也没有组合协同，因此默认的 OP.GG 数据源下“大乱斗帮我选”不会出现。
  * 决策：对"你当前可拿的英雄"（手持 + 板凳）逐个打分排序：
  *   分数 = 该英雄 Mayhem 胜率(基分) + 与我方已确认英雄的协同修正（组合胜率相对 50% 的偏离）。
  */
@@ -198,7 +200,5 @@ export function scoreMayhemPicks(
     })
   }
 
-  return advices.sort(
-    (a, b) => b.score - a.score || (b.baseWinRate ?? -1) - (a.baseWinRate ?? -1)
-  )
+  return advices.sort((a, b) => b.score - a.score || (b.baseWinRate ?? -1) - (a.baseWinRate ?? -1))
 }

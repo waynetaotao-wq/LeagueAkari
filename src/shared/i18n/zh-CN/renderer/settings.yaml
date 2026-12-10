@@ -63,7 +63,7 @@ settings:
           butter: 奶油黄
     selfUpdate:
       title: 应用更新
-      temporarilyUnsupported: 当前平台暂不支持应用内更新。更新检查与自动更新已停用。
+      temporarilyUnsupported: '定制版不走官方的更新通道（官方更新会把定制版覆盖成官方版），新版本单独提供。更新检查与自动更新已停用。'
       autoCheckUpdates:
         label: 自动检查更新
         description: 周期性检查是否有新版本

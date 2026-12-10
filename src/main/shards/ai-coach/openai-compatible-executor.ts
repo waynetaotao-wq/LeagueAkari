@@ -102,6 +102,10 @@ export async function executeOpenAiCompatibleChat(
     let usage: AiCoachUsage | null = null
     let model = input.model
     let streamError: string | null = null
+    // 服务有没有说回答到此为止（[DONE]，或者整段一次给完）。
+    let finished = false
+    // 流里一个事件也读不懂时，它开头的原文：多半是中间的代理返回的一句说明。
+    let unreadable = ''
 
     const contentType = response.headers.get('content-type') ?? ''
     if (contentType.includes('text/html')) {
@@ -127,14 +131,22 @@ export async function executeOpenAiCompatibleChat(
       usage = readOpenAiUsage(value.usage)
       if (typeof value.model === 'string') model = value.model
       if (value.error) streamError = readErrorMessage(body)
+      finished = true
     } else {
       if (!response.body) {
         return failed('empty')
       }
 
+      let understood = false
+      let head = ''
       const parser = createSseDataParser((data) => {
         const chunk = readOpenAiStreamChunk(data)
-        if (!chunk || chunk.done) return
+        if (!chunk) return
+        understood = true
+        if (chunk.done) {
+          finished = true
+          return
+        }
         if (chunk.error) {
           streamError = chunk.error
           return
@@ -151,10 +163,24 @@ export async function executeOpenAiCompatibleChat(
       for (;;) {
         const { done, value } = await reader.read()
         if (done) break
-        parser.push(decoder.decode(value, { stream: true }))
+        const piece = decoder.decode(value, { stream: true })
+        if (!understood && head.length < AI_COACH_MAX_ERROR_MESSAGE_LENGTH) head += piece
+        parser.push(piece)
+        if (finished) {
+          // 服务说了 [DONE] 却不断开连接：回答已经完整，不再等它。
+          void reader.cancel().catch(() => {})
+          break
+        }
       }
       parser.push(decoder.decode())
       parser.flush()
+      if (!understood) {
+        // 空行和以冒号开头的保活注释不算服务说的话。
+        unreadable = head
+          .split(/\r\n|\n|\r/)
+          .filter((line) => line.trim() && !line.startsWith(':'))
+          .join('\n')
+      }
     }
 
     if (streamError) {
@@ -164,12 +190,13 @@ export async function executeOpenAiCompatibleChat(
       return failed('refused')
     }
     if (!text.trim()) {
-      return failed('empty')
+      return unreadable ? failed('server', unreadable) : failed('empty')
     }
     return {
       result: 'ok',
       text,
-      truncated: finishReason === 'length',
+      // 没有结束原因也没有 [DONE] 就断了的流，多半是被中途掐断的：不能当成完整的回答。
+      truncated: finishReason === 'length' || (!finished && finishReason === null),
       usage: usage ?? { inputTokens: null, outputTokens: null, cachedInputTokens: null },
       model
     }

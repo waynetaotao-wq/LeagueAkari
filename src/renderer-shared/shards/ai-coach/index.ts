@@ -66,11 +66,16 @@ export class AiCoachRenderer implements IAkariShardInitDispose {
     return this._ipc.call(AI_COACH_MAIN_NAMESPACE, 'setApiKey', provider, key)
   }
 
+  /** Resolves false when the key could not be removed from this computer; it is then still saved. */
   clearApiKey(provider: AiCoachProvider): Promise<boolean> {
     return this._ipc.call(AI_COACH_MAIN_NAMESPACE, 'clearApiKey', provider)
   }
 
   setSetting(key: 'provider', value: AiCoachProvider): Promise<unknown>
+  /**
+   * Rejects with the code `AI_COACH_MODEL_LOOKS_LIKE_KEY` when a model name is refused because
+   * it looks like a key; nothing is saved then.
+   */
   setSetting(key: Exclude<AiCoachSettingKey, 'provider'>, value: string): Promise<unknown>
   setSetting(key: AiCoachSettingKey, value: string) {
     return this._settingUtils.set(AI_COACH_MAIN_NAMESPACE, key, value)

@@ -2,8 +2,14 @@ import type { LaneName } from '@shared/utils/lane-assignment'
 
 const IN_GAME_PHASES = new Set(['GameStart', 'InProgress', 'Reconnect'])
 
-/** 仅约束自动写入；选人预览始终展示当前最可能的已选英雄。 */
+/** 仅约束自动写入；达到 MATCHUP_PREVIEW_MIN_PROBABILITY 的候选低于此值时仍可预览。 */
 export const MATCHUP_AUTO_APPLY_MIN_PROBABILITY = 0.6
+
+/**
+ * 自动推测的分路倾向低于此值时几乎不可能是对位：不作为候选展示，也不为其请求
+ * 对位构筑、克制表与 Bz 攻略。手动指定的对手不受此限制。
+ */
+export const MATCHUP_PREVIEW_MIN_PROBABILITY = 0.1
 
 export interface MatchupSessionIdentity {
   sessionId: string | null
@@ -208,7 +214,7 @@ export function resolveScopedMatchupTarget(input: {
     automatic?.championId &&
     enemies.has(automatic.championId) &&
     Number.isFinite(automatic.probability) &&
-    automatic.probability > 0 &&
+    automatic.probability >= MATCHUP_PREVIEW_MIN_PROBABILITY &&
     automatic.probability <= 1
   ) {
     return {

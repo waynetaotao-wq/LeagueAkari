@@ -51,7 +51,7 @@ export class ChampionDataMainSourceLoader implements ChampionDataSourceLoader {
     private readonly _lolpsApi: LolpsHttpApiAxiosHelper,
     private readonly _mayhemWeb: {
       http: AxiosInstance
-      getSlug: (championId: number) => Promise<string | null>
+      getSlug: (championId: number, signal?: AbortSignal) => Promise<string | null>
     }
   ) {}
 
@@ -164,27 +164,31 @@ export class ChampionDataMainSourceLoader implements ChampionDataSourceLoader {
     options: ChampionDataLoadOptions
   ): Promise<ChampionDataDetails | null> {
     if (query.mode === 'aram_mayhem') {
-      const slug = await this._mayhemWeb.getSlug(championId)
+      // Only the two pages need the slug: look it up alongside the JSON requests instead of in
+      // front of them, and let the caller's cancellation reach it.
+      const slugLookup = this._mayhemWeb.getSlug(championId, options.signal)
       const getPage = async (section: 'items' | 'augments') => {
+        const slug = await slugLookup
         if (!slug || !/^[a-z0-9]+$/.test(slug)) throw new Error('Unknown Mayhem champion slug')
         const locale = section === 'augments' ? '/zh-cn' : ''
         const response = await this._mayhemWeb.http.get<string>(
           `https://op.gg${locale}/lol/modes/aram-mayhem/${slug}/${section}`,
           { signal: options.signal, responseType: 'text', headers: { 'Accept-Language': 'en-US' } }
         )
-        return response.data
+        return { page: response.data, slug }
       }
       const [tiers, augments, itemsPage, augmentsPage] = await Promise.allSettled([
         this._opggApi.getAramMayhemTiers(options),
         this._opggApi.getAramMayhemChampionAugments(championId, options),
-        getPage('items').then((page) => parseOpggMayhemItems(page, slug!)),
-        getPage('augments').then((page) => parseOpggMayhemAugments(page, slug!))
+        getPage('items').then(({ page, slug }) => parseOpggMayhemItems(page, slug)),
+        getPage('augments').then(({ page, slug }) => parseOpggMayhemAugments(page, slug))
       ])
       options.signal?.throwIfAborted()
       if (tiers.status === 'rejected') throw tiers.reason
       const tierItem = tiers.value.data.data.find((item) => item.champion_id === championId)
       if (!tierItem) return null
       for (const [label, result] of [
+        ['Mayhem augments API', augments],
         ['Mayhem items', itemsPage],
         ['Mayhem augment resources', augmentsPage]
       ] as const)

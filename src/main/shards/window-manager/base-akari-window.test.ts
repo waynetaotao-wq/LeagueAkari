@@ -91,21 +91,31 @@ class TestAkariWindow extends BaseAkariWindow<any, any> {
   }
 }
 
+/**
+ * 按 Windows 上的表现建模：最小化的窗口 isVisible() 一律是 false（不论它是否隐藏着），
+ * restore() 会让隐藏着的窗口变成可见，hide() 不改变最小化状态。
+ */
 function createNativeWindow(options: { visible: boolean; minimized?: boolean }) {
   let visible = options.visible
+  let minimized = options.minimized ?? false
   return {
-    isMinimized: vi.fn(() => options.minimized ?? false),
-    isVisible: vi.fn(() => visible),
+    isMinimized: vi.fn(() => minimized),
+    isVisible: vi.fn(() => visible && !minimized),
     show: vi.fn(() => {
       visible = true
+      minimized = false
     }),
     showInactive: vi.fn(() => {
       visible = true
+      minimized = false
     }),
     hide: vi.fn(() => {
       visible = false
     }),
-    restore: vi.fn(),
+    restore: vi.fn(() => {
+      visible = true
+      minimized = false
+    }),
     focus: vi.fn()
   }
 }
@@ -164,6 +174,71 @@ describe('BaseAkariWindow visibility recovery', () => {
 
     expect(nativeWindow.hide).not.toHaveBeenCalled()
     expect(akariWindow.state.show).toBe(false)
+  })
+})
+
+describe('BaseAkariWindow minimized windows', () => {
+  /** 显示着、被用户最小化到任务栏的窗口 */
+  function createMinimizedWindow() {
+    const context = createContext()
+    const akariWindow = new TestAkariWindow(context, true)
+    const nativeWindow = createNativeWindow({ visible: true, minimized: true })
+    akariWindow.attachWindow(nativeWindow)
+    return { akariWindow, nativeWindow }
+  }
+
+  it('hides a minimized window once and does not hide it again while it stays hidden', () => {
+    const { akariWindow, nativeWindow } = createMinimizedWindow()
+
+    akariWindow.hide()
+    expect(nativeWindow.hide).toHaveBeenCalledOnce()
+    expect(akariWindow.state.show).toBe(false)
+
+    // 之后再要求隐藏（例如客户端连接状态每变一次）不再下发
+    akariWindow.hide()
+    akariWindow.hide()
+    expect(nativeWindow.hide).toHaveBeenCalledOnce()
+  })
+
+  it.each(['showOrRestore', 'show'] as const)(
+    'restores and then really shows a window that was hidden while minimized (%s)',
+    (showMethod) => {
+      const { akariWindow, nativeWindow } = createMinimizedWindow()
+      akariWindow.hide()
+
+      akariWindow[showMethod]()
+
+      expect(nativeWindow.restore).toHaveBeenCalledOnce()
+      expect(nativeWindow.show).toHaveBeenCalledOnce()
+      expect(nativeWindow.restore.mock.invocationCallOrder[0]).toBeLessThan(
+        nativeWindow.show.mock.invocationCallOrder[0]
+      )
+      expect(akariWindow.state.show).toBe(true)
+    }
+  )
+
+  it('shows such a window without focusing it when asked not to take focus', () => {
+    const { akariWindow, nativeWindow } = createMinimizedWindow()
+    akariWindow.hide()
+
+    akariWindow.showOrRestore(true)
+
+    expect(nativeWindow.restore).toHaveBeenCalledOnce()
+    expect(nativeWindow.showInactive).toHaveBeenCalledOnce()
+    expect(nativeWindow.show).not.toHaveBeenCalled()
+    expect(nativeWindow.focus).not.toHaveBeenCalled()
+  })
+
+  it('only restores a minimized window that was never hidden', () => {
+    const { akariWindow, nativeWindow } = createMinimizedWindow()
+
+    akariWindow.showOrRestore()
+
+    expect(nativeWindow.restore).toHaveBeenCalledOnce()
+    expect(nativeWindow.show).not.toHaveBeenCalled()
+    expect(nativeWindow.showInactive).not.toHaveBeenCalled()
+    expect(nativeWindow.focus).toHaveBeenCalledOnce()
+    expect(akariWindow.state.show).toBe(true)
   })
 })
 
@@ -256,8 +331,24 @@ async function launchPersistentWindow(
   window.createWindow()
   const nativeWindow = window.window as unknown as PersistentNativeWindow
   nativeWindow.emit('ready-to-show')
-  return { window, nativeWindow, service }
+  return { context, window, nativeWindow, service }
 }
+
+describe('BaseAkariWindow event log', () => {
+  it('records when a window is minimized and when it is restored', async () => {
+    const { context, nativeWindow } = await launchPersistentWindow(new Map(), {})
+
+    nativeWindow.emit('minimize')
+    nativeWindow.emit('restore')
+
+    expect(context.logger.info).toHaveBeenCalledWith(
+      'BrowserWindow minimize (window-manager-main/test-window)'
+    )
+    expect(context.logger.info).toHaveBeenCalledWith(
+      'BrowserWindow restore (window-manager-main/test-window)'
+    )
+  })
+})
 
 describe('BaseAkariWindow optional maximized-state persistence', () => {
   const key = 'window-manager-main/test-window/maximized'

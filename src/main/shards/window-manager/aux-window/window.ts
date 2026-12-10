@@ -195,6 +195,20 @@ export class AkariAuxWindow extends BaseAkariWindow<AuxWindowState, AuxWindowSet
   /** 上一次是否由显示时机逻辑主动隐藏（用于识别"被系统误认为可见"的黑窗） */
   private _hiddenByTiming = false
 
+  /**
+   * [lolps] 用户自己把窗口打开（托盘菜单、主窗口按钮）之后，它就不再是"被时机逻辑藏着"的窗口：
+   * 否则之后时机变为显示时，会把他正看着的窗口当成黑窗，先隐藏再显示一遍。
+   */
+  override showOrRestore(inactive = false) {
+    this._hiddenByTiming = false
+    super.showOrRestore(inactive)
+  }
+
+  override show(inactive = false) {
+    this._hiddenByTiming = false
+    super.show(inactive)
+  }
+
   private _showAndEnsurePainted() {
     const cameFromHidden = this._hiddenByTiming
     this._hiddenByTiming = false
@@ -206,7 +220,9 @@ export class AkariAuxWindow extends BaseAkariWindow<AuxWindowState, AuxWindowSet
       )
       // 我们明明隐藏过，系统却说它可见：这正是"窗口在、内容黑"的状态，先真隐藏再显示以重建
       if (cameFromHidden && nativeVisible) {
-        this._logger.warn('[lolps] aux window reports visible after our hide; forcing hide/show cycle')
+        this._logger.warn(
+          '[lolps] aux window reports visible after our hide; forcing hide/show cycle'
+        )
         try {
           before.hide()
         } catch {}
@@ -220,7 +236,8 @@ export class AkariAuxWindow extends BaseAkariWindow<AuxWindowState, AuxWindowSet
     if (!win || win.isDestroyed()) return
     if (cameFromHidden) {
       if (win.isMinimized()) {
-        this._logger.warn('[lolps] aux window was minimized while hidden; restoring then showing')
+        // 用户把它最小化后又轮到时机逻辑隐藏，是日常路径而非异常：记 info
+        this._logger.info('[lolps] aux window was minimized while hidden; restoring then showing')
         try {
           win.restore()
         } catch {}

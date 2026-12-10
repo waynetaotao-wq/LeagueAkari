@@ -484,10 +484,13 @@ export abstract class BaseAkariWindow<
     })
 
     this._window.on('minimize', () => {
+      // [lolps] 与 show / hide 一样留一行日志：排查“窗口去哪了”时要能看出它是何时被最小化、何时还原的
+      this._logger.info(`BrowserWindow minimize (${this._namespace})`)
       runInAction(() => (this.state.status = 'minimized'))
     })
 
     this._window.on('restore', () => {
+      this._logger.info(`BrowserWindow restore (${this._namespace})`)
       runInAction(() => (this.state.status = this._window?.isMaximized() ? 'maximized' : 'normal'))
     })
 
@@ -687,11 +690,35 @@ export abstract class BaseAkariWindow<
     }
   }
 
+  /**
+   * [lolps] 还原最小化的窗口。
+   *
+   * 隐藏着又被最小化的窗口如果只 restore()，系统把它当作可见了，但 Chromium 没走真正的显示流程：
+   * 窗口在、内容没画出来。所以这种情况还原之后再显示一次。
+   * 最小化的窗口 isVisible() 一律是 false，它是否还隐藏着只能看 state.show。
+   */
+  private _restoreMinimizedWindow(inactive: boolean) {
+    if (!this._window) {
+      return
+    }
+
+    const wasHidden = !this.state.show
+    this._window.restore()
+
+    if (wasHidden) {
+      if (inactive) {
+        this._window.showInactive()
+      } else {
+        this._window.show()
+      }
+    }
+  }
+
   showOrRestore(inactive = false) {
     if (this._window) {
       this._restoreMaximizedState()
       if (this._window.isMinimized()) {
-        this._window.restore()
+        this._restoreMinimizedWindow(inactive)
 
         if (!inactive) {
           this._window.focus()
@@ -739,7 +766,7 @@ export abstract class BaseAkariWindow<
     }
 
     if (this._window.isMinimized()) {
-      this._window.restore()
+      this._restoreMinimizedWindow(inactive)
 
       if (!inactive) {
         this._window.focus()
@@ -773,7 +800,9 @@ export abstract class BaseAkariWindow<
       return
     }
 
-    if (this._window.isVisible() || this._window.isMinimized()) {
+    // [lolps] 最小化的窗口 isVisible() 也是 false：它还显示着（留在任务栏里）时仍要真正隐藏，
+    // 已经隐藏的就不再重复下发 hide（每下发一次都会多一次 hide 事件）
+    if (this._window.isVisible() || (this._window.isMinimized() && this.state.show)) {
       this._window.hide()
     }
 

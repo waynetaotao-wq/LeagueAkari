@@ -86,3 +86,80 @@ describe('AkariManager init timing', () => {
     expect(logger.error).not.toHaveBeenCalled()
   })
 })
+
+describe('AkariManager dispose', () => {
+  function createShards(disposed: string[]) {
+    class FirstShard {
+      static id = 'first-shard'
+      static priority = 0
+      static dependencies: string[] = []
+
+      async onDispose() {
+        disposed.push(FirstShard.id)
+      }
+    }
+
+    class BrokenShard {
+      static id = 'broken-shard'
+      static priority = 0
+      static dependencies = [FirstShard.id]
+
+      async onDispose() {
+        disposed.push(BrokenShard.id)
+        throw new Error('cleanup failed')
+      }
+    }
+
+    class AlsoBrokenShard {
+      static id = 'also-broken-shard'
+      static priority = 0
+      static dependencies = [BrokenShard.id]
+
+      async onDispose() {
+        disposed.push(AlsoBrokenShard.id)
+        throw new Error('still running')
+      }
+    }
+
+    class LastShard {
+      static id = 'last-shard'
+      static priority = 0
+      static dependencies = [AlsoBrokenShard.id]
+
+      async onDispose() {
+        disposed.push(LastShard.id)
+      }
+    }
+
+    return [FirstShard, BrokenShard, AlsoBrokenShard, LastShard] as ExternalShardConstructor[]
+  }
+
+  it('lets every shard clean up even when some of them fail, then reports all failures', async () => {
+    const disposed: string[] = []
+    const manager = new AkariManager()
+    createShards(disposed).forEach((shard) => manager.useExternal(shard))
+    await manager.setup()
+
+    const failure = await manager.dispose().then(
+      () => null,
+      (error: Error) => error
+    )
+
+    // 后初始化的先清理；坏掉的两个没有挡住排在它们后面的模块
+    expect(disposed).toEqual(['last-shard', 'also-broken-shard', 'broken-shard', 'first-shard'])
+    expect(failure?.message).toContain('also-broken-shard (still running)')
+    expect(failure?.message).toContain('broken-shard (cleanup failed)')
+    expect(failure?.cause).toMatchObject({ message: 'still running' })
+    // 清理已经做完：管理器回到未启动状态
+    expect(manager.getInstance('first-shard')).toBeUndefined()
+    await expect(manager.dispose()).rejects.toThrow('Not setup yet')
+  })
+
+  it('resolves when every shard cleans up', async () => {
+    const manager = new AkariManager()
+    manager.useExternal(FastShard as ExternalShardConstructor)
+    await manager.setup()
+
+    await expect(manager.dispose()).resolves.toBeUndefined()
+  })
+})

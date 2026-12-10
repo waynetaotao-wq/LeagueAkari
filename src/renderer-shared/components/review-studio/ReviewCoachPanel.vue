@@ -137,9 +137,7 @@
             <div class="coach-alert">
               <div>
                 <div>{{ t(`coach.errors.${conversation.error.code}`) }}</div>
-                <div v-if="conversation.error.message" class="coach-alert-detail">
-                  {{ t('coach.detail', { message: conversation.error.message }) }}
-                </div>
+                <div v-if="errorDetail" class="coach-alert-detail">{{ errorDetail }}</div>
               </div>
               <div class="coach-alert-actions">
                 <NButton
@@ -261,6 +259,7 @@
 </template>
 
 <script setup lang="ts">
+import { AI_COACH_REDIRECT_MESSAGE } from '@shared/shards/ai-coach'
 import { useTranslation } from 'i18next-vue'
 import { NAlert, NButton, NEmpty, NInput, NModal, NPopconfirm, NSpin, NTag, NText } from 'naive-ui'
 import { computed, nextTick, ref, watch } from 'vue'
@@ -290,6 +289,7 @@ const QUICK_QUESTIONS = ['laning', 'deaths', 'items', 'midgame', 'loadout'] as c
 const SETUP_ERRORS = new Set([
   'not-configured',
   'no-key',
+  'key-mismatch',
   'auth',
   'permission',
   'billing',
@@ -402,6 +402,14 @@ const showQuickQuestions = computed(
 const needsSetup = computed(
   () => !!conversation.value.error && SETUP_ERRORS.has(conversation.value.error.code)
 )
+/** 服务自己的说明原样显示；地址会跳转是程序自己发现的，用界面的语言来说。 */
+const errorDetail = computed(() => {
+  const message = conversation.value.error?.message
+  if (!message) return ''
+  return message === AI_COACH_REDIRECT_MESSAGE
+    ? t('coach.redirect')
+    : t('coach.detail', { message })
+})
 const usageText = computed(() => {
   const { usage, model } = conversation.value
   if (!usage || !model || usage.inputTokens === null || usage.outputTokens === null) return ''

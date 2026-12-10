@@ -7,6 +7,7 @@ import {
   blindCandidates,
   buildBlindTargetPool,
   championOpponent,
+  extendCandidates,
   inferEnemyLane,
   opponentChampionId,
   rankBlindBans
@@ -19,6 +20,7 @@ import {
   type PoolChampion,
   createPoolOutlook,
   getDraftContext,
+  pickCandidates,
   pickCounterExposure,
   rankPicks,
   readPlayerHistory
@@ -600,6 +602,181 @@ describe('the local player’s candidates in an anonymous draft', () => {
     expect(
       ids(blindCandidates(locked, undefined, 'utility', null, everything, new Set(), meta))
     ).toEqual([16])
+  })
+})
+
+describe('older mains known from the champion mastery', () => {
+  const meta = createMetaFixture()
+  const day = 86_400_000
+  const points = (championPoints: number, idleDays = 0) => ({
+    championPoints,
+    lastPlayTime: NOW - idleDays * day
+  })
+  const draft = (change: (session: ChampSelectSession) => void = () => {}) => {
+    const { game, session } = createDraftFixture(420)
+    change(session)
+    return getDraftContext(game, session)!
+  }
+  const ids = (rows: PoolChampion[]) => rows.map((row) => row.championId)
+
+  it('join the recent pool of the lane, the most practised first, up to five of the player’s own', () => {
+    const result = blindCandidates(
+      draft(),
+      midHistory(),
+      'middle',
+      null,
+      everything,
+      new Set(),
+      meta,
+      {
+        238: points(300_000),
+        // Twisted Fate and Yone are mid picks the recent games do not contain.
+        4: points(200_000),
+        777: points(100_000),
+        61: points(30_000),
+        // Not enough of it to count, and a champion that is not played in this lane at all.
+        131: points(10_000),
+        64: points(500_000)
+      },
+      NOW
+    )
+    expect(ids(result)).toEqual([238, 103, 517, 4, 777])
+    expect(result.slice(3)).toEqual([
+      { championId: 4, games: 0, wins: 0, fromMastery: true, experience: 40, masteryPoints: 200_000 },
+      { championId: 777, games: 0, wins: 0, fromMastery: true, experience: 20, masteryPoints: 100_000 }
+    ])
+    // The champions of the recent record learn what the mastery adds, the others stay as they were.
+    expect(result[0]).toMatchObject({ championId: 238, games: 22, masteryPoints: 300_000 })
+    expect(result[0].experience).toBeCloseTo(0.15 * (300 - 22), 10)
+    expect(result[0].fromMastery).toBeUndefined()
+    expect(result[1].experience).toBeUndefined()
+    expect(result.some((row) => row.suggested)).toBe(false)
+  })
+
+  it('come before any suggestion, which only fills what is still missing', () => {
+    const offRole = draft((session) => {
+      session.myTeam[2].assignedPosition = 'utility'
+      session.myTeam[4].assignedPosition = 'middle'
+    })
+    const some = blindCandidates(offRole, midHistory(), 'utility', null, everything, new Set(), meta, {
+      412: points(80_000),
+      53: points(20_000, 400)
+    })
+    expect(ids(some)).toEqual([412, 53, 89, 12, 497])
+    expect(some.map((row) => [Boolean(row.fromMastery), Boolean(row.suggested)])).toEqual([
+      [true, false],
+      [true, false],
+      [false, true],
+      [false, true],
+      [false, true]
+    ])
+    // Three of the player's own are enough: nothing is suggested on top.
+    const enough = blindCandidates(offRole, midHistory(), 'utility', null, everything, new Set(), meta, {
+      412: points(80_000),
+      53: points(20_000),
+      89: points(16_000)
+    })
+    expect(ids(enough)).toEqual([412, 53, 89])
+    expect(enough.every((row) => row.fromMastery)).toBe(true)
+  })
+
+  it('rank a champion played yesterday above one left alone for two years', () => {
+    const result = blindCandidates(draft(), undefined, 'middle', null, everything, new Set(), meta, {
+      4: points(100_000, 730),
+      134: points(100_000, 1)
+    })
+    expect(ids(result).slice(0, 2)).toEqual([134, 4])
+  })
+
+  it('are only champions of this lane that can still be picked', () => {
+    const context = draft((session) => {
+      session.bans.theirTeamBans = [4]
+      session.myTeam[0].championPickIntent = 777
+      finishBans(session)
+      lock(session, 5, 134)
+    })
+    const owned = new Set([...everything].filter((id) => id !== 61))
+    const mastery = {
+      4: points(200_000),
+      777: points(200_000),
+      134: points(200_000),
+      61: points(200_000),
+      112: points(200_000),
+      // Zed is played in the jungle a quarter of the time: not a jungle pick of the player's.
+      55: points(40_000)
+    }
+    const result = blindCandidates(context, midHistory(), 'middle', null, owned, new Set([112]), meta, mastery)
+    expect(ids(result)).toEqual([238, 103, 517, 55])
+    const jungle = blindCandidates(draft(), undefined, 'jungle', null, everything, new Set(), meta, {
+      238: points(400_000),
+      254: points(20_000)
+    })
+    expect(ids(jungle).filter((id) => [238, 254].includes(id))).toEqual([254])
+  })
+
+  it('leave a hand-picked list and a locked pick alone, and need the lanes’ statistics', () => {
+    const mastery = { 4: points(200_000), 238: points(300_000) }
+    const manual = blindCandidates(draft(), midHistory(), 'middle', [103], everything, new Set(), meta, mastery)
+    expect(ids(manual)).toEqual([103])
+    const locked = blindCandidates(
+      draft((session) => {
+        finishBans(session)
+        lock(session, 2, 238)
+      }),
+      midHistory(),
+      'middle',
+      null,
+      everything,
+      new Set(),
+      meta,
+      mastery
+    )
+    expect(ids(locked)).toEqual([238])
+    // What the mastery says about practice is still known for it.
+    expect(locked[0].masteryPoints).toBe(300_000)
+    const noLanes = blindCandidates(draft(), midHistory(), 'middle', null, everything, new Set(), null, mastery)
+    expect(ids(noLanes)).toEqual([238, 103, 517])
+    expect(noLanes[0].masteryPoints).toBe(300_000)
+  })
+
+  it('join in a draft with identified opponents too, where nothing is ever suggested', () => {
+    const { game, session } = createDraftFixture(710)
+    const context = getDraftContext(game, session)!
+    const own = pickCandidates(context, undefined, 'middle', null, everything, new Set())
+    expect(own).toEqual([])
+    const result = extendCandidates(
+      own,
+      context,
+      'middle',
+      null,
+      everything,
+      new Set(),
+      meta,
+      { 103: points(120_000), 4: points(60_000) },
+      NOW,
+      false
+    )
+    expect(ids(result)).toEqual([103, 4])
+    expect(result.every((row) => row.fromMastery && !row.suggested)).toBe(true)
+  })
+
+  it('are the player’s own in the ban advice: never suggested as a ban, and measured like the rest', () => {
+    const context = draft()
+    const candidates = blindCandidates(context, midHistory(), 'middle', null, everything, new Set(), meta, {
+      142: points(200_000)
+    })
+    expect(ids(candidates)).toContain(142)
+    const bans = rankBlindBans(
+      context,
+      'middle',
+      candidates,
+      { 238: [games(142, 584, 267), games(55, 729, 352)] },
+      meta,
+      everything,
+      new Set()
+    )
+    expect(bans.some((ban) => ban.championId === 142)).toBe(false)
+    expect(bans.some((ban) => ban.championId === 55 && ban.reason === 'lane')).toBe(true)
   })
 })
 

@@ -243,6 +243,24 @@ describe('live draft advice lifecycle', () => {
     expect(advisor.bans.value.map((ban) => ban.championId)).toContain(105)
   })
 
+  it('adds an older main known from the champion mastery in a draft with identified opponents', async () => {
+    source.loadOverview.mockImplementation(async (query) => overviewResponse(query.patch))
+    ;(game.championMastery as Record<string, unknown>)['player-2'] = {
+      103: { championId: 103, championPoints: 150_000, lastPlayTime: Date.now() }
+    }
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.picks.value.map((pick) => pick.championId).sort((a, b) => a - b)).toEqual([
+      13, 103
+    ])
+    expect(advisor.picks.value.find((pick) => pick.championId === 103)).toMatchObject({
+      fromMastery: true,
+      masteryPoints: 150_000
+    })
+    // The player's own champions stay out of the ban planning.
+    expect(advisor.bans.value.some((ban) => ban.championId === 103)).toBe(false)
+  })
+
   it('exposes self and ally history failures, scan progress and retry alongside enemy status', async () => {
     const retry = vi.fn()
     Object.assign(game, { retryDraftHistories: retry })
@@ -1075,6 +1093,65 @@ describe('solo/duo and flex: advice without anyone’s identity', () => {
     release()
     await vi.advanceTimersByTimeAsync(1)
     expect(Object.keys(advisor.result.value.samples).sort()).toEqual(['103', '238', '517'])
+  })
+
+  it('lists an older main known from the champion mastery, and asks for its table too', async () => {
+    enterAnonymousDraft()
+    ;(game.championMastery as Record<string, unknown>)['player-2'] = {
+      4: { championId: 4, championPoints: 200_000, lastPlayTime: Date.now() },
+      238: { championId: 238, championPoints: 300_000, lastPlayTime: Date.now() }
+    }
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    const older = advisor.picks.value.find((pick) => pick.championId === 4)
+    expect(older).toMatchObject({ fromMastery: true, games: 0, masteryPoints: 200_000 })
+    expect(older!.familiarityScore).toBeGreaterThan(0.03)
+    expect(advisor.picks.value.find((pick) => pick.championId === 238)?.masteryPoints).toBe(300_000)
+    expect(source.loadDetails.mock.calls.map(([, id]) => id).sort((a, b) => a - b)).toEqual([
+      4, 103, 238, 517
+    ])
+    // It is the player's own champion: not something to ban.
+    expect(advisor.blindBans.value.some((ban) => ban.championId === 4)).toBe(false)
+  })
+
+  it('waits a moment for the champion mastery before filling a small pool', async () => {
+    enterAnonymousDraft()
+    game.draftMatchHistory['player-2'] = {
+      source: 'sgp',
+      queueId: 420,
+      scannedCount: 0,
+      scanLimit: 100,
+      data: []
+    }
+    delete (game.championMastery as Record<string, unknown>)['player-2']
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.picks.value).toEqual([])
+    ;(game.championMastery as Record<string, unknown>)['player-2'] = {
+      103: { championId: 103, championPoints: 90_000, lastPlayTime: Date.now() }
+    }
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.picks.value[0]).toMatchObject({ championId: 103, fromMastery: true })
+    // Still short of three of the player's own: the lane's strong picks fill the list.
+    expect(advisor.picks.value.filter((pick) => pick.suggested)).toHaveLength(4)
+  })
+
+  it('fills a small pool from the lane alone when the champion mastery does not come', async () => {
+    enterAnonymousDraft()
+    game.draftMatchHistory['player-2'] = {
+      source: 'sgp',
+      queueId: 420,
+      scannedCount: 0,
+      scanLimit: 100,
+      data: []
+    }
+    delete (game.championMastery as Record<string, unknown>)['player-2']
+    const advisor = scope.run(() => useDraftAdvisor())!
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(advisor.picks.value).toEqual([])
+    await vi.advanceTimersByTimeAsync(600)
+    expect(advisor.picks.value).toHaveLength(5)
+    expect(advisor.picks.value.every((pick) => pick.suggested)).toBe(true)
   })
 
   it('says so when the patch statistics cannot be read, and recovers', async () => {

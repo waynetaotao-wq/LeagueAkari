@@ -1,6 +1,6 @@
 import { AI_COACH_MAX_OUTPUT_TOKENS } from '@shared/shards/ai-coach'
 import type { ServerResponse } from 'node:http'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { executeAnthropicChat } from './anthropic-executor'
 import type { AiCoachExecuteInput } from './context'
@@ -260,6 +260,23 @@ describe('executeAnthropicChat', () => {
     await expect(run(server.url).result).resolves.toMatchObject({ result: 'failed', code: 'empty' })
   })
 
+  it('says so when the whole answer length went into thinking', async () => {
+    const server = await serve((_, response) =>
+      sendSse(response, [
+        messageStart(),
+        ...thinkingBlock(0),
+        ...messageEnd('max_tokens', AI_COACH_MAX_OUTPUT_TOKENS)
+      ])
+    )
+
+    await expect(run(server.url).result).resolves.toEqual({
+      result: 'failed',
+      code: 'output-limit',
+      message: '',
+      text: ''
+    })
+  })
+
   it.each([
     [400, 'invalid_request_error', 'bad-request'],
     [401, 'authentication_error', 'auth'],
@@ -362,5 +379,56 @@ describe('executeAnthropicChat', () => {
 
     expect(result).toMatchObject({ result: 'failed', code: 'network', text: '' })
     expect(result.result === 'failed' && result.message).toBeTruthy()
+  })
+
+  it('is not disturbed when the request is let go of after the answer', async () => {
+    const server = await serve((_, response) =>
+      sendSse(response, [messageStart(), ...textBlock(0, ['好。']), ...messageEnd()])
+    )
+    const { result, controller } = run(server.url)
+    await expect(result).resolves.toMatchObject({ result: 'ok', text: '好。' })
+
+    // The caller ends every request like this once it has the answer.
+    controller.abort()
+    await wait(20)
+
+    expect(server.requests).toHaveLength(1)
+  })
+
+  describe('when the SDK could not be loaded', () => {
+    afterEach(() => {
+      vi.doUnmock('@anthropic-ai/sdk')
+      vi.resetModules()
+    })
+
+    it('loads it again for the next question instead of staying broken', async () => {
+      vi.resetModules()
+      vi.doMock('@anthropic-ai/sdk', () => {
+        throw new Error('the SDK cannot be loaded right now')
+      })
+      // A copy of the module that has not loaded the SDK yet, as after an app start.
+      const { executeAnthropicChat: execute } =
+        await vi.importActual<typeof import('./anthropic-executor')>('./anthropic-executor')
+      const server = await serve((_, response) =>
+        sendSse(response, [messageStart(), ...textBlock(0, ['好。']), ...messageEnd()])
+      )
+      const ask = () =>
+        execute({
+          apiKey: KEY,
+          model: 'claude-opus-5-5',
+          baseUrl: server.url,
+          system: '你是教练。',
+          messages: [{ role: 'user', content: '这是对局资料。' }],
+          signal: new AbortController().signal,
+          onDelta: () => {},
+          fetch: (input, init) => fetch(input, init)
+        })
+
+      await expect(ask()).resolves.toMatchObject({ result: 'failed', code: 'unknown', text: '' })
+      expect(server.requests).toEqual([])
+
+      vi.doUnmock('@anthropic-ai/sdk')
+      await expect(ask()).resolves.toMatchObject({ result: 'ok', text: '好。' })
+    })
   })
 })

@@ -86,15 +86,20 @@ function columnIndex(letters: string) {
   return index - 1
 }
 
+/** Cells inside the size limits; `oversized` says the sheet also has cells beyond them. */
 function readCells(xml: Xml, strings: string[]) {
   const cells: string[][] = []
+  let oversized = false
   for (const row of list(xml.sheetData?.row)) {
     for (const cell of list(row.c)) {
       const address = /^([A-Z]+)(\d+)$/.exec(String(cell['@_r'] ?? ''))
       if (!address) fail('invalid cell address')
       const y = Number(address[2]) - 1
       const x = columnIndex(address[1])
-      if (y < 0 || y >= MAX_ROWS || x < 0 || x >= MAX_COLS) fail('sheet is too large')
+      if (y < 0 || y >= MAX_ROWS || x < 0 || x >= MAX_COLS) {
+        oversized = true
+        continue
+      }
       while (cells.length <= y) cells.push([])
       const type = cell['@_t']
       const text =
@@ -109,7 +114,10 @@ function readCells(xml: Xml, strings: string[]) {
       cells[y][x] = text ?? ''
     }
   }
-  return cells.map((row) => Array.from({ length: row.length }, (_, index) => row[index] ?? ''))
+  return {
+    cells: cells.map((row) => Array.from({ length: row.length }, (_, index) => row[index] ?? '')),
+    oversized
+  }
 }
 
 function selectSheet(parts: Record<string, Uint8Array>): Sheet {
@@ -124,14 +132,17 @@ function selectSheet(parts: Record<string, Uint8Array>): Sheet {
     const path = relationships.get(sheet['@_id'])
     if (!path) fail('missing worksheet relationship')
     const xml = xmlPart(parts, path).worksheet
-    if (!xml) fail('missing worksheet')
-    const cells = readCells(xml, strings)
+    // A chart or dialog sheet is not a candidate. Only the matchup sheet has to be a valid worksheet.
+    if (!xml) continue
+    const { cells, oversized } = readCells(xml, strings)
     const header = cells.find(
       (row) =>
         row.some((text) => normalizeName(text) === 'champion') &&
         row.some((text) => normalizeName(text) === 'difficulty')
     )
     if (!header) continue
+    // An unrelated sheet may be any size; the matchup sheet itself must fit to be read completely.
+    if (oversized) fail('sheet is too large')
     const championColumn = header.findIndex((text) => normalizeName(text) === 'champion')
     const imageColumns = header.flatMap((text, index) => {
       const key = normalizeName(text)

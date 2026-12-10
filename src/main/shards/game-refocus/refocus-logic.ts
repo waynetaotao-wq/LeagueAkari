@@ -7,28 +7,36 @@ export interface RefocusSample {
   isDead: boolean
   /** 距复活的剩余秒数（存活时为 0） */
   respawnTimer: number
+  /** 游戏窗口此刻是否在最前面（无法判断时由调用方传 true） */
+  gameInFront: boolean
 }
 
 export type RefocusDecision = 'none' | 'fire'
 
 /**
- * 每次死亡只触发一次：
- * - 观测到死亡 → 武装（armed）
- * - 武装后，剩余时间 ≤ 提前量，或已经复活（错过了提前窗口）→ 触发一次并解除武装
- * - 存活且未武装 → 无动作（开局、正常游戏、观战时找不到本人也不会走到这里）
+ * 每次死亡最多触发一次：
+ * - 存活时记下游戏窗口是否在最前面
+ * - 观测到死亡 → 只有死前最后一次观测时人在游戏里才武装（armed）；一上来就是死亡状态
+ *   （还没有存活时的记录）则以这一刻为准。活着时就已经切到别处的（回消息等），这次死亡不切回
+ * - 武装后，剩余时间 ≤ 提前量 → 触发一次并解除武装
+ * - 已复活 → 解除武装；错过了提前窗口也不补触发（人已经活了，再抢前台只会打断他）
  *
- * 顺序保证：同一次死亡不会二次触发；下一次死亡重新武装。
+ * 顺序保证：同一次死亡不会二次触发；下一次死亡重新判断是否武装。
  */
 export class RespawnRefocusTracker {
+  /** 这一次死亡是否已经观测到过（武装与否只在第一次观测到时决定） */
+  private _deathSeen = false
   private _armed = false
-  private _firedForThisDeath = false
+  /** 最近一次存活观测时游戏窗口是否在最前面；null = 还没有存活时的记录 */
+  private _gameInFrontWhileAlive: boolean | null = null
 
   constructor(private readonly _leadSeconds: number) {}
 
   /** 新对局 / 停止轮询时复位 */
   reset() {
+    this._deathSeen = false
     this._armed = false
-    this._firedForThisDeath = false
+    this._gameInFrontWhileAlive = null
   }
 
   get armed() {
@@ -38,25 +46,20 @@ export class RespawnRefocusTracker {
   observe(sample: RefocusSample): RefocusDecision {
     const respawnTimer = Number.isFinite(sample.respawnTimer) ? sample.respawnTimer : 0
 
-    if (sample.isDead) {
-      if (!this._armed) {
-        this._armed = true
-        this._firedForThisDeath = false
-      }
-      if (!this._firedForThisDeath && respawnTimer <= this._leadSeconds) {
-        this._firedForThisDeath = true
-        return 'fire'
-      }
+    if (!sample.isDead) {
+      this._deathSeen = false
+      this._armed = false
+      this._gameInFrontWhileAlive = sample.gameInFront
       return 'none'
     }
 
-    // 已复活
-    if (this._armed) {
-      const missedWindow = !this._firedForThisDeath
+    if (!this._deathSeen) {
+      this._deathSeen = true
+      this._armed = this._gameInFrontWhileAlive ?? sample.gameInFront
+    }
+    if (this._armed && respawnTimer <= this._leadSeconds) {
       this._armed = false
-      this._firedForThisDeath = false
-      // 两次轮询之间直接从“死亡且剩余 > 提前量”跳到“已复活”（极短复活/网络抖动）：补一次触发
-      return missedWindow ? 'fire' : 'none'
+      return 'fire'
     }
     return 'none'
   }
@@ -68,6 +71,8 @@ export class RespawnRefocusTracker {
  * 只做窗口激活（WScript.Shell.AppActivate 按进程 id；失败时用 user32 的
  * ShowWindowAsync + SetForegroundWindow 兜底），不含任何按键/鼠标模拟——
  * 这是与反作弊边界相关的硬约束，改动时务必保持。
+ *
+ * 两条路都没激活成功时以退出码 1 结束，调用方据此区分“切回了”和“没切成”。
  *
  * 注意：PowerShell 里 `$PID` 是保留的自动变量，脚本内一律使用 `$targetPid`。
  */
@@ -86,9 +91,11 @@ export function buildActivateWindowScript(pid: number): string {
     `  if ($p -and $p.MainWindowHandle -ne 0) {`,
     `    Add-Type -Namespace AkariRefocus -Name Win32 -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr h, int c); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);'`,
     `    [AkariRefocus.Win32]::ShowWindowAsync($p.MainWindowHandle, 9) | Out-Null`,
-    `    [AkariRefocus.Win32]::SetForegroundWindow($p.MainWindowHandle) | Out-Null`,
+    `    $ok = [AkariRefocus.Win32]::SetForegroundWindow($p.MainWindowHandle)`,
     `  }`,
-    `}`
+    `}`,
+    `if (-not $ok) { exit 1 }`,
+    `exit 0`
   ].join('\n')
 }
 

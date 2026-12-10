@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   store: vi.fn(),
   ogStore: vi.fn(),
   lcStore: vi.fn(),
+  windowStore: vi.fn(),
   error: vi.fn()
 }))
 vi.mock('@renderer-shared/shards', () => ({ useInstance: mocks.instance }))
@@ -21,6 +22,9 @@ vi.mock('@renderer-shared/shards/champion-data/store', () => ({
 }))
 vi.mock('@renderer-shared/shards/league-client/store', () => ({
   useLeagueClientStore: mocks.lcStore
+}))
+vi.mock('@renderer-shared/shards/window-manager/store', () => ({
+  useOpggWindowStore: mocks.windowStore
 }))
 vi.mock('@renderer-shared/shards/auto-champ-config/store', () => ({
   useAutoChampConfigStore: () => ({ settings: { runesV2: {}, summonerSpells: {} } })
@@ -69,7 +73,11 @@ async function settle() {
   for (let i = 0; i < 20; i++) await nextTick()
 }
 async function mount() {
-  vi.stubGlobal('document', { visibilityState: 'hidden' })
+  // The windows run without background throttling, so a hidden window's document still reports
+  // "visible". Whether the window is shown comes from the window manager's state.
+  vi.stubGlobal('document', { visibilityState: 'visible' })
+  const windowStore = reactive({ show: false, status: 'normal' })
+  mocks.windowStore.mockReturnValue(windowStore)
   const store = reactive({
     settings: {
       preferredSource: 'opgg',
@@ -122,7 +130,7 @@ async function mount() {
   })
   app.mount({})
   await settle()
-  return { context, api, store, lcs }
+  return { context, api, store, lcs, windowStore }
 }
 afterEach(() => {
   app?.unmount()
@@ -252,5 +260,74 @@ describe('source/filter request lifecycle', () => {
     expect(context.overview.value?.metadata.source).toBe('opgg')
     expect(context.isDataUnavailable.value).toBe(false)
     expect(mocks.error).not.toHaveBeenCalled()
+  })
+
+  it('gives the data still on screen its source back when a reload ends without new data', async () => {
+    const { context, api } = await mount()
+    expect(context.effectiveSource.value).toBe('opgg')
+
+    // The user changes the rank filter and presses Cancel on the spinner.
+    let finishLate!: () => void
+    api.loadOverview.mockImplementationOnce(
+      (query) =>
+        new Promise((resolve) => {
+          finishLate = () => resolve(success(overview(query), query.source))
+        })
+    )
+    const cancelled = context.changeTier('diamond_plus')
+    await settle()
+    expect(context.isLoading.value).toBe(true)
+    expect(context.effectiveSource.value).toBeNull()
+    context.cancel()
+    expect(context.isLoading.value).toBe(false)
+    expect(context.effectiveSource.value).toBe('opgg')
+    finishLate()
+    await cancelled
+    expect([context.tier.value, context.effectiveSource.value]).toEqual(['challenger', 'opgg'])
+
+    // A reload that finds no patch to show keeps the old data as well.
+    api.loadPatches.mockResolvedValueOnce(success([], 'opgg'))
+    await context.changeVersion('16.17')
+    expect([context.version.value, context.effectiveSource.value]).toEqual(['16.18', 'opgg'])
+
+    // Data that was cleared has no source to give back.
+    const unavailable: any = {
+      status: 'unavailable',
+      effectiveSource: null,
+      fallbackReason: 'request-failed',
+      attempts: [{ outcome: 'failed' }]
+    }
+    api.loadOverview.mockResolvedValueOnce(unavailable)
+    await context.changeRegion('kr')
+    expect(context.isDataUnavailable.value).toBe(true)
+    const stuck = context.changeRegion('na')
+    context.cancel()
+    await stuck
+    expect(context.effectiveSource.value).toBeNull()
+  })
+
+  it('leaves the 10-minute refresh to a shown window and makes up for a missed one once', async () => {
+    vi.useFakeTimers()
+    const { api, windowStore } = await mount()
+    api.loadOverview.mockClear()
+
+    // Hidden (closed to the tray) for half an hour: three refreshes come due, none is made.
+    await vi.advanceTimersByTimeAsync(30 * 60_000 + 1)
+    expect(api.loadOverview).not.toHaveBeenCalled()
+
+    windowStore.show = true
+    await settle()
+    expect(api.loadOverview).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    await settle()
+    expect(api.loadOverview).toHaveBeenCalledTimes(2)
+
+    // Minimized is not shown either; coming back without a missed refresh starts nothing.
+    windowStore.status = 'minimized'
+    await settle()
+    windowStore.status = 'normal'
+    await settle()
+    expect(api.loadOverview).toHaveBeenCalledTimes(2)
   })
 })

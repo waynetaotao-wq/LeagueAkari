@@ -25,9 +25,11 @@ import {
 import {
   type UnanchoredMatchupEstimate,
   buildVerifiedMatchupOverlay,
+  estimateBuildSampleGames,
   estimateUnanchoredMatchup,
   isPlausibleMatchupBuild,
-  resolveComparableMatchupGames
+  resolveComparableMatchupGames,
+  smallestListedCounterGames
 } from './matchup-build'
 
 /**
@@ -42,9 +44,15 @@ import {
  */
 
 const INTEL_CACHE_TTL = 8 * 60 * 1000
+/** 单杀率没取全（阶段失败、到点截断或个别对手没取到）的克制表只留这么久，来源一恢复就能补上。 */
+const INTEL_DEGRADED_CACHE_TTL = 60 * 1000
 const MATCHUP_CACHE_TTL = 10 * 60 * 1000
+/** 未通过校验的对位结果记这么久：期间同一请求原样返回，不再打外网，也不重复记日志。 */
+const MATCHUP_REJECT_TTL = 60 * 1000
 const PRIORS_CACHE_TTL = 10 * 60 * 1000
 const SLUG_CACHE_TTL = 6 * 60 * 60 * 1000
+/** 单杀率阶段（slug 映射 + 逐个对手抓网页）整体最多等这么久；到点用已取到的，胜率表不再陪着等。 */
+const LANE_KILL_STAGE_DEADLINE = 10 * 1000
 
 const UNIFIED_TO_OPGG_POSITION: Readonly<Record<LaneName, PositionType>> = {
   top: 'top',
@@ -71,7 +79,11 @@ export class ChampionDataCounterIntel {
   private _slugCache: CacheEntry<Map<number, ChampionSlugInfo>> | null = null
   private _priorsCache = new Map<string, CacheEntry<RolePriors>>()
   private _intelCache = new Map<string, CacheEntry<CounterIntelResult>>()
-  private _matchupCache = new Map<string, CacheEntry<MatchupBuildResult>>()
+  private _matchupCache = new Map<
+    string,
+    CacheEntry<MatchupBuildResult> & { rejectLoggedAt?: number }
+  >()
+  private _matchupInflight = new Map<string, Promise<MatchupBuildResult>>()
   private _inflight = new Map<number, AbortController>()
   private _disposed = false
 
@@ -193,11 +205,17 @@ export class ChampionDataCounterIntel {
   }
 
   /** [lolps] 对外暴露：查某英雄的 OP.GG slug（英文名同源），Bz 攻略匹配用 */
-  async getChampionSlug(championId: number): Promise<string | null> {
+  async getChampionSlug(championId: number, signal?: AbortSignal): Promise<string | null> {
     try {
-      const map = await this._ensureSlugMap()
+      const map = await this._ensureSlugMap(signal)
       return map.get(championId)?.slug ?? null
-    } catch {
+    } catch (error: any) {
+      // 调用方只会看到“找不到 slug”；真正的原因（多半是 Data Dragon 不通）在这里留痕。取消不算故障。
+      if (!signal?.aborted) {
+        this._deps.logger.warn(
+          `[CounterIntel] 英雄 slug 映射获取失败 (champion=${championId}): ${error?.message ?? error}`
+        )
+      }
       return null
     }
   }
@@ -238,6 +256,10 @@ export class ChampionDataCounterIntel {
         shares[lane] = play / total
       }
       priors[item.id] = shares
+    }
+    // 空表不是“已加载”：窗口会把它当作每个英雄各路均等，再按选人顺序猜出一个对位。不缓存，让调用方重试。
+    if (Object.keys(priors).length === 0) {
+      throw new Error('OP.GG 分路先验为空（没有任何可用的位置场次）')
     }
     this._priorsCache.set(key, { expiresAt: now + PRIORS_CACHE_TTL, value: priors })
     return priors
@@ -295,14 +317,16 @@ export class ChampionDataCounterIntel {
         }))
 
       let laneKillAvailable = false
+      // 单杀率没取全：阶段失败、到点截断，或个别对手没取到。
+      let laneKillDegraded = false
       const laneKillByChampion = new Map<
         number,
         { enemyPercent: number; minePercent: number } | null
       >()
 
-      try {
+      const loadLaneKill = async (stageSignal: AbortSignal) => {
         if (!sourceVersion) throw new Error('胜率接口未返回补丁，无法核对单杀率口径')
-        const slugMap = await this._ensureSlugMap(signal)
+        const slugMap = await this._ensureSlugMap(stageSignal)
         const baseSlug = slugMap.get(params.championId)?.slug
         if (!baseSlug) {
           throw new Error(`未找到英雄 ${params.championId} 的 OP.GG slug`)
@@ -313,29 +337,54 @@ export class ChampionDataCounterIntel {
           .map((row) => ({ championId: row.championId, slug: slugMap.get(row.championId)?.slug }))
           .filter((t): t is { championId: number; slug: string } => Boolean(t.slug))
 
-        const fetched = await fetchLaneKillRates(this._deps.web, {
+        await fetchLaneKillRates(this._deps.web, {
           baseSlug,
           position: params.position,
           region: params.region,
           tier: params.tier,
           patch: sourceVersion,
           targets,
-          signal,
+          signal: stageSignal,
+          // 逐条落表：到点不再等时，已取到的照样用。
+          onResult: (championId, pair) => laneKillByChampion.set(championId, pair),
           onWarn: (message) => this._deps.logger.warn(`[CounterIntel] ${message}`)
         })
-        for (const [championId, pair] of fetched) {
-          laneKillByChampion.set(championId, pair)
-          if (pair) {
-            laneKillAvailable = true
+      }
+
+      // 没有对手行（OP.GG 对没有数据的分路回的就是空表）就没有单杀率可取，整段跳过。
+      if (rowsBase.length > 0) {
+        const deadline = new AbortController()
+        const deadlineTimer = setTimeout(() => deadline.abort(), LANE_KILL_STAGE_DEADLINE)
+        try {
+          // 到点即放手：即使个别请求不理会取消，胜率表也不会多等。
+          await Promise.race([
+            loadLaneKill(AbortSignal.any([signal, deadline.signal])),
+            new Promise<never>((_, reject) =>
+              deadline.signal.addEventListener('abort', () => reject(deadline.signal.reason), {
+                once: true
+              })
+            )
+          ])
+        } catch (error: any) {
+          if (signal.aborted) {
+            throw error
           }
+          laneKillDegraded = true
+          this._deps.logger.warn(
+            deadline.signal.aborted
+              ? `[CounterIntel] 单杀率阶段超过 ${LANE_KILL_STAGE_DEADLINE / 1000} 秒, 已取完 ${laneKillByChampion.size} 个对手, 其余本次不再等`
+              : `[CounterIntel] 单杀率通道整体失败, 已降级为仅胜率: ${error?.message ?? error}`
+          )
+        } finally {
+          clearTimeout(deadlineTimer)
         }
-      } catch (error: any) {
-        if (signal.aborted) {
-          throw error
+      }
+      for (const pair of laneKillByChampion.values()) {
+        if (pair) {
+          laneKillAvailable = true
+        } else {
+          laneKillDegraded = true
         }
-        this._deps.logger.warn(
-          `[CounterIntel] 单杀率通道整体失败, 已降级为仅胜率: ${error?.message ?? error}`
-        )
       }
 
       const rows: CounterIntelRow[] = rowsBase.map((row) => {
@@ -360,7 +409,10 @@ export class ChampionDataCounterIntel {
         laneKillAvailable,
         rows
       }
-      this._intelCache.set(key, { expiresAt: Date.now() + INTEL_CACHE_TTL, value: result })
+      this._intelCache.set(key, {
+        expiresAt: Date.now() + (laneKillDegraded ? INTEL_DEGRADED_CACHE_TTL : INTEL_CACHE_TTL),
+        value: result
+      })
       return result
     } finally {
       if (this._inflight.get(senderId) === controller) {
@@ -376,12 +428,27 @@ export class ChampionDataCounterIntel {
   async getMatchupBuild(params: MatchupBuildParams): Promise<MatchupBuildResult> {
     const requestedVersion = params.version?.trim() || null
     const key = `${params.myChampionId}|${params.opponentChampionId}|${params.position}|${params.region}|${params.tier}|${requestedVersion ?? 'latest'}`
-    const now = Date.now()
     const cached = this._matchupCache.get(key)
-    if (!params.force && cached && cached.expiresAt > now) {
+    if (!params.force && cached && cached.expiresAt > Date.now()) {
       return cached.value
     }
+    // 同一口径同时来的请求共用一次外网往返（选人阶段会有几处同时问同一个对位）。
+    let pending = this._matchupInflight.get(key)
+    if (!pending) {
+      pending = this._loadMatchupBuild(params, requestedVersion, key).finally(() => {
+        this._matchupInflight.delete(key)
+      })
+      this._matchupInflight.set(key, pending)
+    }
+    return pending
+  }
 
+  /** 实际取数与校验；并发合并与缓存读取在 getMatchupBuild。 */
+  private async _loadMatchupBuild(
+    params: MatchupBuildParams,
+    requestedVersion: string | null,
+    key: string
+  ): Promise<MatchupBuildResult> {
     const apiPosition = UNIFIED_TO_OPGG_POSITION[params.position]
     const commonOptions = {
       tier: this._toApiTier(params.tier),
@@ -430,13 +497,17 @@ export class ChampionDataCounterIntel {
       )
     }
 
-    // counters[].win 始终是“被请求的基准英雄”胜场；这里基准就是我方英雄，不能取补。
-    const readMatchupMeta = (source: typeof data): MatchupBuildResult['meta'] => {
+    const readCounters = (source: typeof data) => {
       const positionCounters = source.summary.positions?.find(
         (position) => position.name.toLowerCase() === apiPosition.toLowerCase()
       )?.counters
-      const counters = source.counters?.length ? source.counters : (positionCounters ?? [])
-      const hit = counters.find((item) => item.champion_id === params.opponentChampionId)
+      return source.counters?.length ? source.counters : (positionCounters ?? [])
+    }
+    // counters[].win 始终是“被请求的基准英雄”胜场；这里基准就是我方英雄，不能取补。
+    const readMatchupMeta = (source: typeof data): MatchupBuildResult['meta'] => {
+      const hit = readCounters(source).find(
+        (item) => item.champion_id === params.opponentChampionId
+      )
       return hit && hit.play > 0 && hit.win >= 0 && hit.win <= hit.play
         ? { play: hit.play, win: hit.win }
         : null
@@ -447,10 +518,11 @@ export class ChampionDataCounterIntel {
       meta && genericMeta ? resolveComparableMatchupGames(meta.play, genericMeta.play) : null
 
     // 对手不在两份 counters 里（OP.GG 只收前 60 个对手，冷门对位天然无锚点）：
-    // 改用"区块母体互证"——各区母体彼此对齐且相对通用显著缩小，同样能证明 target 生效。
+    // 改用"区块母体互证"——各区母体彼此对齐且相对通用显著缩小，同样能证明 target 生效；
+    // 估计场次还不能超过基线 counters 榜上最少的一项（榜外的对手不该比榜上的多）。
     let unanchored: UnanchoredMatchupEstimate | null = null
     if (!meta && !genericMeta) {
-      unanchored = estimateUnanchoredMatchup(data, genericData)
+      unanchored = estimateUnanchoredMatchup(data, genericData, readCounters(genericData))
       if (unanchored) matchupGames = unanchored.games
     }
 
@@ -467,10 +539,6 @@ export class ChampionDataCounterIntel {
     if (targetVerified) {
       this._deps.logger.info(
         `[MatchupBuild] ${params.myChampionId} vs ${params.opponentChampionId}@${params.position} region=${params.region} tier=${params.tier} version=${sourceVersion ?? 'latest'}: sections=[${parsedSections.join(', ')}]${unanchored ? ` (冷门对位，无 counters 锚点，母体互证约 ${Math.round(unanchored.games)} 场)` : ''}`
-      )
-    } else {
-      this._deps.logger.warn(
-        `[MatchupBuild] 拒绝未验证对位数据（counters 锚点不可比，或至少两区未与通用 cohort 显著分离）: my=${params.myChampionId} opp=${params.opponentChampionId} games=${meta?.play ?? 0} baselineGames=${genericMeta?.play ?? 0}`
       )
     }
 
@@ -489,14 +557,32 @@ export class ChampionDataCounterIntel {
       targetVerified,
       updatedAt: new Date().toISOString()
     }
-    // 拒绝/空样本不缓存，避免第三方短暂异常把诚实回退固定十分钟。
+    const now = Date.now()
     if (targetVerified) {
-      this._matchupCache.set(key, { expiresAt: Date.now() + MATCHUP_CACHE_TTL, value: result })
-      if (this._matchupCache.size > 40) {
-        const oldest = this._matchupCache.keys().next().value
-        if (oldest !== undefined) {
-          this._matchupCache.delete(oldest)
-        }
+      this._matchupCache.set(key, { expiresAt: now + MATCHUP_CACHE_TTL, value: result })
+    } else {
+      // 拒绝只记 MATCHUP_REJECT_TTL：期间同一请求原样返回、不再打外网；过后重新取，
+      // 免得第三方短暂异常把诚实回退固定十分钟。日志同一 key 每分钟至多一条（强制刷新也不重复）。
+      const lastLoggedAt = this._matchupCache.get(key)?.rejectLoggedAt
+      const logNow = lastLoggedAt === undefined || now - lastLoggedAt >= MATCHUP_REJECT_TTL
+      if (logNow) {
+        // 猜错对位时这是预期内的回退，不是故障；带上口径和实际估计，便于区分“没样本”与“target 被忽略”。
+        const games = (value: number | null | undefined) =>
+          value == null ? '无' : String(Math.round(value))
+        this._deps.logger.info(
+          `[MatchupBuild] 拒绝未验证对位数据（counters 锚点不可比、不足两区与通用 cohort 显著分离，或冷门对位估计场次超过 counters 榜最少的一项）: my=${params.myChampionId} opp=${params.opponentChampionId} lane=${params.position} region=${params.region} tier=${params.tier} version=${sourceVersion ?? 'latest'} games=${games(meta?.play)} baselineGames=${games(genericMeta?.play)} estimate=${games(estimateBuildSampleGames(data))} baselineEstimate=${games(estimateBuildSampleGames(genericData))} listedMin=${games(smallestListedCounterGames(readCounters(genericData)))}`
+        )
+      }
+      this._matchupCache.set(key, {
+        expiresAt: now + MATCHUP_REJECT_TTL,
+        value: result,
+        rejectLoggedAt: logNow ? now : lastLoggedAt
+      })
+    }
+    if (this._matchupCache.size > 40) {
+      const oldest = this._matchupCache.keys().next().value
+      if (oldest !== undefined) {
+        this._matchupCache.delete(oldest)
       }
     }
     return result

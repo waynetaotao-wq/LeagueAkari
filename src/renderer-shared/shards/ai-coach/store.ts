@@ -11,10 +11,12 @@ export const useAiCoachStore = defineStore('shard:ai-coach-renderer', () => {
     openaiModel: ''
   })
 
-  // 界面只知道密钥有没有填过，拿不到密钥本身。
+  // 界面只知道有没有存着密钥、存着的那一份是不是为别的地址填的（那样就不算有）；拿不到密钥本身。
   const state = shallowReactive({
     hasAnthropicKey: false,
     hasOpenaiKey: false,
+    anthropicKeyMismatch: false,
+    openaiKeyMismatch: false,
     canPersistKeys: false
   })
 

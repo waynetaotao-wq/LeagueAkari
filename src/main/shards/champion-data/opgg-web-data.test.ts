@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest'
 
 import { isCounterPageScope, parseLaneKillPair } from './counter-intel-web'
-import { parseOpggMayhemAugments, parseOpggMayhemItems } from './opgg-web-data'
+import { parseOpggMayhemAugments, parseOpggMayhemItems, readOpggFlightRoots } from './opgg-web-data'
 
 const node = (type: string, props: unknown) => ['$', type, null, props]
+/** A Flight text row: the length is in UTF-8 bytes and no newline follows the text. */
+const textRow = (id: string, text: string) =>
+  `${id}:T${Buffer.byteLength(text).toString(16)},${text}`
 function page(section: string, content: unknown, mode = 'aram_mayhem', slug = 'ekko') {
   const flight = `0:${JSON.stringify(node('$L1', { sub: mode, detail: section, params: { game_patch_version: '16.18' } }))}\n1:${JSON.stringify(content)}\n`
   return `<link rel="canonical" href="https://op.gg/lol/modes/aram-mayhem/${slug}/${section}"/><script>self.__next_f.push(${JSON.stringify([1, flight])})</script>`
@@ -115,6 +118,60 @@ describe('OP.GG Mayhem public page contract', () => {
       display: { name: '虚幻武器', rarity: 'kPrismatic', description: '技能攻击特效。' }
     })
     expect(parsed.augments[1].display?.iconPath).toBeUndefined()
+  })
+})
+
+describe('OP.GG Flight text rows', () => {
+  // 真实页面里有几条 1KB 以上的内联脚本，以文本行给出：正文自带换行，结尾不换行，下一条记录紧跟其后。
+  const script = `(function () {\n  var gate = "é 中文 😀";\n7:{"sub":"ranked","detail":"counters"}\n})();`
+
+  it('reads the record right after a text row and never reads the text itself as records', () => {
+    const raw = `0:{"first":1}\n${textRow('1a', script)}2:{"second":2}\n3:{"third":3}\n`
+
+    expect(readOpggFlightRoots(raw)).toEqual([{ first: 1 }, { second: 2 }, { third: 3 }])
+  })
+
+  it('does the same for the payload embedded in a full page', () => {
+    const flight = `0:${JSON.stringify(node('$L1', { sub: 'aram_mayhem', detail: 'items', params: { game_patch_version: '16.18' } }))}\n${textRow('1a', script)}1:${JSON.stringify(
+      node('section', {
+        children: [
+          node('div', { children: 'Core builds' }),
+          node('$L2', { data: [{ ids: [3152, 2510] }], mode: 'aram_mayhem' })
+        ]
+      })
+    )}\n`
+    // 整页里 Flight 文本被切成若干段：这里故意把文本行拦腰切开。
+    const cut = flight.indexOf('var gate')
+    const raw = `<link rel="canonical" href="https://op.gg/lol/modes/aram-mayhem/ekko/items"/>${[
+      flight.slice(0, cut),
+      flight.slice(cut)
+    ]
+      .map((chunk) => `<script>self.__next_f.push(${JSON.stringify([1, chunk])})</script>`)
+      .join('')}`
+
+    expect(parseOpggMayhemItems(raw, 'ekko').itemBuilds).toMatchObject([
+      { slot: 'core', options: [{ itemIds: [3152, 2510] }] }
+    ])
+  })
+
+  it('keeps the lane-kill scope check working when the scope record follows a text row', () => {
+    const args = {
+      baseSlug: 'ahri',
+      position: 'middle' as const,
+      region: 'kr',
+      tier: 'emerald_plus',
+      patch: '16.18',
+      targets: []
+    }
+    const raw = `${textRow('1a', script)}0:${JSON.stringify(node('$L1', { sub: 'ranked', detail: 'counters', params: { game_region: 'kr', game_tier: 'emerald_plus', game_patch_version: '16.18', game_position: 'mid' } }))}\n1:${JSON.stringify(node('$L2', { href: { pathname: '/lol/champions/zed/counters/mid', query: { region: 'kr', tier: 'emerald_plus', patch: '16.18', target_champion: 'ahri' } } }))}\n`
+
+    expect(isCounterPageScope(raw, args, { championId: 238, slug: 'zed' })).toBe(true)
+  })
+
+  it('reads nothing past a text row that is cut short', () => {
+    const raw = `0:{"first":1}\n1a:T400,${script}\n2:{"second":2}\n`
+
+    expect(readOpggFlightRoots(raw)).toEqual([{ first: 1 }])
   })
 })
 

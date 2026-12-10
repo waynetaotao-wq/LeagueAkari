@@ -59,6 +59,7 @@ import {
   historyFixture
 } from './fixtures'
 import {
+  type ChampionMastery,
   DRAFT_HISTORY_QUEUES,
   type DraftRole,
   getDraftContext,
@@ -88,6 +89,8 @@ const scenarios = [
   { label: '单双 · 对位不确定（两个都可能）', value: 'opponentUnclear' },
   { label: '单双 · 我已锁定', value: 'selfLocked' },
   { label: '单双 · 补位到没玩过的位置', value: 'offRole' },
+  { label: '单双 · 补位，但以前练过这路的英雄', value: 'offRoleMastery' },
+  { label: '单双 · 老本命英雄（近期排位没玩）', value: 'oldMain' },
   { label: '单双 · 还没读到战绩', value: 'noHistory' },
   { label: '单双 · 版本统计没读到', value: 'noStatistics' },
   { label: '单双 · 新版本并入上个版本', value: 'newPatch' },
@@ -203,6 +206,7 @@ const fixture = computed(() => {
       lock(2, 238)
       break
     case 'offRole':
+    case 'offRoleMastery':
       session.myTeam[2].assignedPosition = 'utility'
       session.myTeam[4].assignedPosition = 'middle'
       break
@@ -269,6 +273,21 @@ const pickableIds = computed(() =>
       !context.value?.allyIntents.has(id)
   )
 )
+/** Champion mastery of the made-up player: an old mid main and two supports from long ago. */
+const mastery = computed((): Record<number, ChampionMastery> | null => {
+  const day = 86_400_000
+  if (scenario.value === 'oldMain')
+    return {
+      4: { championPoints: 286_000, lastPlayTime: Date.now() - 200 * day },
+      238: { championPoints: 412_000, lastPlayTime: Date.now() - day }
+    }
+  if (scenario.value === 'offRoleMastery')
+    return {
+      412: { championPoints: 96_000, lastPlayTime: Date.now() - 400 * day },
+      53: { championPoints: 31_000, lastPlayTime: Date.now() - 60 * day }
+    }
+  return null
+})
 const candidates = computed(() =>
   context.value
     ? blindCandidates(
@@ -278,7 +297,8 @@ const candidates = computed(() =>
         comfortable.value,
         everyChampion,
         new Set(),
-        meta.value
+        meta.value,
+        mastery.value
       )
     : []
 )

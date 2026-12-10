@@ -15,10 +15,9 @@
 import type { AkariIpcMain } from '@main/shards/ipc'
 import type { LeagueClientMain } from '@main/shards/league-client'
 import type { AkariLogger } from '@main/shards/logger-factory'
-
 import { buildRealtimeDataset } from '@shared/draftgap/realtime-dataset'
 import { DEFAULT_TIER, loadChampionIndex } from '@shared/draftgap/realtime-source'
-import { analyzeDraft, type DraftResult } from '@shared/draftgap/vendor/draft/analysis'
+import { type DraftResult, analyzeDraft } from '@shared/draftgap/vendor/draft/analysis'
 import { getSuggestions } from '@shared/draftgap/vendor/draft/suggestions'
 import { Role } from '@shared/draftgap/vendor/models/Role'
 
@@ -138,17 +137,22 @@ export function registerDraftgapService(deps: {
 }) {
   const { ipc, namespace, leagueClient, logger } = deps
 
-  let masteriesCache: Record<number, number> | null = null
+  // 熟练度是跟着账号走的：记下取数时登录的是谁，换号后不再沿用上一个账号的数据
+  let masteriesCache: { puuid: string; masteries: Record<number, number> } | null = null
 
-  ipc.onCall(namespace, 'getMasteries', async () => {
-    if (!masteriesCache || Object.keys(masteriesCache).length === 0) {
-      const fetched = await fetchMasteries(leagueClient, logger)
-      // 空结果不缓存（多为 LCU 尚未连接），留待下次重试
-      masteriesCache = Object.keys(fetched).length > 0 ? fetched : null
-      return fetched
+  const loadMasteries = async () => {
+    const puuid = leagueClient.data.summoner.me?.puuid
+    if (masteriesCache && masteriesCache.puuid === puuid) {
+      return masteriesCache.masteries
     }
-    return masteriesCache
-  })
+
+    const fetched = await fetchMasteries(leagueClient, logger)
+    // 空结果不缓存（多为 LCU 尚未连接），留待下次重试；还不知道登录的是谁时也不缓存
+    masteriesCache = puuid && Object.keys(fetched).length > 0 ? { puuid, masteries: fetched } : null
+    return fetched
+  }
+
+  ipc.onCall(namespace, 'getMasteries', () => loadMasteries())
 
   ipc.onCall(namespace, 'getRecommendations', async (_e, req: DraftgapRequest) => {
     const t0 = Date.now()
@@ -173,11 +177,7 @@ export function registerDraftgapService(deps: {
         tier
       })
 
-      if (!masteriesCache || Object.keys(masteriesCache).length === 0) {
-        const fetched = await fetchMasteries(leagueClient, logger)
-        masteriesCache = Object.keys(fetched).length > 0 ? fetched : null
-      }
-      const masteries = masteriesCache ?? {}
+      const masteries = await loadMasteries()
 
       const candidateSet = new Set(candidateKeys)
       const raw = getSuggestions(

@@ -6,6 +6,7 @@ import { useAutoChampConfigStore } from '@renderer-shared/shards/auto-champ-conf
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { useChampionDataStore } from '@renderer-shared/shards/champion-data/store'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
+import { useOpggWindowStore } from '@renderer-shared/shards/window-manager/store'
 import type {
   ChampionDataFallbackReason,
   ChampionDataLoadResult,
@@ -168,6 +169,10 @@ export type OpggContext = {
   syncAutomaticLoadout: () => void
   /** 对位请求进行中时暂缓通用构筑写入，避免随后重复通知和选人聊天。 */
   setMatchupLoadoutPending: (pending: boolean) => void
+  /** 对位部件里手选的分路；自动写入与界面按同一分路取构筑，null 表示跟随客户端指派。 */
+  setAutomaticLoadoutLane: (lane: string | null) => void
+  /** 窗口是否正展示给用户（未隐藏、未最小化）；定时刷新只在展示时进行。 */
+  windowShown: Readonly<Ref<boolean>>
 
   cancel: () => void
 }
@@ -190,6 +195,30 @@ class ChampionDataUnavailableError extends Error {
   constructor(readonly hasRequestFailure: boolean) {
     super('Champion data is unavailable')
   }
+}
+
+const LOADOUT_LANES = ['top', 'jungle', 'middle', 'bottom', 'utility']
+
+/**
+ * [lolps] 本局选人里自动写入过的内容，按种类各记一份。内容相同就不再写：重复写入会新建
+ * 符文页、重发提示与选人聊天，还会覆盖用户随后在客户端里的手动调整。
+ */
+type AutoLoadoutRecord = {
+  sessionId: string
+  gameId: number
+  spells?: string
+  runes?: string
+  items?: string
+}
+
+/** 物品方案里真正写进客户端的装备；不含胜率、场次这类每次刷新都会浮动的统计。 */
+function itemSetContentKey(build: OpggChampionBuildResponse) {
+  const { starter_items, boots, prism_items, core_items, last_items } = build.data
+  return JSON.stringify(
+    [starter_items, boots, prism_items, core_items, last_items].map((rows) =>
+      (rows ?? []).map((row) => row.ids)
+    )
+  )
 }
 
 function useHasAutoChampConfig(): AutoChampConfigCheckFn {
@@ -241,6 +270,7 @@ export function provideOpgg() {
 
   const lcs = useLeagueClientStore()
   const ogs = useOpggStore()
+  const ows = useOpggWindowStore()
   const championDataStore = useChampionDataStore()
   const resolveAutoChampConfig = useHasAutoChampConfig()
 
@@ -249,11 +279,22 @@ export function provideOpgg() {
   const { setSummonerSpells, setRunes, writeItemSets } = useLoadout()
   const autoLoadoutQueue = createLatestWinsAsyncQueue()
   const matchupLoadoutPending = ref(false)
+  let lastAutoLoadout: AutoLoadoutRecord | null = null
 
   const setMatchupLoadoutPending = (pending: boolean) => {
     matchupLoadoutPending.value = pending
     if (pending) autoLoadoutQueue.invalidate()
   }
+
+  // [lolps] 对位部件里用户手选的分路，优先于客户端指派（换线后客户端仍显示原分路）。
+  const manualLoadoutLane = ref<string | null>(null)
+
+  const setAutomaticLoadoutLane = (lane: string | null) => {
+    manualLoadoutLane.value = lane && LOADOUT_LANES.includes(lane) ? lane : null
+  }
+
+  // 窗口关闭了后台节流，隐藏时 document.visibilityState 仍是 visible，只能看窗口管理器的状态。
+  const windowShown = computed(() => ows.show && ows.status !== 'minimized')
 
   const { t } = useTranslation()
 
@@ -283,6 +324,9 @@ export function provideOpgg() {
 
   const kiwiAugments = shallowRef<OpggAramMayhemChampionAugmentsResponse | null>(null)
   const effectiveSource = ref<ChampionDataSourceId | null>(null)
+  // 界面上现有数据所属的来源；数据被清空时为 null。update 期间 effectiveSource 暂为 null，
+  // 没有提交就结束（取消、无可用版本）时据此恢复。
+  let committedSource: ChampionDataSourceId | null = null
   const fallbackReason = ref<ChampionDataFallbackReason | null>(null)
   const isDataUnavailable = ref(false)
 
@@ -298,6 +342,7 @@ export function provideOpgg() {
     if (generation !== updateGeneration) throw new DOMException('Superseded request', 'AbortError')
     if (result.status === 'unavailable') {
       effectiveSource.value = null
+      committedSource = null
       fallbackReason.value = result.fallbackReason
       isDataUnavailable.value = true
       champions.value = null
@@ -407,6 +452,7 @@ export function provideOpgg() {
 
       if (!capability) {
         effectiveSource.value = null
+        committedSource = null
         fallbackReason.value = 'mode-unsupported'
         isDataUnavailable.value = true
         champions.value = null
@@ -541,6 +587,7 @@ export function provideOpgg() {
       // 会在模式不匹配时主动清空
       kiwiAugments.value = updatedKiwiAugmentsData
       effectiveSource.value = targetSource
+      committedSource = targetSource
       return true
     } catch (error) {
       if (generation !== updateGeneration || isAbortError(error)) {
@@ -553,6 +600,7 @@ export function provideOpgg() {
       }
 
       isDataUnavailable.value = true
+      committedSource = null
       champions.value = null
       overview.value = null
       champion.value = null
@@ -561,7 +609,11 @@ export function provideOpgg() {
       message.error(err.message || String(error))
       return false
     } finally {
-      if (generation === updateGeneration) isLoading.value = false
+      if (generation === updateGeneration) {
+        isLoading.value = false
+        // 没有提交就结束时界面仍是上一轮数据；不恢复来源，对位与自动配置会一直停在“等待基础数据”。
+        if (!effectiveSource.value) effectiveSource.value = committedSource
+      }
     }
   }
 
@@ -576,6 +628,7 @@ export function provideOpgg() {
     const nextMode = resolveSupportedMode(source, mode.value)
     sourceChangeInProgress = true
     effectiveSource.value = null
+    committedSource = null
     champion.value = null
     champions.value = null
     overview.value = null
@@ -630,6 +683,8 @@ export function provideOpgg() {
     queueKeeper.cancelAll()
     autoLoadoutQueue.invalidate()
     isLoading.value = false
+    // 被取消的那一轮没有提交，界面仍是上一轮数据。
+    effectiveSource.value = committedSource
   }
 
   const setTab = (tab: 'champions' | 'champion', championId0?: number) => {
@@ -660,10 +715,18 @@ export function provideOpgg() {
     if (updated) requestMatchupRefresh()
   }
 
-  // The window can stay open across a patch release. Refresh only while visible and idle.
+  // The window can stay open across a patch release. Refresh only while shown and idle; a
+  // refresh that came due while the window was hidden is made up for once when it is shown again.
+  let dataRefreshMissed = false
   const dataRefreshTimer = setInterval(() => {
-    if (document.visibilityState === 'visible' && !isLoading.value) void refresh()
+    if (!windowShown.value) dataRefreshMissed = true
+    else if (!isLoading.value) void refresh()
   }, 10 * 60_000)
+  watch(windowShown, (shown) => {
+    if (!shown || !dataRefreshMissed) return
+    dataRefreshMissed = false
+    if (!isLoading.value) void refresh()
+  })
   onBeforeUnmount(() => {
     clearInterval(dataRefreshTimer)
     cancel()
@@ -710,6 +773,7 @@ export function provideOpgg() {
       loadedPatchContext = null
       if (source !== previousSource) {
         const nextMode = resolveSupportedMode(source, mode.value)
+        committedSource = null
         champion.value = null
         champions.value = null
         overview.value = null
@@ -768,8 +832,14 @@ export function provideOpgg() {
 
   const assignedPositionToLane = (assignedPosition?: string | null) => {
     const lane = assignedPosition?.toLowerCase()
-    return lane && ['top', 'jungle', 'middle', 'bottom', 'utility'].includes(lane) ? lane : null
+    return lane && LOADOUT_LANES.includes(lane) ? lane : null
   }
+
+  // 自动写入采用的分路：有分路的召唤师峡谷模式里，部件手选分路优先于客户端指派，
+  // 这样对位区显示的分路与写进客户端的构筑是同一条。
+  const resolveLoadoutLane = (active: { gameMode: string; assignedPosition?: string | null }) =>
+    (active.gameMode === 'CLASSIC' ? manualLoadoutLane.value : null) ??
+    assignedPositionToLane(active.assignedPosition)
 
   const laneToPosition = (lane: string | null): PositionType => {
     switch (lane) {
@@ -798,7 +868,7 @@ export function provideOpgg() {
       gameId: number
       championId: number
       gameMode: string
-      assignedLane: string | null
+      lane: string | null
     }
   ) => {
     if (!build || build.data.summary.id !== expected.championId) {
@@ -830,8 +900,18 @@ export function provideOpgg() {
       ) {
         return
       }
-      const currentLane = assignedPositionToLane(active.assignedPosition)
-      if (currentLane !== expected.assignedLane) return
+      if (resolveLoadoutLane(active) !== expected.lane) return
+
+      // [lolps] 换了选人会话就从头记；同一局里每种内容只在与上次自动写入不同时才写。
+      if (
+        lastAutoLoadout?.sessionId !== active.sessionId ||
+        lastAutoLoadout.gameId !== active.gameId
+      ) {
+        lastAutoLoadout = { sessionId: active.sessionId, gameId: active.gameId }
+      }
+      const written = lastAutoLoadout
+      const matchup = getMatchupLoadoutIdentity(build.data)
+      const matchupKey = matchup ? `${matchup.opponentChampionId}:${matchup.source}` : ''
 
       const writes: Promise<unknown>[] = []
       const summonerSpells = build.data.summoner_spells
@@ -843,7 +923,16 @@ export function provideOpgg() {
         summonerSpells?.[0] &&
         ogs.frontendSettings.autoApplySpells
       ) {
-        writes.push(setSummonerSpells(summonerSpells[0].ids, flashPosition.value))
+        const key = [active.championId, summonerSpells[0].ids.join(','), flashPosition.value].join(
+          '|'
+        )
+        if (written.spells !== key) {
+          writes.push(
+            setSummonerSpells(summonerSpells[0].ids, flashPosition.value).then((ok) => {
+              if (ok === true) written.spells = key
+            })
+          )
+        }
       }
 
       if (
@@ -852,24 +941,49 @@ export function provideOpgg() {
         runes?.[0] &&
         ogs.frontendSettings.autoApplyRunes
       ) {
-        writes.push(
-          setRunes(runes[0], {
-            championId: active.championId,
-            position: position0,
-            matchup: getMatchupLoadoutIdentity(build.data)
-          })
-        )
+        const key = [
+          active.championId,
+          position0,
+          matchupKey,
+          runes[0].primary_page_id,
+          runes[0].secondary_page_id,
+          runes[0].primary_rune_ids.join(','),
+          runes[0].secondary_rune_ids.join(','),
+          runes[0].stat_mod_ids.join(',')
+        ].join('|')
+        if (written.runes !== key) {
+          writes.push(
+            setRunes(runes[0], {
+              championId: active.championId,
+              position: position0,
+              matchup
+            }).then((ok) => {
+              if (ok === true) written.runes = key
+            })
+          )
+        }
       }
 
       if (hasItemsSets(build) && ogs.frontendSettings.autoApplyItems) {
-        writes.push(
-          writeItemSets(build, {
-            position: position0,
-            mode: mode0,
-            region: region.value,
-            tier: tier.value
-          })
-        )
+        const key = [
+          active.championId,
+          mode0,
+          position0,
+          matchupKey,
+          itemSetContentKey(build)
+        ].join('|')
+        if (written.items !== key) {
+          writes.push(
+            writeItemSets(build, {
+              position: position0,
+              mode: mode0,
+              region: region.value,
+              tier: tier.value
+            }).then((ok) => {
+              if (ok === true) written.items = key
+            })
+          )
+        }
       }
 
       await Promise.all(writes)
@@ -882,10 +996,14 @@ export function provideOpgg() {
    */
   const syncAutomaticLoadout = () => {
     const active = activeSession.value
+    // [lolps] 大乱斗、无限火力、斗魂竞技场等模式没有对位构筑：通用构筑由下方的选人监听在
+    // 英雄数据就绪后排队写入，对位部件的任何同步都不得把那次排队作废。
+    if (active && String(lcs.gameflow.phase) === 'ChampSelect' && active.gameMode !== 'CLASSIC') {
+      return
+    }
     if (
       !active ||
       String(lcs.gameflow.phase) !== 'ChampSelect' ||
-      active.gameMode !== 'CLASSIC' ||
       mode.value !== 'ranked' ||
       isLoading.value ||
       !effectiveSource.value ||
@@ -897,10 +1015,10 @@ export function provideOpgg() {
 
     const identity = matchupOverlayIdentity.value
     const patch = matchupOverlay.value
-    const assignedLane = assignedPositionToLane(active.assignedPosition)
+    const lane = resolveLoadoutLane(active)
     const viewIdentity = {
       gameId: active.gameId,
-      lane: assignedLane ?? opggPositionToMatchupLane(position.value),
+      lane: lane ?? opggPositionToMatchupLane(position.value),
       region: region.value,
       tier: tier.value,
       version: version.value,
@@ -913,7 +1031,7 @@ export function provideOpgg() {
       hasCompleteMatchupLoadout(patch) &&
       active.championId === identity.myChampionId &&
       matchesMatchupOverlayIdentity(active.championId, identity, viewIdentity)
-    const requiredLane = canUseMatchup && identity ? identity.lane : assignedLane
+    const requiredLane = canUseMatchup && identity ? identity.lane : lane
     if (requiredLane && position.value !== laneToPosition(requiredLane)) {
       autoLoadoutQueue.invalidate()
       return
@@ -921,13 +1039,13 @@ export function provideOpgg() {
     const build = canUseMatchup
       ? applyMatchupOverlay(champion.value, patch, identity, viewIdentity)
       : champion.value
-    const effectiveLane = canUseMatchup && identity ? identity.lane : assignedLane
+    const effectiveLane = canUseMatchup && identity ? identity.lane : lane
     enqueueAutomaticLoadout(build, laneToPosition(effectiveLane), mode.value, false, {
       sessionId: active.sessionId,
       gameId: active.gameId,
       championId: active.championId,
       gameMode: active.gameMode,
-      assignedLane
+      lane
     })
   }
 
@@ -937,7 +1055,11 @@ export function provideOpgg() {
   watch(
     () => lcs.gameflow.phase,
     (phase) => {
-      if (String(phase) !== 'ChampSelect') autoLoadoutQueue.invalidate()
+      if (String(phase) !== 'ChampSelect') {
+        autoLoadoutQueue.invalidate()
+        // 选人结束后不再沿用“已写过”的记录：对局结束会清掉物品方案，下一局必须重新写。
+        lastAutoLoadout = null
+      }
     }
   )
 
@@ -987,27 +1109,8 @@ export function provideOpgg() {
         return
       }
 
-      let position0 = position.value
-
-      if (active.assignedPosition) {
-        switch (active.assignedPosition.toLowerCase()) {
-          case 'top':
-            position0 = 'top'
-            break
-          case 'jungle':
-            position0 = 'jungle'
-            break
-          case 'middle':
-            position0 = 'mid'
-            break
-          case 'bottom':
-            position0 = 'adc'
-            break
-          case 'utility':
-            position0 = 'support'
-            break
-        }
-      }
+      const lane = resolveLoadoutLane(active)
+      const position0 = lane ? laneToPosition(lane) : position.value
 
       if (
         active.championId &&
@@ -1027,11 +1130,10 @@ export function provideOpgg() {
 
         // 处理自动化。若对位 overlay 已先返回，这里直接排入对位版；否则在
         // overlay 后到时由 syncAutomaticLoadout 再排一次，latest-wins 保证最终一致。
-        const assignedLane = assignedPositionToLane(active.assignedPosition)
         const identity = matchupOverlayIdentity.value
         const viewIdentity = {
           gameId: active.gameId,
-          lane: assignedLane ?? opggPositionToMatchupLane(position0),
+          lane: lane ?? opggPositionToMatchupLane(position0),
           region: region.value,
           tier: tier.value,
           version: version.value,
@@ -1052,7 +1154,7 @@ export function provideOpgg() {
           canUseMatchup ? identity : null,
           viewIdentity
         )
-        const effectiveLane = canUseMatchup && identity ? identity.lane : assignedLane
+        const effectiveLane = canUseMatchup && identity ? identity.lane : lane
         enqueueAutomaticLoadout(
           effectiveBuild,
           canUseMatchup ? laneToPosition(effectiveLane) : position0,
@@ -1063,7 +1165,7 @@ export function provideOpgg() {
             gameId: active.gameId,
             championId: active.championId,
             gameMode: active.gameMode,
-            assignedLane
+            lane
           }
         )
       }
@@ -1112,6 +1214,8 @@ export function provideOpgg() {
 
     syncAutomaticLoadout,
     setMatchupLoadoutPending,
+    setAutomaticLoadoutLane,
+    windowShown,
 
     cancel
   })

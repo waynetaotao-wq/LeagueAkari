@@ -1,4 +1,5 @@
 import type { MatchupBuildResult, RolePriors } from '@shared/types/counter-intel'
+import type { Action } from '@shared/types/league-client/champ-select'
 
 // Deliberate draft scenarios, not measured champion statistics.
 export const draftPriors: RolePriors = {
@@ -14,7 +15,8 @@ export function draftSession(ids: number[], gameId = 101) {
     id: `draft-${gameId}`,
     gameId,
     localPlayerCellId: 0,
-    actions: [],
+    // No pick actions: a champion on an enemy seat counts as picked (as in modes without a draft).
+    actions: [] as Pick<Action, 'id' | 'actorCellId' | 'type' | 'completed' | 'championId'>[][],
     myTeam: [{ cellId: 0, championId: 238, assignedPosition: 'middle' }],
     theirTeam: Array.from({ length: 5 }, (_, index) => ({
       cellId: index + 5,

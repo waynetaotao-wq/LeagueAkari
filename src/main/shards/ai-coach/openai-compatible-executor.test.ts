@@ -189,6 +189,47 @@ describe('executeOpenAiCompatibleChat', () => {
     })
   })
 
+  it('does not present an answer as complete when the stream just stops', async () => {
+    // A relay that drops the connection in the middle: no finish reason, no end marker.
+    const server = await serve((_, response) =>
+      sendSse(response, [delta('第一点：对线期'), delta('补刀落后是因为')])
+    )
+
+    await expect(run(server.url).result).resolves.toMatchObject({
+      result: 'ok',
+      text: '第一点：对线期补刀落后是因为',
+      truncated: true
+    })
+  })
+
+  it.each([
+    ['a finish reason but no end marker', [delta('好。'), finish()]],
+    ['an end marker but no finish reason', [delta('好。'), DONE]]
+  ] as [string, SseEvent[]][])('takes an answer with %s as complete', async (_, events) => {
+    const server = await serve((_request, response) => sendSse(response, events))
+
+    await expect(run(server.url).result).resolves.toMatchObject({
+      result: 'ok',
+      text: '好。',
+      truncated: false
+    })
+  })
+
+  it('finishes at the end marker even when the service keeps the connection open', async () => {
+    const server = await serve((_, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      // The whole answer arrives, then the connection just stays open.
+      response.write(formatSse([delta('完整的回答。'), finish(), DONE]))
+    })
+
+    const outcome = await Promise.race([
+      run(server.url).result,
+      wait(2000).then(() => 'still waiting')
+    ])
+
+    expect(outcome).toMatchObject({ result: 'ok', text: '完整的回答。', truncated: false })
+  })
+
   it('reports a filtered answer as refused', async () => {
     const server = await serve((_, response) =>
       sendSse(response, [delta('抱歉'), finish('content_filter'), DONE])
@@ -211,6 +252,34 @@ describe('executeOpenAiCompatibleChat', () => {
     const server = await serve((_request, response) => sendSse(response, events))
 
     await expect(run(server.url).result).resolves.toMatchObject({ result: 'failed', code: 'empty' })
+  })
+
+  it('passes on what a proxy answers in place of the service', async () => {
+    const server = await serve((_, response) => {
+      response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+      response.end('upstream connect error or disconnect/reset before headers')
+    })
+
+    await expect(run(server.url).result).resolves.toEqual({
+      result: 'failed',
+      code: 'server',
+      message: 'upstream connect error or disconnect/reset before headers',
+      text: ''
+    })
+  })
+
+  it('still reports a stream of nothing but keep-alive lines as empty', async () => {
+    const server = await serve((_, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.end(': keep-alive\n\n: keep-alive\n\n')
+    })
+
+    await expect(run(server.url).result).resolves.toEqual({
+      result: 'failed',
+      code: 'empty',
+      message: '',
+      text: ''
+    })
   })
 
   it.each([
@@ -346,5 +415,21 @@ describe('executeOpenAiCompatibleChat', () => {
 
     expect(result).toMatchObject({ result: 'failed', code: 'network', text: '' })
     expect(result.result === 'failed' && result.message).toBeTruthy()
+  })
+
+  it('is not disturbed when the request is let go of after the answer', async () => {
+    const server = await serve((_, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      // The connection stays open after the end marker.
+      response.write(formatSse([delta('好。'), finish(), DONE]))
+    })
+    const { result, controller } = run(server.url)
+    await expect(result).resolves.toMatchObject({ result: 'ok', text: '好。' })
+
+    // The caller ends every request like this once it has the answer.
+    controller.abort()
+    await wait(20)
+
+    expect(server.requests).toHaveLength(1)
   })
 })

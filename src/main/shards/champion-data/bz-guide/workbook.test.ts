@@ -113,6 +113,53 @@ describe('Bz workbook images', () => {
     }
   })
 
+  describe('with a second visible sheet that is not the matchup table', () => {
+    const twoSheets = (target: string) => ({
+      'xl/workbook.xml':
+        '<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Renamed Guide" sheetId="1" r:id="sheet"/><sheet name="Notes" sheetId="2" r:id="other"/></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="sheet" Target="worksheets/sheet42.xml"/><Relationship Id="other" Target="${target}"/></Relationships>`
+    })
+    const noteCell = (address: string) =>
+      `<worksheet><sheetData><row r="${/\d+/.exec(address)![0]}"><c r="${address}" t="inlineStr"><is><t>note</t></is></c></row></sheetData></worksheet>`
+
+    it.each([
+      ['a cell beyond row 2000', 'worksheets/notes.xml', noteCell('A2001')],
+      ['a cell beyond column CV', 'worksheets/notes.xml', noteCell('CW1')],
+      ['a chart sheet', 'chartsheets/sheet1.xml', '<chartsheet><sheetViews/></chartsheet>']
+    ])('still reads the matchup sheet next to %s', (_case, target, xml) => {
+      const rows = parseBzWorkbook(
+        workbookFixture({ parts: { ...twoSheets(target), [`xl/${target}`]: xml } })
+      )
+
+      expect(rows).toMatchObject([
+        {
+          champion: 'Ahri',
+          sourceSheet: 'Renamed Guide',
+          imageLoadout: { status: 'ready', spellIds: [4, 14], starterItemId: 1055 }
+        }
+      ])
+    })
+
+    it('still refuses a matchup sheet that is itself too large to read completely', () => {
+      const matchupHeader = ['Champion', 'Rune', 'Summoners & Start Item', 'Difficulty']
+        .map(
+          (text, index) =>
+            `<c r="${String.fromCharCode(65 + index)}1" t="inlineStr"><is><t>${text.replace('&', '&amp;')}</t></is></c>`
+        )
+        .join('')
+      expect(() =>
+        parseBzWorkbook(
+          workbookFixture({
+            parts: {
+              ...twoSheets('worksheets/notes.xml'),
+              'xl/worksheets/notes.xml': `<worksheet><sheetData><row r="1">${matchupHeader}</row><row r="2001"><c r="A2001" t="inlineStr"><is><t>Zed</t></is></c></row></sheetData></worksheet>`
+            }
+          })
+        )
+      ).toThrow(/too large/)
+    })
+  })
+
   it('refuses ambiguous hero identities and XML entities instead of replacing cached valid data', () => {
     expect(() =>
       parseBzWorkbook(

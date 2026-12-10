@@ -57,22 +57,19 @@ describe('self-update release info', () => {
     expect(isSupportedWin32X64Artifact(artifact)).toBe(false)
   })
 
-  it('projects only the selected update details for Windows x64', () => {
-    const releaseInfo = resolveSelfUpdateReleaseInfo(release, '1.5.0', {
-      platform: 'win32',
-      arch: 'x64'
-    })
-
-    expect(releaseInfo).toEqual({
+  // [lolps] The customised build never takes an official artifact, on Windows x64 either.
+  it('withholds the official artifact from the customised build on Windows x64', () => {
+    expect(
+      resolveSelfUpdateReleaseInfo(release, '1.5.0', { platform: 'win32', arch: 'x64' })
+    ).toEqual({
       version: '1.6.0',
       currentVersion: '1.5.0',
       publishedAt: '2026-07-19T00:00:00.000Z',
       description: 'Release notes',
       isNew: true,
-      isUpdateSupported: true,
-      artifact: release.artifacts[0]
+      isUpdateSupported: false,
+      artifact: null
     })
-    expect(releaseInfo?.artifact).toBe(release.artifacts[0])
   })
 
   it('keeps release details but withholds the artifact on unsupported platforms', () => {

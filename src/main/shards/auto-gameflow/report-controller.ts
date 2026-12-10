@@ -882,14 +882,16 @@ export class AutoGameflowReportController {
         }
 
         this._running = true
-        const runSettings: ReportRunSettings = {
-          scope: settings.autoReportScope,
-          categories: normalizeAutoReportCategories(settings.autoReportCategories)
-        }
-        this._context.state.setAutoReporting(runSettings.categories.length > 0)
         try {
           do {
             this._rerunRequested = false
+            // 每一轮都重新读取范围和理由：进行中改了设置会取消当前这一轮（见下方的 reaction），
+            // 重跑时不能再用开始时记下的旧设置
+            const runSettings: ReportRunSettings = {
+              scope: settings.autoReportScope,
+              categories: normalizeAutoReportCategories(settings.autoReportCategories)
+            }
+            this._context.state.setAutoReporting(runSettings.categories.length > 0)
             const latestBallot = ballotSnapshot.get()
             await this._runForGame(
               latestBallot?.gameId ?? null,
@@ -914,6 +916,23 @@ export class AutoGameflowReportController {
         equals: compareStructural,
         fireImmediately: true
       }
+    )
+
+    // 举报进行中改了范围或理由：停下当前这一轮，按新设置重跑（已经处理过的人不会被重复举报）。
+    // 单独监听而不并入上面的条件：空闲时改设置不应该对已经结算的一局再发起一轮举报。
+    mobxUtils.reaction(
+      () =>
+        [
+          settings.autoReportScope,
+          normalizeAutoReportCategories(settings.autoReportCategories)
+        ] as const,
+      () => {
+        if (this._running) {
+          this._rerunRequested = true
+          this._cancelActiveRun()
+        }
+      },
+      { equals: compareStructural }
     )
   }
 

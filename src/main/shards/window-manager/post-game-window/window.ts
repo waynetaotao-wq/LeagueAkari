@@ -16,7 +16,10 @@ import { PostGameWindowSettings, PostGameWindowState } from './state'
  *  - 内容（本局英雄头像、游戏 ID、胜负、时长、KDA、各玩家对局评分与 MVP/SVP/尽力局）
  *    由渲染层自行拉取本局战绩并计算，本类只管窗口生命周期
  */
-export class AkariPostGameWindow extends BaseAkariWindow<PostGameWindowState, PostGameWindowSettings> {
+export class AkariPostGameWindow extends BaseAkariWindow<
+  PostGameWindowState,
+  PostGameWindowSettings
+> {
   static readonly NAMESPACE_SUFFIX = 'post-game-window'
   static readonly HTML_ENTRY = 'post-game-window.html'
   static readonly TITLE = 'League Akari - 赛后小结'
@@ -44,7 +47,10 @@ export class AkariPostGameWindow extends BaseAkariWindow<PostGameWindowState, Po
       settingSchema: {
         enabled: { default: settings.enabled, schema: z.boolean() },
         autoShow: { default: settings.autoShow, schema: z.boolean() },
-        autoCloseSeconds: { default: settings.autoCloseSeconds, schema: z.number().int().min(0).max(900) }
+        autoCloseSeconds: {
+          default: settings.autoCloseSeconds,
+          schema: z.number().int().min(0).max(900)
+        }
       },
       browserWindowOptions: {
         title: AkariPostGameWindow.TITLE,
@@ -86,11 +92,18 @@ export class AkariPostGameWindow extends BaseAkariWindow<PostGameWindowState, Po
     if (!win || win.isDestroyed()) return
     try {
       const { workArea } = screen.getPrimaryDisplay()
-      const [w, h] = win.getSize()
+      const [w, currentHeight] = win.getSize()
       const margin = AkariPostGameWindow.SCREEN_MARGIN
+      // 矮屏幕（例如 1080p 配 150% 缩放，工作区只有约 672 高）放不下整个窗口：
+      // 高度不超过工作区、顶边不越出工作区，否则带关闭按钮和拖动区的标题栏会跑到屏幕外面
+      const h = Math.min(AkariPostGameWindow.BASE_HEIGHT, workArea.height)
+      if (h !== currentHeight) {
+        win.setMinimumSize(w, h)
+        win.setSize(w, h)
+      }
       win.setPosition(
         Math.round(workArea.x + workArea.width - w - margin),
-        Math.round(workArea.y + workArea.height - h - margin)
+        Math.round(Math.max(workArea.y, workArea.y + workArea.height - h - margin))
       )
     } catch {}
   }
@@ -109,6 +122,8 @@ export class AkariPostGameWindow extends BaseAkariWindow<PostGameWindowState, Po
         case 'InProgress':
         case 'Reconnect':
         case 'WaitingForStats':
+        // 观战 / 看回放时也有游戏窗口：置顶的弹窗不能留在它上面
+        case 'WatchInProgress':
           return 'hide'
       }
       // Lobby / Matchmaking / None：保持现状（结算后回大厅仍留着，直到关闭或超时）

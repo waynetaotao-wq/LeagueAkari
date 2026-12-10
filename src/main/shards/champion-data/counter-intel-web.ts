@@ -54,6 +54,9 @@ export const LANE_KILL_TARGET_COUNT = 16
 /** 单杀率抓取并发数 */
 export const LANE_KILL_CONCURRENCY = 5
 
+/** 连续这么多次网络失败就不再抓其余对手（站点不通时不必把剩下的逐个试完） */
+export const LANE_KILL_MAX_CONSECUTIVE_FAILURES = 3
+
 /** 抓取网页时使用的请求头 */
 export const WEB_REQUEST_HEADERS: Readonly<Record<string, string>> = {
   RSC: '1',
@@ -165,39 +168,59 @@ function validatePair(left: number, right: number): LaneKillPair | null {
   return { leftPercent: left, rightPercent: right }
 }
 
-/** 策略一：锚定 RSC 序列化元素中的标签节点，取其前后最近的两个百分数子节点 */
-function parseLaneKillFromFlight(text: string, label: string): LaneKillPair | null {
-  const anchor = `"children":"${label}"`
-  const li = text.indexOf(anchor)
-  if (li < 0) return null
-  const windowStart = Math.max(0, li - 900)
-  const windowEnd = Math.min(text.length, li + anchor.length + 900)
-  const win = text.slice(windowStart, windowEnd)
-  const anchorInWin = li - windowStart
-  const re = /"children":"(\d{1,3}(?:\.\d+)?)%"/g
-  let m: RegExpExecArray | null
-  let left: number | null = null
-  let right: number | null = null
-  let leftDist = Infinity
-  let rightDist = Infinity
-  while ((m = re.exec(win))) {
-    const v = Number(m[1])
-    if (m.index < anchorInWin) {
-      const d = anchorInWin - m.index
-      if (d < leftDist) {
-        leftDist = d
-        left = v
-      }
-    } else if (m.index > anchorInWin) {
-      const d = m.index - anchorInWin
-      if (d < rightDist) {
-        rightDist = d
-        right = v
+/** 命中给出数值对；未命中给出原因（写进日志，好区分站点改版、该对位没有数据和数值异常） */
+type LaneKillRead = { pair: LaneKillPair } | { pair: null; miss: string }
+
+const LANE_KILL_LABEL_MISSING = '页面没有单杀率标签'
+
+/** RSC 序列化元素 ["$", type, key, { children: "文本" }] 的文本；其余形状返回 null */
+function readElementText(value: unknown): string | null {
+  if (!Array.isArray(value) || value[0] !== '$' || !isWebRecord(value[3])) return null
+  const children = value[3].children
+  return typeof children === 'string' ? children : null
+}
+
+/**
+ * 策略一：在 RSC 记录里找到标签节点，只认与它同一行（同一个 children 数组）的两个百分数兄弟节点。
+ * 这一行没有成对的数就算未命中，绝不到相邻行去找：相邻的胜率、参团率同样是两个加起来接近 100 的百分数。
+ */
+function readLaneKillFromFlight(roots: unknown[], label: string): LaneKillRead {
+  const seen = { label: false }
+  const percents = (siblings: unknown[]) =>
+    siblings.flatMap((item) => {
+      const match = /^(\d{1,3}(?:\.\d+)?)%$/.exec(readElementText(item) ?? '')
+      return match ? [Number(match[1])] : []
+    })
+  const visit = (value: unknown): LaneKillRead | null => {
+    if (Array.isArray(value)) {
+      const labelIndex = value.findIndex((item) => readElementText(item) === label)
+      if (labelIndex >= 0) {
+        seen.label = true
+        const left = percents(value.slice(0, labelIndex))
+        const right = percents(value.slice(labelIndex + 1))
+        if (left.length === 1 && right.length === 1) {
+          const pair = validatePair(left[0], right[0])
+          return pair
+            ? { pair }
+            : { pair: null, miss: `单杀率两侧之和不在 98.5–101.5（${left[0]}% + ${right[0]}%）` }
+        }
       }
     }
+    const children = Array.isArray(value) ? value : isWebRecord(value) ? Object.values(value) : []
+    for (const child of children) {
+      const read = visit(child)
+      if (read) return read
+    }
+    return null
   }
-  if (left === null || right === null) return null
-  return validatePair(left, right)
+  for (const root of roots) {
+    const read = visit(root)
+    if (read) return read
+  }
+  return {
+    pair: null,
+    miss: seen.label ? '单杀率一行没有成对的百分数' : LANE_KILL_LABEL_MISSING
+  }
 }
 
 /** 策略二：整页 HTML 已渲染结构（label 两侧相邻 span） */
@@ -213,16 +236,23 @@ function parseLaneKillFromHtml(text: string, label: string): LaneKillPair | null
   return validatePair(Number(m[1]), Number(m[2]))
 }
 
+/** 多标签 × 多策略；全部失败时带上原因（见到过标签的那一种优先） */
+function readLaneKillPair(roots: unknown[], rawText: string): LaneKillRead {
+  const text = normalizeFlightText(rawText)
+  let missed: LaneKillRead = { pair: null, miss: LANE_KILL_LABEL_MISSING }
+  for (const label of LANE_KILL_LABELS) {
+    const fromFlight = readLaneKillFromFlight(roots, label)
+    if (fromFlight.pair) return fromFlight
+    const fromHtml = parseLaneKillFromHtml(text, label)
+    if (fromHtml) return { pair: fromHtml }
+    if (fromFlight.miss !== LANE_KILL_LABEL_MISSING) missed = fromFlight
+  }
+  return missed
+}
+
 /** 多标签 × 多策略解析单杀率对；全部失败返回 null（调用方按"该条不可用"处理） */
 export function parseLaneKillPair(rawText: string): LaneKillPair | null {
-  const text = normalizeFlightText(rawText)
-  for (const label of LANE_KILL_LABELS) {
-    const fromFlight = parseLaneKillFromFlight(text, label)
-    if (fromFlight) return fromFlight
-    const fromHtml = parseLaneKillFromHtml(text, label)
-    if (fromHtml) return fromHtml
-  }
-  return null
+  return readLaneKillPair(readOpggFlightRoots(rawText), rawText).pair
 }
 
 // ==================================================================
@@ -279,6 +309,11 @@ export interface LaneKillFetchArgs {
   patch?: string | null
   targets: LaneKillTarget[]
   signal?: AbortSignal
+  /** 每取完一条就回报一次；调用方到点不再等时，已回报的照样可用。 */
+  onResult?: (
+    championId: number,
+    rates: { enemyPercent: number; minePercent: number } | null
+  ) => void
   onWarn?: (message: string) => void
 }
 
@@ -288,17 +323,32 @@ export function isCounterPageScope(
   args: LaneKillFetchArgs,
   target: LaneKillTarget
 ): boolean {
+  return findCounterPageMismatch(readOpggFlightRoots(raw), args, target) === null
+}
+
+/** What separates the page from the request, worded for the log; null when both scope and matchup hold. */
+function findCounterPageMismatch(
+  roots: unknown[],
+  args: LaneKillFetchArgs,
+  target: LaneKillTarget
+): string | null {
   let matched = false
+  let mismatched = false
   let reverseMatchup = false
-  for (const root of readOpggFlightRoots(raw))
+  for (const root of roots)
     walkOpggObjects(root, (entry) => {
       if (entry.sub === 'ranked' && entry.detail === 'counters' && isWebRecord(entry.params)) {
         const p = entry.params
-        matched =
+        // Every scope record has to agree with the request. Letting the last one decide made the
+        // verdict depend on the order in which the page happens to list them.
+        if (
           p.game_region === toWebRegion(args.region) &&
           p.game_tier === toWebTier(args.tier) &&
           p.game_patch_version === args.patch &&
           p.game_position === POSITION_TO_WEB_SEGMENT[args.position]
+        )
+          matched = true
+        else mismatched = true
       }
       if (isWebRecord(entry.href) && isWebRecord(entry.href.query)) {
         const q = entry.href.query
@@ -319,12 +369,16 @@ export function isCounterPageScope(
           reverseMatchup = true
       }
     })
-  return matched && reverseMatchup
+  if (mismatched) return '页面统计口径（地区/段位/补丁/分路）与请求不同'
+  if (!matched) return '页面没有统计口径记录'
+  if (!reverseMatchup) return '页面没有指回本对位的链接'
+  return null
 }
 
 /**
  * 并行抓取各候选对手的单杀率。
- * 返回：championId → { enemyPercent, minePercent } | null（该条解析失败）。
+ * 返回：championId → { enemyPercent, minePercent } | null（该条没取到：解析未命中、抓取失败，
+ * 或连续网络失败后不再抓取）。
  */
 export async function fetchLaneKillRates(
   web: AxiosInstance,
@@ -332,6 +386,14 @@ export async function fetchLaneKillRates(
 ): Promise<Map<number, { enemyPercent: number; minePercent: number } | null>> {
   const results = new Map<number, { enemyPercent: number; minePercent: number } | null>()
   const queue = [...args.targets]
+  let consecutiveFailures = 0
+  const record = (
+    championId: number,
+    rates: { enemyPercent: number; minePercent: number } | null
+  ) => {
+    results.set(championId, rates)
+    args.onResult?.(championId, rates)
+  }
 
   const worker = async () => {
     for (;;) {
@@ -353,23 +415,38 @@ export async function fetchLaneKillRates(
           responseType: 'text',
           transformResponse: [(d: any) => d]
         })
+        consecutiveFailures = 0
         const raw = String(res.data ?? '')
-        const pair = isCounterPageScope(raw, args, target) ? parseLaneKillPair(raw) : null
-        if (pair) {
-          results.set(target.championId, {
-            enemyPercent: pair.leftPercent,
-            minePercent: pair.rightPercent
+        const roots = readOpggFlightRoots(raw)
+        const mismatch = findCounterPageMismatch(roots, args, target)
+        const read: LaneKillRead = mismatch
+          ? { pair: null, miss: mismatch }
+          : readLaneKillPair(roots, raw)
+        if (read.pair) {
+          record(target.championId, {
+            enemyPercent: read.pair.leftPercent,
+            minePercent: read.pair.rightPercent
           })
         } else {
-          results.set(target.championId, null)
-          args.onWarn?.(`单杀率解析未命中 (target=${target.slug})`)
+          record(target.championId, null)
+          // 带上原因：口径不符、页面没有这一块（样本太少时整块不渲染）和数值异常要分得开。
+          args.onWarn?.(`单杀率解析未命中 (target=${target.slug}): ${read.miss}`)
         }
       } catch (error: any) {
         if (args.signal?.aborted) {
           throw error
         }
-        results.set(target.championId, null)
+        record(target.championId, null)
         args.onWarn?.(`单杀率抓取失败 (target=${target.slug}): ${error?.message ?? error}`)
+        consecutiveFailures++
+        if (consecutiveFailures >= LANE_KILL_MAX_CONSECUTIVE_FAILURES && queue.length > 0) {
+          // 站点整体不通时不再把剩下的逐个试完；清空队列后其余 worker 也随之收工。
+          const skipped = queue.splice(0)
+          for (const rest of skipped) record(rest.championId, null)
+          args.onWarn?.(
+            `单杀率连续 ${LANE_KILL_MAX_CONSECUTIVE_FAILURES} 次抓取失败，其余 ${skipped.length} 个对手本次不再抓取`
+          )
+        }
       }
     }
   }

@@ -29,6 +29,8 @@ export function useLoadout() {
   const { t } = useTranslation()
   const recommendationLabel = `[${t('appName', { ns: 'common' })}]`
 
+  // 以下三个写入函数都返回是否写入成功；自动配置只把成功的写入记为“已写过”，失败的下次仍会重试。
+
   // 更新召唤师技能，会考虑到闪现位置的偏好
   const setSummonerSpells = async (ids: number[], flashPosition: 'auto' | 'd' | 'f') => {
     try {
@@ -78,9 +80,12 @@ export function useLoadout() {
             log.warn(componentName, 'Failed to send summoner spells message', error)
           })
       }
+
+      return true
     } catch (error) {
       log.warn(componentName, '	set summoner spells failed', error)
       message.warning(t('opgg.view.setSpellsFailedMessage', { reason: (error as any).message }))
+      return false
     }
   }
 
@@ -149,7 +154,7 @@ export function useLoadout() {
       } else {
         const pages = (await lc.api.perks.getPerkPages()).data
         if (!pages.length) {
-          return
+          return false
         }
 
         const page1 = pages[0]
@@ -187,9 +192,12 @@ export function useLoadout() {
             log.warn(componentName, 'Failed to send runes message', error)
           })
       }
+
+      return true
     } catch (error) {
       log.warn(componentName, 'set runes failed', error)
       message.warning(t('opgg.view.setRunesFailedMessage', { reason: (error as any).message }))
+      return false
     }
   }
 
@@ -380,6 +388,8 @@ export function useLoadout() {
             log.warn(componentName, 'Failed to send item sets message', error)
           })
       }
+
+      return true
     } catch (error) {
       log.warn(componentName, 'write item sets failed', error)
 
@@ -388,6 +398,7 @@ export function useLoadout() {
           error: (error as any).message
         })
       )
+      return false
     }
   }
 

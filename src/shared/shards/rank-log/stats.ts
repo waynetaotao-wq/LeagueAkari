@@ -131,6 +131,21 @@ export function rankLogDay(timestamp: number, timezoneOffsetMinutes?: number) {
 const mean = (values: number[]) =>
   values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null
 
+/**
+ * Whether a rank change without a game stands for the game right before it: that game has the
+ * same result and never got a change of its own. 读数恰好落在对局结束和段位更新之间时，
+ * 变化认不到这一局头上，日志里会留下「对局没有胜点」和「变化没有对局」两行；统计时只算一局。
+ */
+function isChangeOfPreviousGame(entry: RankLogEntryDto, previous: RankLogEntryDto | undefined) {
+  return (
+    entry.gameId === null &&
+    previous !== undefined &&
+    previous.gameId !== null &&
+    previous.observedAt === null &&
+    previous.win === entry.win
+  )
+}
+
 export function summarizeRankLog(
   entries: readonly RankLogEntryDto[],
   options: {
@@ -161,6 +176,7 @@ export function summarizeRankLog(
   const games: RankLogGame[] = own
     .filter((entry) => entry.kind === 'game' && entry.win !== null && entry.remake !== true)
     .sort((a, b) => a.occurredAt - b.occurredAt || a.id - b.id)
+    .filter((entry, index, sorted) => !isChangeOfPreviousGame(entry, sorted[index - 1]))
     .map((entry) => ({
       entry,
       win: entry.win === true,

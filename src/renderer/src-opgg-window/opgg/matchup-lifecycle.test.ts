@@ -124,15 +124,31 @@ describe('matchup session lifecycle', () => {
 })
 
 describe('match-scoped target and request guards', () => {
-  it('keeps even very unlikely selected champions available for progressive draft previews', () => {
-    expect(
+  it('previews an automatic guess from a 10% lane tendency and ignores one below it', () => {
+    const guess = (probability: number) =>
       resolveScopedMatchupTarget({
         currentSession: sessionA,
         manualTarget: null,
         enemyChampionIds: [238],
+        automaticResolution: { championId: 238, probability }
+      })
+    expect(guess(0.1)).toEqual({ championId: 238, probability: 0.1, source: 'automatic' })
+    expect(guess(0.45)).toEqual({ championId: 238, probability: 0.45, source: 'automatic' })
+    // A locked support is "the mid laner" at a fraction of a percent: not a guess worth requests.
+    expect(guess(0.0999)).toBeNull()
+    expect(guess(0.002)).toBeNull()
+  })
+  it('always honors an opponent the user chose by hand, whatever its lane tendency', () => {
+    expect(
+      resolveScopedMatchupTarget({
+        currentSession: sessionA,
+        manualTarget: { championId: 238, owner: sessionA },
+        enemyChampionIds: [238],
         automaticResolution: { championId: 238, probability: 0.002 }
       })
-    ).toEqual({ championId: 238, probability: 0.002, source: 'automatic' })
+    ).toEqual({ championId: 238, probability: null, source: 'manual' })
+  })
+  it('does not take a pick intent for the champion of the enemy assigned to my lane', () => {
     expect(
       resolveAssignedLaneOpponent(
         [{ championId: 0, championPickIntent: 238, assignedPosition: 'middle' }],

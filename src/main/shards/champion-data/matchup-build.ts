@@ -389,15 +389,45 @@ function median(values: number[]): number {
 }
 
 /**
+ * counters 榜上最少的场次。没进这张榜的对手，对位场次不该比榜上任何一个多。
+ * 榜为空或没有一个数字时返回 null（无从判断，调用方 fail closed）。
+ */
+export function smallestListedCounterGames(counters: unknown): number | null {
+  if (!Array.isArray(counters)) return null
+  let smallest: number | null = null
+  for (const counter of counters) {
+    const play = readField(counter, 'play')
+    if (typeof play !== 'number' || !Number.isFinite(play)) continue
+    if (smallest === null || play < smallest) smallest = play
+  }
+  return smallest
+}
+
+/**
+ * 各区块母体的中位数：只说明这份响应的样本有多大，不代表 target 已生效。
+ * 给拒绝日志排障用（样本太小、与通用一样大、还是大过 counters 榜末位，一看便知）。
+ */
+export function estimateBuildSampleGames(data: unknown): number | null {
+  const built = buildMatchupOverlay(data)
+  const cohorts = MATCHUP_SECTION_KEYS.map((key) =>
+    estimateSectionCohort(data, built.overlay, key)
+  ).filter((games): games is number => games !== null)
+  return cohorts.length > 0 ? median(cohorts) : null
+}
+
+/**
  * 对手不在 counters 列表时的替代验证（OP.GG 的 counters 只收前 60 个对手，
  * 冷门对位天然没有锚点）。证明 target_champion 确实生效的依据改为：
  * ① target 至少两个区块能估算母体，且彼此对齐（同一小样本）；
- * ② 这些母体相对通用母体显著缩小（服务端若忽略 target，母体会与通用几乎相同）。
+ * ② 这些母体相对通用母体显著缩小（服务端若忽略 target，母体会与通用几乎相同）；
+ * ③ 估计场次不超过基线 counters 榜上最少的场次：对手连榜都没进，却比榜上的还多，多半是服务端
+ *    忽略了 target、从一份较小的旧快照回了通用构筑（这种情况同样满足 ①②）。榜为空则无从判断。
  * 满足则返回估计场次与由召唤师技能区块汇总的胜负；否则 null（调用方 fail closed）。
  */
 export function estimateUnanchoredMatchup(
   targetData: unknown,
-  genericData: unknown
+  genericData: unknown,
+  baselineCounters: unknown
 ): UnanchoredMatchupEstimate | null {
   const target = buildMatchupOverlay(targetData)
   const generic = buildMatchupOverlay(genericData)
@@ -425,6 +455,8 @@ export function estimateUnanchoredMatchup(
     }
   }
   if (verified < 2) return null
+  const ceiling = smallestListedCounterGames(baselineCounters)
+  if (ceiling === null || games > ceiling) return null
 
   let play = 0
   let win = 0

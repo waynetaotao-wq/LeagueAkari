@@ -9,6 +9,7 @@
  * 这里全部是纯计算，不读任何人的身份，也不发出任何操作。
  */
 import {
+  type ChampionMastery,
   DRAFT_ROLES,
   type DraftContext,
   type DraftRole,
@@ -16,6 +17,7 @@ import {
   type PoolChampion,
   type TargetPool,
   createPoolOutlook,
+  masteryExperience,
   pickCandidates
 } from './model'
 
@@ -231,32 +233,88 @@ export function buildBlindTargetPool(
   return result
 }
 
+/** A champion needs some twenty older games before its mastery alone makes it a candidate. */
+const MASTERY_PICK_MIN_POINTS = 15_000
+/** Played in the lane often enough to be a pick of that lane. */
+const MASTERY_PICK_LANE_SHARE = 0.3
+/** How many candidates the player's own champions make up before anything is suggested. */
+const OWN_CANDIDATES = 5
+
 /**
- * The local player's candidates in an anonymous draft: their own pool for the lane, and when that
- * is too small to choose from (an off-role game), the lane's strongest common picks that they
- * own, marked as suggestions.
+ * [lolps] Completes the local player's candidates for a lane.
+ *
+ * - Every candidate learns what the champion mastery says about older practice.
+ * - Older mains join: champions of this lane with a good deal of mastery that the recent ranked
+ *   games of the lane do not contain (a main of last season, a champion played in normal games,
+ *   a lane the player seldom gets). They are the player's own, so they come before suggestions
+ *   and are kept out of the ban advice like any champion the player plays.
+ * - With `suggest`, and only when the player still has fewer than three, the lane's strong
+ *   common picks fill the list as a reference, marked as suggestions.
+ *
+ * A hand-picked list and a locked pick are left as they are.
  */
-export function blindCandidates(
+export function extendCandidates(
+  own: PoolChampion[],
   context: DraftContext,
-  history: Parameters<typeof pickCandidates>[1],
   role: DraftRole | null,
   manual: number[] | null,
-  pickable: Set<number>,
-  disabled: Set<number>,
-  meta: DraftMeta | null
+  pickable: ReadonlySet<number>,
+  disabled: ReadonlySet<number>,
+  meta: DraftMeta | null,
+  mastery: Readonly<Record<number, ChampionMastery>> | null | undefined,
+  now: number,
+  suggest: boolean
 ): PoolChampion[] {
-  const own = pickCandidates(context, history, role, manual, pickable, disabled)
-  if (!role || !meta || manual || context.self.lockedChampionId > 0 || own.length >= 3) return own
-  const taken = new Set(own.map((champion) => champion.championId))
+  const practised = (champion: PoolChampion): PoolChampion => {
+    const entry = mastery?.[champion.championId]
+    return entry && entry.championPoints > 0
+      ? {
+          ...champion,
+          experience: masteryExperience(entry, champion.games, now),
+          masteryPoints: entry.championPoints
+        }
+      : champion
+  }
+  const result = own.map(practised)
+  if (!role || !meta || manual || context.self.lockedChampionId > 0) return result
+  const taken = new Set(result.map((champion) => champion.championId))
+  const free = (championId: number) =>
+    !taken.has(championId) &&
+    pickable.has(championId) &&
+    !disabled.has(championId) &&
+    !context.banned.has(championId) &&
+    !context.locked.has(championId) &&
+    !context.allyIntents.has(championId)
+
+  if (mastery && result.length < OWN_CANDIDATES) {
+    const older = meta.lanes[role]
+      .filter(
+        (champion) =>
+          free(champion.championId) &&
+          (champion.share ?? 0) >= MASTERY_PICK_LANE_SHARE &&
+          (mastery[champion.championId]?.championPoints ?? 0) >= MASTERY_PICK_MIN_POINTS
+      )
+      .map((champion) =>
+        practised({ championId: champion.championId, games: 0, wins: 0, fromMastery: true })
+      )
+      .sort(
+        (a, b) =>
+          (b.experience ?? 0) - (a.experience ?? 0) ||
+          (b.masteryPoints ?? 0) - (a.masteryPoints ?? 0) ||
+          a.championId - b.championId
+      )
+      .slice(0, OWN_CANDIDATES - result.length)
+    for (const champion of older) {
+      taken.add(champion.championId)
+      result.push(champion)
+    }
+  }
+
+  if (!suggest || result.length >= 3) return result
   const suggestions = meta.lanes[role]
     .filter(
       (champion) =>
-        !taken.has(champion.championId) &&
-        pickable.has(champion.championId) &&
-        !disabled.has(champion.championId) &&
-        !context.banned.has(champion.championId) &&
-        !context.locked.has(champion.championId) &&
-        !context.allyIntents.has(champion.championId) &&
+        free(champion.championId) &&
         // Really a pick of this lane, and one that at least holds its own there.
         champion.winRate !== null &&
         champion.winRate >= 0.5 &&
@@ -266,9 +324,39 @@ export function blindCandidates(
       (a, b) =>
         (a.tier ?? 9) - (b.tier ?? 9) || b.pickRate - a.pickRate || a.championId - b.championId
     )
-    .slice(0, 5 - own.length)
-    .map((champion) => ({ championId: champion.championId, games: 0, wins: 0, suggested: true }))
-  return [...own, ...suggestions]
+    .slice(0, 5 - result.length)
+    .map((champion) => practised({ championId: champion.championId, games: 0, wins: 0, suggested: true }))
+  return [...result, ...suggestions]
+}
+
+/**
+ * The local player's candidates in an anonymous draft: their own pool for the lane, older mains
+ * known from the champion mastery, and when that is still too little to choose from (an off-role
+ * game), the lane's strongest common picks that they own, marked as suggestions.
+ */
+export function blindCandidates(
+  context: DraftContext,
+  history: Parameters<typeof pickCandidates>[1],
+  role: DraftRole | null,
+  manual: number[] | null,
+  pickable: Set<number>,
+  disabled: Set<number>,
+  meta: DraftMeta | null,
+  mastery: Readonly<Record<number, ChampionMastery>> | null = null,
+  now = Date.now()
+): PoolChampion[] {
+  return extendCandidates(
+    pickCandidates(context, history, role, manual, pickable, disabled),
+    context,
+    role,
+    manual,
+    pickable,
+    disabled,
+    meta,
+    mastery,
+    now,
+    true
+  )
 }
 
 /**

@@ -676,7 +676,7 @@ reviewStudio:
     restartYes: Review again
     restartNo: Cancel
     incomplete:
-      length: The answer reached the length limit and is not finished.
+      length: 'The answer is not finished: it reached the length limit, or the connection was cut.'
       stopped: Stopped. The answer is incomplete.
     full: This conversation has become very long. To keep asking, review the game again and start a new one.
     saveFailed: This conversation could not be saved on this device and will be lost when the app closes.
@@ -685,6 +685,7 @@ reviewStudio:
     disclaimer: The AI sees match and timeline data only, not the replay. Its conclusions can be wrong; treat them as suggestions.
     unknownTime: 'This moment is not in the data sent to the coach: it may be an estimate or a mistake'
     detail: 'The service said: {{message}}'
+    redirect: "This address redirects elsewhere. Enter the service's API address, not its website."
     quick:
       laning: How could I have played the laning phase better?
       deaths: What went wrong before each of my deaths?
@@ -694,6 +695,7 @@ reviewStudio:
     errors:
       not-configured: The connection is not completely filled in.
       no-key: No key has been entered yet.
+      key-mismatch: The saved key was not entered for this address and has to be entered again.
       invalid-request: The request is incomplete. Please review the game again.
       busy: The answer for another game is still being written. Try again shortly.
       auth: The key is invalid or expired. Check it and enter it again.
@@ -709,6 +711,7 @@ reviewStudio:
       cancelled: Stopped.
       refused: The AI declined to answer this request.
       empty: The AI returned nothing. Please try again.
+      output-limit: The model used the whole answer length for thinking and wrote nothing. Try again, or choose another model.
       unknown: Something unexpected happened. Please try again.
     setup:
       title: Connection
@@ -723,6 +726,7 @@ reviewStudio:
       model: Model
       modelPlaceholder: The model name as the provider documents it, for example deepseek-chat
       customModel: You can also type another model name and confirm with Enter.
+      modelLooksLikeKey: This looks like a key. It belongs in the key field below.
       models:
         claude-opus-5-5: Claude Opus 5.5 · strongest analysis
         claude-sonnet-5-5: Claude Sonnet 5.5 · balanced
@@ -753,6 +757,8 @@ reviewStudio:
       keyRemoveConfirm: Remove the key saved on this computer?
       keyInvalid: This does not look like a key. It should be one run of letters, digits and symbols without blanks.
       keyWriteFailed: The key could not be written to this computer. It works until the app closes and has to be entered again afterwards.
+      keyRemoveFailed: The key could not be removed from this computer. Please try again.
+      keyNeedsAddress: Fill in the address first, then save the key.
       keyNote: The key stays on this computer, encrypted by the system. It is never logged and is not part of the settings export. Requests go straight from this app to the service you chose.
       ollamaKey: A local Ollama does not check the key. Any 8 or more letters will do.
       done: Done

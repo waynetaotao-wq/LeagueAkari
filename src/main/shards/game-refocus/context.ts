@@ -8,7 +8,7 @@ import type { GameRefocusSettings, GameRefocusState } from './state'
 /**
  * [lolps] 复活自动切回游戏
  *
- * 死亡后若人在别的窗口，复活前自动把游戏窗口拉回前台。
+ * 死亡后若人切到了别的窗口，复活前自动把游戏窗口拉回前台；活着时就已经切走的不打扰。
  * 数据来自 Riot 官方 Live Client Data API（与原版“复活计时器”同源），
  * 切窗只做操作系统层面的窗口激活（等价于 Alt+Tab），全程不模拟任何按键或鼠标事件。
  */

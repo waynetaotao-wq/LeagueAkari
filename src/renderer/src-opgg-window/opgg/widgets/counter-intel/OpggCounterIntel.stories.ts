@@ -51,6 +51,8 @@ const meta = {
         effectiveSource: ref('opgg'),
         syncAutomaticLoadout: () => {},
         setMatchupLoadoutPending: () => {},
+        setAutomaticLoadoutLane: () => {},
+        windowShown: ref(true),
         changePosition: async (value: string) => {
           position.value = value
         }
@@ -72,8 +74,8 @@ const meta = {
         round,
         options: [
           '未选人',
-          '第一轮：低倾向候选',
-          '第二轮：更可能的候选',
+          '第一轮：倾向不足 10%，不作推测',
+          '第二轮：低倾向候选（仅预览）',
           '第三轮：同一候选更明确',
           '五人选齐'
         ].map((label, value) => ({ label, value })),

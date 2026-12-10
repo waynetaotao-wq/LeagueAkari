@@ -1,3 +1,4 @@
+import type { RolePriors } from '@shared/types/counter-intel'
 import { compile } from '@vue/compiler-dom'
 import { compileScript, parse } from '@vue/compiler-sfc'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
@@ -20,7 +21,10 @@ const mocks = vi.hoisted(() => ({
   call: vi.fn(),
   sync: vi.fn(),
   pending: vi.fn(),
-  overview: vi.fn()
+  lane: vi.fn(),
+  overview: vi.fn(),
+  action: vi.fn(),
+  events: {} as Record<string, () => void>
 }))
 vi.mock('@renderer-shared/shards/league-client/store', () => ({
   useLeagueClientStore: mocks.store
@@ -29,8 +33,12 @@ vi.mock('../../context', () => ({ useOpgg: mocks.context }))
 vi.mock('@renderer-shared/shards', () => ({
   useInstance: () => ({
     call: mocks.call,
-    onEventVue: () => () => {},
-    loadOverview: mocks.overview
+    onEventVue: (_namespace: string, event: string, handler: () => void) => {
+      mocks.events[event] = handler
+      return () => {}
+    },
+    loadOverview: mocks.overview,
+    api: { champSelect: { action: mocks.action } }
   })
 }))
 vi.mock('@renderer-shared/shards/champion-data', () => ({ ChampionDataRenderer: class {} }))
@@ -119,20 +127,21 @@ const nodes = (root: HostNode): HostNode[] => [root, ...root.children.flatMap(no
 const label = (root: HostNode): string => root.text + root.children.map(label).join('')
 let app: ReturnType<typeof renderer.createApp> | null = null
 
-function mount(ids: number[] = []) {
+function mount(
+  draft: number[] | ReturnType<typeof draftSession> = [],
+  priors: RolePriors = draftPriors
+) {
   vi.useFakeTimers()
-  vi.stubGlobal('document', {
-    visibilityState: 'visible',
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn()
-  })
   const state = reactive({
-    champSelect: { session: draftSession(ids), currentPickableChampionIds: new Set() },
-    gameflow: { phase: 'ChampSelect', session: null },
-    summoner: { me: null }
+    champSelect: {
+      session: (Array.isArray(draft) ? draftSession(draft) : draft) as any,
+      currentPickableChampionIds: new Set<number>()
+    },
+    gameflow: { phase: 'ChampSelect', session: null as any },
+    summoner: { me: null as any }
   })
   mocks.store.mockReturnValue(state)
-  mocks.context.mockReturnValue({
+  const context = {
     region: ref('kr'),
     tier: ref('emerald_plus'),
     championId: ref(238),
@@ -142,10 +151,13 @@ function mount(ids: number[] = []) {
     effectiveSource: ref('opgg'),
     syncAutomaticLoadout: mocks.sync,
     setMatchupLoadoutPending: mocks.pending,
+    setAutomaticLoadoutLane: mocks.lane,
+    windowShown: ref(true),
     changePosition: vi.fn()
-  })
+  }
+  mocks.context.mockReturnValue(context)
   mocks.call.mockImplementation(async (_namespace, method, query) => {
-    if (method === 'counterIntel/rolePriors') return draftPriors
+    if (method === 'counterIntel/rolePriors') return priors
     if (method === 'counterIntel/matchupBuild') return draftBuild(query)
     if (method === 'counterIntel/bzGuide') return { found: false }
     if (method === 'counterIntel/get') return { ...query, rows: [], laneKillAvailable: false }
@@ -155,7 +167,17 @@ function mount(ids: number[] = []) {
   app = renderer.createApp(OpggCounterIntel)
   app.provide(ssrContextKey, { modules: new Set() })
   app.mount(root)
-  return { state, root }
+  return { state, root, context }
+}
+
+/** The lane-opponent section is collapsed by default; this flips its 展开 / 收起 switch. */
+function setExpanded(root: HostNode, expanded: boolean) {
+  nodes(root)
+    .find((n) => n.type === 'NSwitch')!
+    .props['onUpdate:value'](expanded)
+}
+function requests(method: string) {
+  return mocks.call.mock.calls.filter(([, called]) => called === method)
 }
 
 async function settle() {
@@ -214,9 +236,7 @@ describe('progressive draft matchup', () => {
     context.tier.value = 'bronze_plat'
     context.version.value = '26.18'
     await settle()
-    nodes(view.root)
-      .find((n) => n.type === 'NSwitch')!
-      .props['onUpdate:value'](true)
+    setExpanded(view.root, true)
     await nextTick()
     expect(mocks.overview).toHaveBeenLastCalledWith({
       source: 'lolps',
@@ -239,20 +259,25 @@ describe('progressive draft matchup', () => {
     expect(matchupOverlayIdentity.value?.source).toBe('lolps')
   })
 
-  it('previews from the first pick, switches to a stronger candidate, and reevaluates the same candidate without refetching', async () => {
+  it('makes no guess from a pick that hardly ever plays my lane, previews a plausible candidate, and reevaluates the same candidate without refetching', async () => {
     const view = mount()
     await settle()
     expect(buildCalls()).toHaveLength(0)
+    // A bot laner with a 1% mid tendency is not a lane opponent worth showing or requesting.
     view.state.champSelect.session = draftSession([22])
     await settle()
-    expect(label(view.root)).toContain('初步推测：英雄 22')
-    expect(label(view.root)).toContain('敌方已选 1/5')
-    expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(22)
-    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(label(view.root)).not.toContain('推测')
+    expect(label(view.root)).toContain('等待对位确认')
+    expect(matchupOverlayIdentity.value).toBeNull()
+    for (const method of ['matchupBuild', 'get', 'bzGuide']) {
+      expect(requests(`counterIntel/${method}`)).toHaveLength(0)
+    }
+    expect(mocks.pending).not.toHaveBeenCalledWith(true)
 
     view.state.champSelect.session = draftSession([22, 41])
     await settle()
     expect(label(view.root)).toContain('初步推测：英雄 41')
+    expect(label(view.root)).toContain('敌方已选 2/5')
     expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(41)
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
     const calls = buildCalls().length
@@ -306,7 +331,8 @@ describe('progressive draft matchup', () => {
   })
 
   it('rejects late builds and Bz results after a new candidate or new draft replaces them', async () => {
-    const view = mount()
+    // Champion 22 as a flex pick (30% mid): alone it is a candidate worth a request.
+    const view = mount([], { ...draftPriors, 22: { bottom: 0.7, middle: 0.3 } })
     await settle()
     const normal = mocks.call.getMockImplementation()!
     const pending: Array<() => void> = []
@@ -339,5 +365,224 @@ describe('progressive draft matchup', () => {
     await settle()
     expect(matchupOverlayIdentity.value).toMatchObject({ gameId: 202, opponentChampionId: 41 })
     expect(label(view.root)).not.toContain('OLD BZ')
+  })
+})
+
+describe('requests and status', () => {
+  const pick = (id: number, actorCellId: number, completed: boolean, championId = 0) => ({
+    id,
+    actorCellId,
+    type: 'pick',
+    completed,
+    championId
+  })
+
+  it('always requests an opponent the user chose by hand, however unlikely in the lane', async () => {
+    // A locked support: about 0.2% to be the mid laner, so no automatic guess.
+    const view = mount([89])
+    await settle()
+    expect(label(view.root)).not.toContain('推测')
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(0)
+
+    setExpanded(view.root, true)
+    await nextTick()
+    nodes(view.root)
+      .find((n) => n.type === 'NSelect' && n.props.options[0]?.value === 0)!
+      .props['onUpdate:value'](89)
+    await settle()
+    expect(label(view.root)).toContain('手动指定：英雄 89')
+    expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(89)
+    for (const method of ['matchupBuild', 'get', 'bzGuide']) {
+      expect(requests(`counterIntel/${method}`)).toHaveLength(1)
+    }
+  })
+
+  it('loads the counter table only while the section is expanded', async () => {
+    const view = mount([22, 41, 86])
+    await settle()
+    // Collapsed (the default): the matchup build is requested, the table behind the fold is not.
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(1)
+    expect(requests('counterIntel/get')).toHaveLength(0)
+
+    setExpanded(view.root, true)
+    await settle()
+    expect(requests('counterIntel/get')).toHaveLength(1)
+    expect(requests('counterIntel/get')[0][2]).toMatchObject({ championId: 41, position: 'middle' })
+
+    // Collapsed again, the opponent changes: still no table request until it is opened.
+    setExpanded(view.root, false)
+    const assigned = draftSession([22, 41, 86])
+    assigned.theirTeam[0].assignedPosition = 'middle'
+    view.state.champSelect.session = assigned
+    await settle()
+    expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(22)
+    expect(requests('counterIntel/get')).toHaveLength(1)
+    setExpanded(view.root, true)
+    await settle()
+    expect(requests('counterIntel/get')).toHaveLength(2)
+  })
+
+  it('reports an unverified sample as too small, and only a real failure as a failure', async () => {
+    const view = mount([22, 41, 86])
+    const normal = mocks.call.getMockImplementation()!
+    const answer = (build: (query: any) => unknown) =>
+      mocks.call.mockImplementation((namespace, method, query) =>
+        method === 'counterIntel/matchupBuild'
+          ? Promise.resolve().then(() => build(query))
+          : normal(namespace, method, query)
+      )
+    const unverified = (query: any) => ({
+      ...draftBuild(query),
+      targetVerified: false,
+      overlay: null,
+      parsedSections: [],
+      meta: null
+    })
+
+    // The main process answered for this very matchup but could not verify the sample.
+    answer(unverified)
+    await settle()
+    expect(label(view.root)).toContain('该对位样本不足，显示通用构筑')
+    expect(label(view.root)).not.toContain('获取失败')
+    expect(matchupOverlay.value).toBeNull()
+
+    // An answer for another matchup is a failure, and so is a request that throws.
+    answer((query) => ({ ...unverified(query), opponentChampionId: 86 }))
+    view.state.champSelect.session = draftSession([22, 41, 86], 202)
+    await settle()
+    expect(label(view.root)).toContain('对位数据获取失败：OP.GG 对位响应身份校验未通过')
+    answer(() => {
+      throw new Error('request timed out')
+    })
+    view.state.champSelect.session = draftSession([22, 41, 86], 303)
+    await settle()
+    expect(label(view.root)).toContain('对位数据获取失败：request timed out')
+    expect(matchupOverlay.value).toBeNull()
+  })
+
+  it('keeps the counter tables on screen while the note of a one-click hover is shown', async () => {
+    const session = draftSession([22, 41, 86])
+    // The three enemies have locked in; my own pick is still open.
+    session.actions = [
+      [pick(1, 5, true, 22), pick(2, 6, true, 41), pick(3, 7, true, 86)],
+      [pick(9, 0, false)]
+    ]
+    const view = mount(session)
+    view.state.champSelect.currentPickableChampionIds = new Set([103])
+    const normal = mocks.call.getMockImplementation()!
+    mocks.call.mockImplementation(async (namespace, method, query) =>
+      method === 'counterIntel/get'
+        ? {
+            ...query,
+            updatedAt: new Date().toISOString(),
+            laneKillAvailable: true,
+            rows: [
+              {
+                championId: 103,
+                games: 120,
+                myWinRate: 0.54,
+                laneKillRate: 0.4,
+                enemyLaneKillRate: 0.3
+              }
+            ]
+          }
+        : normal(namespace, method, query)
+    )
+    await settle()
+    setExpanded(view.root, true)
+    await settle()
+    expect(label(view.root)).toContain('对局胜率 · 对位场次')
+
+    nodes(view.root)
+      .find((n) => n.type === 'NButton' && label(n).includes('选'))!
+      .props.onClick()
+    await settle()
+    expect(mocks.action).toHaveBeenCalledWith(9, { championId: 103, completed: false })
+    expect(label(view.root)).toContain('已选择 英雄 103（未锁定，请自行确认）')
+    expect(label(view.root)).toContain('对局胜率 · 对位场次')
+    expect(label(view.root)).toContain('120场')
+  })
+
+  it('counts an enemy champion as picked only when that seat’s pick is completed', async () => {
+    // The enemy on seat 5 is showing champion 41 during their turn; nothing is locked yet.
+    const hovering = draftSession([41])
+    hovering.actions = [[pick(1, 5, false, 41)]]
+    const view = mount(hovering)
+    await settle()
+    expect(label(view.root)).not.toContain('英雄 41')
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(0)
+
+    const locked = draftSession([41])
+    locked.actions = [[pick(1, 5, true, 41)]]
+    view.state.champSelect.session = locked
+    await settle()
+    expect(label(view.root)).toContain('初步推测：英雄 41')
+    expect(label(view.root)).toContain('敌方已选 1/5')
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(1)
+
+    // A session that lists no pick turns for the enemy seats: the champion on the seat counts.
+    const withoutEnemyTurns = draftSession([22, 41, 86], 202)
+    withoutEnemyTurns.actions = [[pick(9, 0, false)]]
+    view.state.champSelect.session = withoutEnemyTurns
+    await settle()
+    expect(label(view.root)).toContain('敌方已选 3/5')
+    expect(matchupOverlayIdentity.value).toMatchObject({ gameId: 202, opponentChampionId: 41 })
+  })
+
+  it('leaves a hidden window alone and catches up once when it is shown again', async () => {
+    const view = mount([22, 41, 86])
+    const normal = mocks.call.getMockImplementation()!
+    // A Bz record that could not be refreshed is retried by the one-minute check.
+    mocks.call.mockImplementation(async (namespace, method, query) =>
+      method === 'counterIntel/bzGuide'
+        ? { found: true, row: { champion: '英雄 41', stale: true, fetchedAt: Date.now() } }
+        : normal(namespace, method, query)
+    )
+    await settle()
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(2)
+
+    view.context.windowShown.value = false
+    await nextTick()
+    mocks.events['bz-guide-updated']()
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(2)
+
+    view.context.windowShown.value = true
+    await settle()
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(3)
+  })
+})
+
+describe('in-game validation', () => {
+  it('finds the enemy team by my own identity, also when both teams hold my champion', async () => {
+    const view = mount([22, 41, 86])
+    view.state.summoner.me = { puuid: 'local-player' }
+    await settle()
+    expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(41)
+
+    view.state.gameflow.session = {
+      gameData: {
+        gameId: 101,
+        teamOne: [
+          { puuid: 'enemy-top', championId: 238, selectedPosition: 'TOP' },
+          { puuid: 'enemy-mid', championId: 41, selectedPosition: 'MIDDLE' }
+        ],
+        teamTwo: [
+          { puuid: 'local-player', championId: 238, selectedPosition: 'MIDDLE' },
+          { puuid: 'ally-top', championId: 86, selectedPosition: 'TOP' }
+        ]
+      }
+    }
+    view.state.gameflow.phase = 'InProgress'
+    view.state.champSelect.session = null
+    await settle()
+    expect(label(view.root)).toContain('已确认真实对位 vs 英雄 41')
+    expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(41)
+    // My own team was never read as the enemy: no build against my own champion was requested.
+    expect(
+      requests('counterIntel/matchupBuild').map(([, , query]) => query.opponentChampionId)
+    ).toEqual([41])
   })
 })

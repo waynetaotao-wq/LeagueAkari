@@ -16,7 +16,14 @@ import {
 const importSdk = () => import('@anthropic-ai/sdk')
 type AnthropicSdk = Awaited<ReturnType<typeof importSdk>>['default']
 let sdk: Promise<AnthropicSdk> | null = null
-const loadSdk = () => (sdk ??= importSdk().then((module) => module.default))
+const loadSdk = () =>
+  (sdk ??= importSdk()
+    .then((module) => module.default)
+    .catch((error) => {
+      // 加载失败的结果不留着：下次发问再加载一次，不用重启程序。
+      sdk = null
+      throw error
+    }))
 
 /** An error reported inside the stream has no HTTP status; its type says what happened. */
 const CODE_BY_ERROR_TYPE: Partial<Record<string, AiCoachErrorCode>> = {
@@ -120,7 +127,9 @@ export async function executeAnthropicChat(input: AiCoachExecuteInput): Promise<
       return { result: 'failed', code: 'refused', message: '', text }
     }
     if (!text.trim()) {
-      return { result: 'failed', code: 'empty', message: '', text: '' }
+      // 长度上限全用在思考上、正文一个字没写：这不是「什么都没返回」，要照实说。
+      const code = message.stop_reason === 'max_tokens' ? 'output-limit' : 'empty'
+      return { result: 'failed', code, message: '', text: '' }
     }
     return {
       result: 'ok',

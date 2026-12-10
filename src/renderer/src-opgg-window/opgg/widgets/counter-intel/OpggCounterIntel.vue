@@ -200,7 +200,8 @@
         {{ hoverNotice }}
       </div>
 
-      <div v-else-if="resolvedTargetId && intel" class="mt-2 grid grid-cols-2 gap-2">
+      <!-- 克制表另起一条 v-if 链：点“选”后的提示只是附加一行，不能把表顶掉。 -->
+      <div v-if="resolvedTargetId && intel" class="mt-2 grid grid-cols-2 gap-2">
         <div>
           <div
             class="mb-1 flex items-center justify-between text-[10px] text-[#666666] dark:text-[#b2b2b2]"
@@ -387,6 +388,8 @@ const {
   effectiveSource,
   syncAutomaticLoadout,
   setMatchupLoadoutPending,
+  setAutomaticLoadoutLane,
+  windowShown,
   changePosition
 } = useOpgg()
 
@@ -427,10 +430,29 @@ async function hoverChampion(championId: number) {
   hoverNoticeTimer = setTimeout(() => (hoverNotice.value = ''), 2500)
 }
 
-const enemyChampionIds = computed(() => {
+/**
+ * 敌方席位里已选定的英雄。轮到对方选人时客户端可能先把正在亮出的英雄写进 championId，
+ * 所以会话里列出敌方 pick 动作时，只认该席位已完成的 pick；没有列出敌方 pick 动作的
+ * 模式（无选人轮次）仍按 championId。
+ */
+const pickedTheirTeam = computed(() => {
   const s = session.value
-  if (!s) return [] as number[]
-  const ids = s.theirTeam
+  if (!s) return []
+  const seats = new Set(s.theirTeam.map((member) => member.cellId))
+  const picks = s.actions
+    .flat()
+    .filter((action) => action.type === 'pick' && seats.has(action.actorCellId))
+  if (picks.length === 0) return s.theirTeam
+  const lockedCells = new Set(
+    picks.filter((action) => action.completed).map((action) => action.actorCellId)
+  )
+  return s.theirTeam.map((member) =>
+    lockedCells.has(member.cellId) ? member : { ...member, championId: 0 }
+  )
+})
+
+const enemyChampionIds = computed(() => {
+  const ids = pickedTheirTeam.value
     .map((t) => t.championId)
     .filter((c): c is number => typeof c === 'number' && c > 0)
   return [...new Set(ids)]
@@ -445,6 +467,8 @@ const assignedLane = computed<LaneName | ''>(() => {
 })
 
 const manualLane = ref<string>('')
+// 手选分路同步给自动配置：写进客户端的构筑与这里显示的分路必须是同一条。
+watch(manualLane, (lane) => setAutomaticLoadoutLane(lane || null), { flush: 'sync' })
 const LANE_TO_OPGG_POSITION = {
   top: 'top',
   jungle: 'jungle',
@@ -553,8 +577,9 @@ async function ensurePriors(forceRetry = false) {
   if (priorsInFlight?.key === key) return
   if (!forceRetry && priorsRetryKey === key && Date.now() < priorsRetryAt) return
   const seq = ++priorsSeq
-  // 新口径到达前不允许继续用旧版本/旧地区的分路先验猜对手。
-  if (priorsKey !== key || Date.now() - priorsLoadedAt >= 10 * 60_000) {
+  // 新口径到达前不允许继续用旧版本/旧地区的分路先验猜对手。同口径只是到期重取时沿用旧值：
+  // 中途清空会让对位候选消失再出现，通用构筑与对位构筑各被自动重写一次。
+  if (priorsKey !== key) {
     priors.value = null
     priorsKey = ''
   }
@@ -614,10 +639,7 @@ async function ensurePriors(forceRetry = false) {
 
 const autoResolution = computed(() => {
   if (!effectiveLane.value || enemyChampionIds.value.length === 0) return null
-  const assignedOpponent = resolveAssignedLaneOpponent(
-    session.value?.theirTeam ?? [],
-    effectiveLane.value
-  )
+  const assignedOpponent = resolveAssignedLaneOpponent(pickedTheirTeam.value, effectiveLane.value)
   if (assignedOpponent) {
     return { championId: assignedOpponent, probability: 1, exactPosition: true }
   }
@@ -1009,19 +1031,20 @@ async function loadMatchupForIdentity(
   }
 
   const rawResult = matchupOutcome.result
-  const resultMatchesRequest =
+  const identityMatchesRequest =
     !!rawResult &&
-    rawResult.targetVerified &&
     rawResult.myChampionId === me &&
     rawResult.opponentChampionId === opp &&
     rawResult.position === lane &&
     rawResult.region === options.query.region &&
     String(rawResult.tier) === options.query.tier &&
     rawResult.version === options.query.version
-  const result = resultMatchesRequest ? rawResult : null
+  // 身份一致但样本没通过主进程校验（targetVerified=false）是“该对位样本不足”，不是请求失败；
+  // 这种结果同样不产生 overlay，不会被展示或写入。
+  const result = identityMatchesRequest && rawResult.targetVerified ? rawResult : null
   const resultError =
     matchupOutcome.error ??
-    (rawResult && !resultMatchesRequest ? new Error('OP.GG 对位响应身份或样本校验未通过') : null)
+    (rawResult && !identityMatchesRequest ? new Error('OP.GG 对位响应身份校验未通过') : null)
   const bz = bzOutcome.row
   setMatchupLoadoutPending(false)
   bzSourceUnavailable.value = bzOutcome.sourceUnavailable
@@ -1133,24 +1156,41 @@ function resolveMatchupRequestIdentity() {
   }
 }
 
+/**
+ * 发不出对位请求的情形，refreshMatchupOverlay 与 scheduleMatchupOverlay 共用同一判断：
+ * 不会有请求时，通用构筑的自动写入就不能被标成“等待对位结果”。
+ */
+function isMatchupRequestBlocked(
+  me: number,
+  opp: number,
+  lane: string,
+  gameId: number | null | undefined,
+  query: MatchupQuerySnapshot
+) {
+  return (
+    !matchupOn.value ||
+    opggMode.value !== 'ranked' ||
+    !effectiveSource.value ||
+    !gameId ||
+    !query.region ||
+    !query.tier ||
+    !me ||
+    !opp ||
+    !lane ||
+    opggPositionToMatchupLane(opggPosition.value) !== lane ||
+    me === opp
+  )
+}
+
 async function refreshMatchupOverlay(force = false, acceptCachedUpdate = false) {
   const { me, opp, lane, validated } = resolveMatchupRequestIdentity()
   const requestToken = createMatchupRequestToken(matchupLifecycle)
   const query = currentMatchupQuery()
   const baseLane = opggPositionToMatchupLane(opggPosition.value)
   if (
-    !matchupOn.value ||
-    opggMode.value !== 'ranked' ||
-    !effectiveSource.value ||
     !requestToken ||
     !requestToken.owner.gameId ||
-    !query.region ||
-    !query.tier ||
-    !me ||
-    !opp ||
-    !lane ||
-    baseLane !== lane ||
-    me === opp
+    isMatchupRequestBlocked(me, opp, lane, requestToken.owner.gameId, query)
   ) {
     matchupSeq++
     const status = !matchupOn.value
@@ -1237,8 +1277,16 @@ function scheduleMatchupOverlay(force = false) {
   // 依赖一变化就立刻让旧请求失效并撤下旧 overlay，不能在 500ms 防抖期间继续展示/应用。
   matchupSeq++
   if (!IN_GAME_PHASES.has(String(lcs.gameflow.phase))) matchupLock.value = null
+  if (isMatchupRequestBlocked(me, opp, lane, requestToken?.owner.gameId, query)) {
+    // 发不出对位请求（大乱斗/无限火力等模式、没有可信对手、分路不符）：立刻给出原因并结束。
+    // 这里若仍让通用构筑“等待对位”，那些模式里就不会再有任何自动写入。
+    void refreshMatchupOverlay(force)
+    return
+  }
   clearMatchupOverlay('正在获取对位构筑…')
-  setMatchupLoadoutPending(true)
+  // 低于自动写入门槛的候选只供预览，通用构筑不必等它；达到门槛或手动指定时才暂缓，
+  // 以免先写通用、紧接着又写对位。
+  setMatchupLoadoutPending(!draftPreviewOnly.value)
   if (force) {
     void refreshMatchupOverlay(true)
     return
@@ -1291,31 +1339,52 @@ watch(
 
 // 原版顶部刷新成功后也强制刷新克制表与对位数据，不能只更新通用英雄详情。
 watch(matchupRefreshGeneration, () => refreshAll())
+
+// 窗口没有展示给用户时不做下面两种后台刷新（窗口关闭了后台节流，隐藏时
+// document.visibilityState 仍是 visible，所以看窗口管理器的状态）；错过的在重新展示时各补一次。
+let bzUpdateMissed = false
+let freshnessCheckMissed = false
+
 function refreshVisibleBz() {
-  if (
-    document.visibilityState === 'visible' &&
-    observedMatchupSession.value &&
-    resolveMatchupRequestIdentity().me === ZED_ID
-  ) {
+  if (!windowShown.value) {
+    bzUpdateMissed = true
+    return
+  }
+  if (observedMatchupSession.value && resolveMatchupRequestIdentity().me === ZED_ID) {
     void refreshMatchupOverlay(false, true)
   }
 }
 ipc.onEventVue(CHAMPION_DATA_MAIN_NAMESPACE, 'bz-guide-updated', refreshVisibleBz)
-document.addEventListener('visibilitychange', refreshVisibleBz)
 
-// Keep an open page current; do not poll hidden windows or non-match contexts.
-const freshnessTimer = setInterval(() => {
-  if (document.visibilityState !== 'visible' || !observedMatchupSession.value || isLoading.value)
-    return
+/** Keep an open page current in a match context. Returns whether the matchup was re-requested. */
+function checkFreshness() {
+  if (!observedMatchupSession.value || isLoading.value) return false
   const bzExpired = bzRow.value?.fetchedAt && Date.now() - bzRow.value.fetchedAt >= 10 * 60_000
   const intelExpired = intel.value && Date.now() - Date.parse(intel.value.updatedAt) >= 8 * 60_000
   if (intelExpired || errorText.value) {
     void ensurePriors(true)
     refresh(true, true)
   } else void ensurePriors()
-  if (bzExpired || intelExpired || bzSourceUnavailable.value)
-    void refreshMatchupOverlay(false, true)
+  if (!bzExpired && !intelExpired && !bzSourceUnavailable.value) return false
+  void refreshMatchupOverlay(false, true)
+  return true
+}
+
+const freshnessTimer = setInterval(() => {
+  if (windowShown.value) checkFreshness()
+  else freshnessCheckMissed = true
 }, 60_000)
+
+watch(windowShown, (shown) => {
+  if (!shown) return
+  const checkMissed = freshnessCheckMissed
+  const bzMissed = bzUpdateMissed
+  freshnessCheckMissed = false
+  bzUpdateMissed = false
+  // 时效检查若已重取对位（连同 Bz），错过的 Bz 更新事件不必再单独补。
+  if (checkMissed && checkFreshness()) return
+  if (bzMissed) refreshVisibleBz()
+})
 
 /** 进入加载/对局后：用真实双方阵容校验选人期的对位推测，必要时精确重定或诚实回退 */
 async function validateMatchupAgainstRealTeams() {
@@ -1334,7 +1403,10 @@ async function validateMatchupAgainstRealTeams() {
   const one: any[] = gd?.teamOne ?? []
   const two: any[] = gd?.teamTwo ?? []
   if (!one.length && !two.length) return // 阵容尚未就绪，等下一次相位变化再试
-  const inTeam = (t: any[]) => t.some((x) => x?.championId === lock.myChampionId)
+  // 用本人 puuid 认队伍（与 inGameMatchup 一致）：双方可以选到同一英雄的模式里，
+  // 按英雄 id 找会把自己的队伍当成敌方。
+  const myPuuid = lcs.summoner.me?.puuid
+  const inTeam = (t: any[]) => !!myPuuid && t.some((x) => x?.puuid === myPuuid)
   const enemyTeam = inTeam(one) ? two : inTeam(two) ? one : null
   if (!enemyTeam || !enemyTeam.length) return
   const validation = resolveRealMatchupValidation(enemyTeam, lock.lane, lock.opponentChampionId)
@@ -1437,7 +1509,6 @@ watch(
 
 onBeforeUnmount(() => {
   clearInterval(freshnessTimer)
-  document.removeEventListener('visibilitychange', refreshVisibleBz)
   resetScopedMatchupState()
 })
 
@@ -1449,7 +1520,14 @@ async function fetchIntel(seq: number, force = false) {
     tier: String(tier.value),
     version: opggVersion.value
   }
-  if (!targetId || !lane || opggMode.value !== 'ranked' || effectiveSource.value !== 'opgg') {
+  // 克制表默认折叠，折叠时界面上没有任何地方用到它（一次请求最多要抓 16 个网页）：展开才取。
+  if (
+    !expanded.value ||
+    !targetId ||
+    !lane ||
+    opggMode.value !== 'ranked' ||
+    effectiveSource.value !== 'opgg'
+  ) {
     intel.value = null
     return
   }
@@ -1530,9 +1608,16 @@ watch(
   ],
   () => refresh()
 )
+// 展开时若还没有克制表（折叠期间不请求），立即取一次。
+watch(expanded, (open) => {
+  if (open && !intel.value) refresh(true)
+})
 watch(
   [() => region.value, () => tier.value, () => opggVersion.value, () => effectiveSource.value],
   () => {
+    // 每次加载数据 effectiveSource 都会先变成 null 再回到原值。口径没变就沿用已有先验，
+    // 否则一次刷新就让对位候选消失再出现，通用构筑与对位构筑各被自动重写一次。
+    if (!effectiveSource.value || (priors.value && priorsKey === currentPriorsKey())) return
     priorsSeq++
     priors.value = null
     priorsKey = ''

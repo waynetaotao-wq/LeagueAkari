@@ -9,9 +9,11 @@ import {
   isAiCoachProvider,
   normalizeAiCoachBaseUrl,
   normalizeAiCoachKey,
+  readAiCoachOrigin,
   readOpenAiStreamChunk,
   readOpenAiUsage,
   redactAiCoachSecret,
+  resolveAiCoachBaseUrl,
   resolveOpenAiChatUrl,
   validateAiCoachRequest
 } from './index'
@@ -59,6 +61,62 @@ describe('normalizeAiCoachBaseUrl', () => {
   it('accepts every built-in address', () => {
     for (const preset of AI_COACH_OPENAI_PRESETS)
       expect(normalizeAiCoachBaseUrl(preset.baseUrl)).toBe(preset.baseUrl)
+  })
+})
+
+describe('resolveAiCoachBaseUrl', () => {
+  const settings = { anthropicBaseUrl: '', openaiBaseUrl: '' }
+
+  it('uses the official Claude address unless a relay is filled in', () => {
+    expect(resolveAiCoachBaseUrl('anthropic', settings)).toBe('https://api.anthropic.com')
+    expect(
+      resolveAiCoachBaseUrl('anthropic', {
+        ...settings,
+        anthropicBaseUrl: ' https://relay.example.com/claude/ '
+      })
+    ).toBe('https://relay.example.com/claude')
+  })
+
+  it('keeps the addresses of the two kinds of service apart', () => {
+    const both = {
+      anthropicBaseUrl: 'https://relay.example.com',
+      openaiBaseUrl: 'https://api.deepseek.com/'
+    }
+
+    expect(resolveAiCoachBaseUrl('anthropic', both)).toBe('https://relay.example.com')
+    expect(resolveAiCoachBaseUrl('openai-compatible', both)).toBe('https://api.deepseek.com')
+  })
+
+  it('has no address when none is filled in or the one filled in is unusable', () => {
+    expect(resolveAiCoachBaseUrl('openai-compatible', settings)).toBeNull()
+    expect(
+      resolveAiCoachBaseUrl('openai-compatible', {
+        ...settings,
+        openaiBaseUrl: 'http://api.example.com/v1'
+      })
+    ).toBeNull()
+    // A relay that cannot be used does not fall back to the official address.
+    expect(
+      resolveAiCoachBaseUrl('anthropic', { ...settings, anthropicBaseUrl: 'relay.example.com' })
+    ).toBeNull()
+  })
+})
+
+describe('readAiCoachOrigin', () => {
+  it.each([
+    ['https://api.deepseek.com', 'https://api.deepseek.com'],
+    ['https://dashscope.example.com/compatible-mode/v1', 'https://dashscope.example.com'],
+    ['https://API.Example.com:443/v1/', 'https://api.example.com'],
+    ['https://api.example.com:8443/v1', 'https://api.example.com:8443'],
+    ['http://localhost:11434/v1', 'http://localhost:11434']
+  ])('reads scheme, host and port of %s', (value, expected) => {
+    expect(readAiCoachOrigin(value)).toBe(expected)
+  })
+
+  it('has no origin for an address that cannot be used', () => {
+    expect(readAiCoachOrigin('http://api.example.com/v1')).toBeNull()
+    expect(readAiCoachOrigin('')).toBeNull()
+    expect(readAiCoachOrigin(null)).toBeNull()
   })
 })
 

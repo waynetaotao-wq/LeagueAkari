@@ -10,6 +10,7 @@ import {
   effectiveGames,
   familiarity,
   getDraftContext,
+  masteryExperience,
   pickCandidates,
   rankBans,
   rankPicks,
@@ -243,6 +244,111 @@ describe('what knowing a champion is worth', () => {
     expect(order(1060)).toEqual([10, 11])
     // …six points do.
     expect(order(1120)).toEqual([11, 10])
+  })
+})
+
+describe('practice known from the champion mastery', () => {
+  const day = 86_400_000
+  const mastery = (championPoints: number, idleDays = 0) => ({
+    championPoints,
+    lastPlayTime: NOW - idleDays * day
+  })
+
+  it('counts older games for less than recent ones', () => {
+    expect(masteryExperience(undefined, 0, NOW)).toBe(0)
+    expect(masteryExperience(mastery(0), 0, NOW)).toBe(0)
+    expect(masteryExperience(mastery(Number.NaN), 0, NOW)).toBe(0)
+    // 150,000 points are about 200 games; an older game is worth 0.15 of a recent one.
+    expect(masteryExperience(mastery(150_000), 0, NOW)).toBeCloseTo(30, 10)
+    // Games already in the recent record are not counted twice.
+    expect(masteryExperience(mastery(150_000), 40, NOW)).toBeCloseTo(24, 10)
+    expect(masteryExperience(mastery(7_500), 30, NOW)).toBe(0)
+    // Past 300 older games nothing more counts.
+    expect(masteryExperience(mastery(900_000), 0, NOW)).toBeCloseTo(45, 10)
+  })
+
+  it('fades while the champion is left alone', () => {
+    expect(masteryExperience(mastery(150_000, 365), 0, NOW)).toBeCloseTo(15, 10)
+    expect(masteryExperience(mastery(150_000, 730), 0, NOW)).toBeCloseTo(7.5, 10)
+    // Without a date one half-life is assumed, not "played yesterday".
+    expect(masteryExperience({ championPoints: 150_000, lastPlayTime: 0 }, 0, NOW)).toBeCloseTo(
+      15,
+      10
+    )
+    // A date in the future is read as today.
+    expect(masteryExperience(mastery(150_000, -30), 0, NOW)).toBeCloseTo(30, 10)
+  })
+
+  it('adds to the practice, never to the results', () => {
+    const base = { championId: 1, games: 0, wins: 0 }
+    expect(familiarity({ ...base, experience: 30 })).toBeCloseTo((0.045 * 30) / 38, 12)
+    expect(familiarity({ ...base, games: 30, wins: 15, experience: 30 })).toBeCloseTo(
+      (0.045 * 60) / 68,
+      12
+    )
+    // The results still rest on the recent games alone.
+    expect(
+      familiarity({ ...base, games: 30, wins: 18, experience: 30 }) -
+        familiarity({ ...base, games: 30, wins: 15, experience: 30 })
+    ).toBeCloseTo(0.02, 12)
+    expect(familiarity({ ...base, games: 3, wins: 2, experience: -5 })).toBe(
+      familiarity({ ...base, games: 3, wins: 2 })
+    )
+  })
+
+  it('puts a main of last season ahead of a champion picked up three games ago', () => {
+    const oldMain: PoolChampion = {
+      championId: 10,
+      games: 0,
+      wins: 0,
+      experience: 30,
+      fromMastery: true
+    }
+    const pickup: PoolChampion = { championId: 11, games: 3, wins: 2 }
+    const target = {
+      source: 'client' as const,
+      players: [],
+      unknownRole: false,
+      champions: [{ championId: 1, weight: 1 }]
+    }
+    const even = { championId: 1, games: 2000, wins: 1000 }
+    expect(
+      rankPicks([pickup, oldMain], target, { 10: [even], 11: [even] }).map(
+        (pick) => pick.championId
+      )
+    ).toEqual([10, 11])
+  })
+
+  it('lists the one practised more first while the matchup numbers are missing', () => {
+    const target = {
+      source: 'client' as const,
+      players: [],
+      unknownRole: false,
+      champions: [{ championId: 1, weight: 1 }]
+    }
+    const rusty: PoolChampion = {
+      championId: 10,
+      games: 0,
+      wins: 0,
+      experience: 5,
+      fromMastery: true
+    }
+    const practised: PoolChampion = {
+      championId: 11,
+      games: 0,
+      wins: 0,
+      experience: 9,
+      fromMastery: true
+    }
+    const picks = rankPicks([rusty, practised], target, {})
+    expect(picks.map((pick) => pick.score)).toEqual([null, null])
+    expect(picks.map((pick) => pick.championId)).toEqual([11, 10])
+    // A champion with recent games still goes before both.
+    expect(
+      rankPicks([rusty, practised, { championId: 12, games: 2, wins: 1 }], target, {}).map(
+        (pick) => pick.championId
+      )
+    ).toEqual([12, 11, 10])
   })
 })
 

@@ -102,10 +102,23 @@ export function createMetaFixture(patch = '16.23'): DraftMeta {
 }
 
 /**
- * Sample matchup tables of three mid lane champions (Zed 238, Ahri 103, Sylas 517) against the
+ * Sample matchup tables of four mid lane champions (Zed 238, Ahri 103, Sylas 517, Twisted Fate 4) against the
  * mid lane above, as [opponent, games, wins]. Shaped like the public source's tables; sample data.
  */
 const MID_MATCHUPS: Record<number, Array<[number, number, number]>> = {
+  4: [
+    [112, 1500, 762],
+    [103, 2509, 1237],
+    [84, 1400, 720],
+    [517, 1700, 901],
+    [777, 1000, 498],
+    [238, 1611, 799],
+    [134, 1000, 507],
+    [61, 1100, 561],
+    [55, 800, 392],
+    [142, 600, 290],
+    [131, 650, 331]
+  ],
   238: [
     [4, 1611, 812],
     [112, 1400, 721],
@@ -356,7 +369,8 @@ export function createDraftFixture(queueId: DraftQueueId = 710) {
         }
       } as unknown as RankedStats
     },
-    championMastery: {},
+    // Known and empty: nothing is added from it unless a test or preview fills it in.
+    championMastery: { 'player-2': {} },
     savedInfo: {},
     cachedGames: {},
     gameDetails: {},

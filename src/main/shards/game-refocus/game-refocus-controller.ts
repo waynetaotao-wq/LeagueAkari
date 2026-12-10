@@ -1,8 +1,8 @@
+import { NATIVE_SUPPORT, getPidsByName, isProcessForeground } from '@main/native'
 import { riotId, summonerName } from '@shared/utils/name'
 import { compareShallow, runInAction } from 'mobx'
 import { spawn } from 'node:child_process'
 
-import { NATIVE_SUPPORT, getPidsByName } from '@main/native'
 import {
   GAME_REFOCUS_LEAD_SECONDS,
   GAME_REFOCUS_MIN_ACTIVATE_GAP_MS,
@@ -25,6 +25,8 @@ export class GameRefocusController {
   private _pollSeq = 0
   private _lastActivateAt = 0
   private _activating = false
+  /** 本局按进程名找到的游戏进程 pid（见 _isGameInFront） */
+  private _gamePids: number[] = []
   private readonly _tracker = new RespawnRefocusTracker(GAME_REFOCUS_LEAD_SECONDS)
 
   constructor(private readonly context: GameRefocusMainContext) {}
@@ -71,6 +73,8 @@ export class GameRefocusController {
     if (this._isStarted) return
     this._isStarted = true
     this._tracker.reset()
+    // 每局开始都重新按进程名找游戏进程，不沿用上一局的 pid
+    this._gamePids = []
     this._lastActivateAt = 0
     runInAction(() => this.context.state.setLastTriggeredAt(0))
     this.context.logger.info('[GameRefocus] polling started')
@@ -117,9 +121,14 @@ export class GameRefocusController {
       // 观战 / 回放 / 列表未就绪：找不到本人即不动作
       if (!self) return false
 
+      // 无法判断前台（未提权）时按“人在游戏里”算：每次死亡都切回一次，与设置页的说明一致
+      const gameInFront = NATIVE_SUPPORT.isProcessForeground.available
+        ? await this._isGameInFront()
+        : true
       const decision = this._tracker.observe({
         isDead: !!self.isDead,
-        respawnTimer: Number(self.respawnTimer) || 0
+        respawnTimer: Number(self.respawnTimer) || 0,
+        gameInFront
       })
       if (decision === 'fire') {
         void this._activateGameWindow()
@@ -131,6 +140,21 @@ export class GameRefocusController {
     }
   }
 
+  /**
+   * 游戏窗口此刻是否在最前面。
+   *
+   * 只问系统“最前面的窗口属于哪个进程”，再和按进程名找到的游戏进程比 pid，全程不打开游戏进程的句柄。
+   * 记住的 pid 不在最前面时（人切走了，或者那是已经退出的进程）按进程名重新找一次再比；
+   * 不去问旧 pid “是否还在运行”——已退出的进程只要还被别的程序引用着，那个回答就一直是“在”。
+   */
+  private async _isGameInFront(): Promise<boolean> {
+    if (this._gamePids.some((pid) => isProcessForeground(pid))) {
+      return true
+    }
+    this._gamePids = await getPidsByName(GAME_CLIENT_PROCESS_NAME)
+    return this._gamePids.some((pid) => isProcessForeground(pid))
+  }
+
   private async _activateGameWindow() {
     if (this._activating) return
     const now = Date.now()
@@ -140,9 +164,7 @@ export class GameRefocusController {
       // 本来就在游戏里：不做任何事（前台判断需要提权；无法判断时保守地执行激活，
       // 对已在前台的窗口激活等价于无操作）
       const foregroundKnown = NATIVE_SUPPORT.isProcessForeground.available
-      const gameIsForeground = foregroundKnown
-        ? await this.context.gameClient.isGameClientForegroundCached()
-        : false
+      const gameIsForeground = foregroundKnown ? await this._isGameInFront() : false
       if (!shouldActivate(foregroundKnown, gameIsForeground)) {
         this.context.logger.info('[GameRefocus] game already in foreground, skip')
         return
@@ -190,9 +212,14 @@ export class GameRefocusController {
         clearTimeout(guard)
         reject(error)
       })
-      child.once('close', () => {
+      child.once('close', (code) => {
         clearTimeout(guard)
-        resolve()
+        // 脚本两条路都没激活成功（或 PowerShell 被拦下）时退出码非 0：不能当作“已切回”
+        if (code === 0) {
+          resolve()
+        } else {
+          reject(new Error(`activate script exited with code ${code}`))
+        }
       })
     })
   }
