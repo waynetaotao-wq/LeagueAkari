@@ -258,6 +258,9 @@ export interface ReviewBaselineRow {
 
 /** Share of baseline games a value has to be beyond, on either side, to count as extreme. */
 export const REVIEW_BASELINE_EXTREME_SHARE = 0.9
+// [lolps] 0.1 和 1 - 0.9 在浮点数里差着一点点：不留余量的话，恰好落在一成的那一头不算「明显」，
+// 恰好落在九成的那一头却算。
+const EXTREME_SHARE_TOLERANCE = 1e-9
 
 /**
  * This game's numbers against the baseline. A metric appears only when the game has the value
@@ -297,8 +300,8 @@ export function compareToReviewBaseline(
       band,
       extreme:
         band !== 'typical' &&
-        (percentile >= REVIEW_BASELINE_EXTREME_SHARE ||
-          percentile <= 1 - REVIEW_BASELINE_EXTREME_SHARE),
+        (percentile >= REVIEW_BASELINE_EXTREME_SHARE - EXTREME_SHARE_TOLERANCE ||
+          percentile <= 1 - REVIEW_BASELINE_EXTREME_SHARE + EXTREME_SHARE_TOLERANCE),
       deviation:
         (value - metric.median) / (metric.q3 - metric.q1 || Math.max(Math.abs(metric.median), 1)),
       verdict:

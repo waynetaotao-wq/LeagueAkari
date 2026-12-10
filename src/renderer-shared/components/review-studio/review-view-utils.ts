@@ -87,5 +87,7 @@ export function reviewEventText(
           HORDE: text.voidGrub,
           ATAKHAN: text.atakhan
         }[event.monsterType ?? ''] ?? text.unknownObjective)
+  // [lolps] 没有人拿到的野怪（记录里没有击杀者，也不属于任何一队）不写成「未知来源拿下」。
+  if (event.unclaimed) return `${monster}：未归属`
   return text.objective(actor, monster)
 }

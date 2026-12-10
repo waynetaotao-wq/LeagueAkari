@@ -8,6 +8,7 @@ import type { MobxUtilsMain } from '../mobx-utils'
 import type { SavedPlayerMain } from '../saved-player'
 import type { SetterSettingService } from '../setting-factory/setter-setting-service'
 import type { SgpMain } from '../sgp'
+import type { OngoingGameEventAudience } from './event-audience'
 import type { OngoingGameSettings, OngoingGameState } from './state'
 
 export const ONGOING_GAME_MAIN_NAMESPACE = 'ongoing-game-main'
@@ -30,7 +31,10 @@ export interface OngoingGameMainContext {
   state: OngoingGameState
   queueKeeper: QueueKeeper
   logger: AkariLogger
+  /** [lolps] `sendEvent` here reaches only the windows in `eventAudience`. */
   ipc: AkariIpcMain
+  /** The windows that asked for the analysis data and so get its events. */
+  eventAudience?: OngoingGameEventAudience
   mobxUtils: MobxUtilsMain
   settingService: SetterSettingService<OngoingGameSettings>
   leagueClient: LeagueClientMain

@@ -22,6 +22,7 @@ import {
   type OngoingGameMainContext
 } from './context'
 import { OngoingGameDraftHistoryLoader } from './draft-history-loader'
+import { OngoingGameEventAudience, scopeEventsToAudience } from './event-audience'
 import { OngoingGameIpcHandlers } from './ipc-handlers'
 import { OngoingGameMatchHistoryLoader } from './match-history-loader'
 import { OngoingGamePlayerDataLoader } from './player-data-loader'
@@ -149,13 +150,16 @@ export class OngoingGameMain implements IAkariShardInitDispose {
       this._featureGating
     )
 
+    // [lolps] 对局分析的事件带着整份战绩，只发给要过这份数据的窗口（见 event-audience.ts）。
+    const eventAudience = new OngoingGameEventAudience(this._ipc)
     this._context = {
       namespace: OngoingGameMain.id,
       settings: this.settings,
       state: this.state,
       queueKeeper: this._queueKeeper,
       logger: this._logger,
-      ipc: this._ipc,
+      ipc: scopeEventsToAudience(this._ipc, eventAudience),
+      eventAudience,
       mobxUtils: this._mobxUtils,
       settingService: this._settingService,
       leagueClient: this._leagueClient,
@@ -259,7 +263,7 @@ export class OngoingGameMain implements IAkariShardInitDispose {
           this._logger.info('Clearing ongoing game state')
           this._queueKeeper.cancelAll()
           this.state.clear()
-          this._ipc.sendEvent(OngoingGameMain.id, 'clear')
+          this._context.ipc.sendEvent(OngoingGameMain.id, 'clear')
           return
         }
       },

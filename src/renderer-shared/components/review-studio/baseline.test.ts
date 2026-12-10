@@ -239,6 +239,18 @@ describe('compareToReviewBaseline', () => {
     expect(row(10)).toMatchObject({ band: 'typical', extreme: false })
   })
 
+  it('treats both ends alike when a value sits exactly on the line', () => {
+    const baseline = baselineOf('deaths', [1, 2, 3, 4, 5])
+    const row = (value: number) =>
+      compareToReviewBaseline(digest({ deaths: value }), baseline).find(
+        (item) => item.key === 'deaths'
+      )!
+
+    // 与五局里最高和最低的那一局打平：两头各有恰好一成的对局在它之外。
+    expect(row(5)).toMatchObject({ band: 'above', percentile: 0.9, extreme: true })
+    expect(row(1)).toMatchObject({ band: 'below', percentile: 0.1, extreme: true })
+  })
+
   it('does not call a value extreme when most baseline games share it', () => {
     const baseline = baselineOf('executions', [0, 0, 0, 0, 0, 0, 0, 1])
     expect(compareToReviewBaseline(digest({ executions: 0 }), baseline)[0]).toMatchObject({

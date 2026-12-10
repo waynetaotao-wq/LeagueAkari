@@ -28,7 +28,10 @@ export class OngoingGameIpcHandlers {
       this._draftHistory?.update(true)
     )
 
-    ipc.onCall(ONGOING_GAME_MAIN_NAMESPACE, 'getAll', () => {
+    ipc.onCall(ONGOING_GAME_MAIN_NAMESPACE, 'getAll', (event) => {
+      // [lolps] 要过这份数据的窗口，从这一刻起才接收后续事件；此前的内容都在这次的回答里。
+      this._context.eventAudience?.add(event.sender)
+
       const matchHistory = toJS(state.matchHistory)
       const summoner = toJS(state.summoner)
       const rankedStats = toJS(state.rankedStats)
