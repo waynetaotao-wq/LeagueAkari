@@ -151,8 +151,11 @@ export class OngoingGameStoreEventHandlers {
       games.forEach((game) => (store.cachedGames[game.gameId] = markRaw(game)))
     })
 
+    // [lolps] 与上面的 additional-game-loaded 事件存成同一种形状、同一个键：整条记录按它的 gameId 存。
+    // 以前这里存的是拆开后的内容、键取自内容里的 gameId（SGP 的记录在那一层没有这个字段），
+    // 后打开的窗口因此找不到「见过的对局」。
     Object.values(additionalGames).forEach((entry) => {
-      store.cachedGames[entry.data.gameId] = markRaw(entry.data)
+      store.cachedGames[entry.gameId] = markRaw(entry)
     })
   }
 

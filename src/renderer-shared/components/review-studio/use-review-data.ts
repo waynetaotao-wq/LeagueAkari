@@ -205,15 +205,18 @@ export function useReviewData(options: {
     }
   }
 
-  async function loadArchive() {
+  /**
+   * @param keepShown leave the list on screen while reading: a second read of the same archive
+   */
+  async function loadArchive(keepShown = false) {
     const scope = archiveScope.value
     const currentSequence = ++archiveSequence
-    archivedMatches.value = []
+    if (!keepShown) archivedMatches.value = []
     if (!scope) {
       archiveStatus.value = 'idle'
       return
     }
-    archiveStatus.value = 'loading'
+    if (!keepShown) archiveStatus.value = 'loading'
     archiveError.value = ''
     try {
       const stored = await readReviewArchive(settings, scope)
@@ -422,6 +425,10 @@ export function useReviewData(options: {
       if (!active) {
         cancel()
         void persistMatches(matches.value)
+      } else {
+        // [lolps] 复盘台在整个运行期只创建一次，档案原来只在换账号时读。再次打开时重读一遍，
+        // 关着的这段时间里自动存档的对局才会出现在「本机积累」里。
+        void loadArchive(true)
       }
     }
   )

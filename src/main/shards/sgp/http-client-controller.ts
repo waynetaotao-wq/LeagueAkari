@@ -8,6 +8,7 @@ import { isAxiosError } from 'axios'
 
 import type { SgpMainContext } from './context'
 import { isNodeReadableStream, readNodeStreamToBuffer } from './node-stream-reader'
+import { isOfficialSgpBaseUrl } from './official-hosts'
 
 export class SgpHttpClientController {
   constructor(private readonly context: SgpMainContext) {}
@@ -55,6 +56,12 @@ export class SgpHttpClientController {
         throw new Error(
           `Base URL not found for sgp server ID: ${preferredSgpServerId}, requiredTokenType: ${requiredTokenType}`
         )
+      }
+
+      // [lolps] 服务器地址表来自上游服务器下发的文档；客户端的 token 只发往拳头和腾讯自己的域名。
+      if (!isOfficialSgpBaseUrl(baseUrl)) {
+        config.headers.delete('Authorization')
+        throw new Error(`SGP server address is not an official host: ${preferredSgpServerId}`)
       }
 
       config.baseURL = baseUrl

@@ -109,9 +109,9 @@
           t('ongoingGame.playerCard.kdaPopover', {
             count: analysis.count,
             kda: analysis.summary.avgKda.toFixed(2),
-            kills: (analysis.summary.kills / analysis.count || 1).toFixed(2),
-            deaths: (analysis.summary.deaths / analysis.count || 1).toFixed(2),
-            assists: (analysis.summary.assists / analysis.count || 1).toFixed(2)
+            kills: averagePerGame(analysis.summary.kills, analysis.count),
+            deaths: averagePerGame(analysis.summary.deaths, analysis.count),
+            assists: averagePerGame(analysis.summary.assists, analysis.count)
           })
         }}
         (KDA CV: {{ analysis.summary.kdaCv.toFixed(2) }})
@@ -235,6 +235,9 @@ const { puuid } = defineProps<{
 
 const { t } = useTranslation()
 const { ongoingGame, kdaOutliers } = useOngoingGamePanel()
+
+/** [lolps] 场均值；一场都没有时是 0。以前写成「除出来是 0 就显示 1」，零阵亡会显示成 1.00。 */
+const averagePerGame = (total: number, games: number) => (games > 0 ? total / games : 0).toFixed(2)
 
 const analysis = computed(() => ongoingGame.value.analysis?.players[puuid])
 const position = computed(() => ongoingGame.value.positionAssignments?.[puuid])

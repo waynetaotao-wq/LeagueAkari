@@ -171,6 +171,31 @@ describe('review data lifecycle', () => {
     scope.stop()
   })
 
+  it('reads the archive again when the studio is opened again', async () => {
+    fake.read.mockResolvedValueOnce([{ match: match(1), savedAt: 1 }])
+    const { scope, active, data } = setup()
+    await vi.waitFor(() => expect(data.archivedMatches.value).toHaveLength(1))
+
+    // Games were archived in the background while the studio was closed.
+    active.value = false
+    await nextTick()
+    const reread = deferred<Array<{ match: ReviewMatch; savedAt: number }>>()
+    fake.read.mockReturnValueOnce(reread.promise)
+    active.value = true
+    await nextTick()
+
+    // The list stays on screen while the archive is read again.
+    expect(data.archivedMatches.value.map((value) => value.meta.gameId)).toEqual([1])
+    reread.resolve([
+      { match: match(1), savedAt: 1 },
+      { match: match(2), savedAt: 2 }
+    ])
+    await vi.waitFor(() =>
+      expect(data.archivedMatches.value.map((value) => value.meta.gameId)).toEqual([1, 2])
+    )
+    scope.stop()
+  })
+
   it('keeps the secondary renderer read-only for archives', async () => {
     fake.load.mockResolvedValueOnce({ ok: true, match: match(1) })
     const { scope, data } = setup(false)

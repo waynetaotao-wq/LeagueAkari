@@ -139,7 +139,8 @@ export class SelfUpdateMain implements IAkariShardInitDispose {
     this._ipcHandlers.register()
 
     if (!shouldRunSelfUpdateLifecycle()) {
-      this._logger.info('Self-update is available only on Windows x64; disabled on', {
+      // [lolps] 定制版在所有平台上都不走官方更新通道（见 platform.ts）
+      this._logger.info('Self-update is switched off in this build', {
         platform: process.platform,
         arch: process.arch
       })
