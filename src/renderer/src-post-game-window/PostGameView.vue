@@ -74,7 +74,10 @@
               </div>
             </div>
             <div class="pg-result" :class="view.me.win ? 'pg-result-win' : 'pg-result-loss'">
-              <span class="pg-result-text">{{ view.me.win ? '胜' : '负' }}</span>
+              <!-- [lolps] 重开的对局没有胜负 -->
+              <span class="pg-result-text" :class="{ 'pg-result-text-wide': view.remake }">{{
+                view.remake ? '重开' : view.me.win ? '胜' : '负'
+              }}</span>
             </div>
           </div>
 
@@ -105,8 +108,14 @@
       <section class="pg-teams">
         <div v-for="team of view.teams" :key="team.key" class="pg-team">
           <div class="pg-team-head">
-            <span class="pg-team-title" :class="team.win ? 'text-emerald-300' : 'text-red-300'">
-              {{ team.isMine ? '我方' : '敌方' }} · {{ team.win ? '胜利' : '失败' }}
+            <span
+              class="pg-team-title"
+              :class="
+                view.remake ? 'text-white/60' : team.win ? 'text-emerald-300' : 'text-red-300'
+              "
+            >
+              {{ team.isMine ? '我方' : '敌方' }} ·
+              {{ view.remake ? '重开' : team.win ? '胜利' : '失败' }}
             </span>
             <span class="pg-team-kda"
               >{{ team.kills }} / {{ team.deaths }} / {{ team.assists }}</span
@@ -168,6 +177,11 @@
         <NButton class="no-drag" size="small" secondary @click="winop('hide')">关闭</NButton>
       </footer>
     </template>
+
+    <!-- [lolps] 数据到了却没有可显示的内容（不支持的模式，或对局里找不到本人）：给一句说明，不留空白 -->
+    <div v-else class="pg-center">
+      <div class="pg-hint">这一局没有可显示的小结（这个模式暂不支持，或对局数据里没有找到你）</div>
+    </div>
   </div>
 </template>
 
@@ -426,6 +440,8 @@ const view = computed(() => {
     const achievements = computeAkariAchievements(inputs, basicInfo.gameDuration)
     const me = participants.find((p) => p.puuid === myPuuid)
     if (!me) return null
+    // [lolps] 重开 / 中止的对局没有胜负，也不发成就
+    const remake = me.winResult === 'remake' || me.winResult === 'abort'
 
     const minutes = Math.floor(basicInfo.gameDuration / 60)
     const seconds = basicInfo.gameDuration % 60
@@ -446,7 +462,7 @@ const view = computed(() => {
         badge: s?.badge ?? null,
         rank: s?.rank ?? 0,
         chips: chipsOf(s),
-        achievements: achievements.get(p.puuid) ?? [],
+        achievements: remake ? [] : (achievements.get(p.puuid) ?? []),
         win: p.win
       }
     }
@@ -478,6 +494,7 @@ const view = computed(() => {
       ? '本局为提前投降/重开，不计评分'
       : `对局评分 · ${AKARI_SCORE_MODE_LABELS[mode]}口径 · 详情见战绩页 · ${basicInfo.dataSource === 'sgp' ? '数据源 SGP' : state.refreshingSgp ? 'LCU 暂评 · 等待 SGP 完整数据' : 'LCU 数据有限，可能与 SGP 战绩评分不同'}`
     return {
+      remake,
       durationText,
       queueText: QUEUE_TEXT[basicInfo.queueId] ?? '',
       me: {
@@ -667,6 +684,9 @@ const view = computed(() => {
 .pg-result-text {
   font-weight: 900;
   font-size: 22px;
+}
+.pg-result-text-wide {
+  font-size: 17px;
 }
 .pg-result-win {
   color: #fbbf24;
