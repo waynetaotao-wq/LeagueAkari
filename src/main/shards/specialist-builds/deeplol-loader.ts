@@ -53,9 +53,11 @@ const player = participant.extend({
   final_stat_dict: z.object({ kills: z.int(), deaths: z.int(), assists: z.int() }),
   spell_id_dict: z.object({ spell_1: id, spell_2: id }),
   final_item_dict: z.record(z.string(), z.int().min(0)),
-  rune_detail_dict: z.record(z.string(), z.int()),
-  item_seq_list: z.unknown(),
-  skill_seq_list: z.unknown()
+  // Validate each optional feed separately. A missing shard or empty shop
+  // should not hide the other fields while the provider is still indexing.
+  rune_detail_dict: z.record(z.string(), z.unknown()),
+  item_seq_list: z.unknown().optional(),
+  skill_seq_list: z.unknown().optional()
 })
 const purchases = z
   .array(
@@ -229,7 +231,8 @@ export class DeeplolLoader {
       try {
         const game = readDeepGame(raw, ref, this._puuid)
         if (game) page.games.push(game)
-        if (!game || (game.purchases && game.runes)) page.checked.push(ref.match_creation_time)
+        if (!game || (game.purchases && game.runes && game.skills))
+          page.checked.push(ref.match_creation_time)
       } catch {
         // Keep valid rows. Missing or malformed rows will be retried on the next refresh.
       }

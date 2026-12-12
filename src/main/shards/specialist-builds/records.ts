@@ -46,7 +46,7 @@ export const purchasesSchema = z
   .max(240)
   .refine(
     (events) =>
-      events[0].action === 'buy' &&
+      events[0]?.action === 'buy' &&
       events[0].minute <= 1 &&
       events.every((event, index) => !index || event.minute >= events[index - 1].minute)
   )
@@ -90,7 +90,9 @@ export const gameSchema = z
     (g) =>
       g.primaryStyle !== g.secondaryStyle &&
       (!g.runes || g.runes.primary[0] === g.keystone) &&
-      (!g.purchases || g.purchases[g.purchases.length - 1].minute <= Math.ceil(g.duration / 60)) &&
+      (!g.purchases ||
+        (g.purchases.length > 0 &&
+          g.purchases[g.purchases.length - 1].minute <= Math.ceil(g.duration / 60))) &&
       (g.source !== 'opgg' || (!g.purchases && !g.runes && !g.skills && !g.patch))
   )
 

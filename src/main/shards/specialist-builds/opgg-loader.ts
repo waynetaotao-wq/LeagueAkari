@@ -2,7 +2,7 @@ import type { SpecialistGame } from '@shared/shards/specialist-builds'
 import { z } from 'zod'
 
 import { readRpcResult, readToolResult } from './opgg-protocol'
-import { type GameSummary, gameSchema, id, isSpecialist, side } from './records'
+import { type GameSummary, gameSchema, id, isSpecialist, sameSlot, side } from './records'
 import { SourceError, type SpecialistFetch, request } from './transport'
 
 const endpoint = 'https://mcp-api.op.gg/mcp'
@@ -103,7 +103,13 @@ export function readOpggHistory(data: unknown): OpggEntry[] {
     })
   }
   if (!verified) throw new SourceError()
-  return entries.sort((a, b) => b.summary.startedAt - a.summary.startedAt)
+  entries.sort((a, b) => b.summary.startedAt - a.summary.startedAt)
+  if (
+    new Set(entries.map((e) => e.gameId)).size !== entries.length ||
+    entries.some((e, i) => i > 0 && sameSlot(e.summary, entries[i - 1].summary))
+  )
+    throw new SourceError()
+  return entries
 }
 
 export function readOpggGame(data: unknown, entry: OpggEntry): SpecialistGame | null {

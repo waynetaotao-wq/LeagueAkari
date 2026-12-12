@@ -67,20 +67,30 @@ export async function loadLatest(
   )
   let partial = page?.incomplete ?? false
   const approved: SpecialistGame[] = []
+  const replaced = new Set<SpecialistGame>()
   for (const game of page?.games ?? []) {
     const sameTime = entries.filter((entry) => sameSlot(entry.summary, game))
     const existing = previous.find((row) => sameSlot(row, game))
+    const verified = sameTime.length === 1 && matches(sameTime[0].summary, game)
     if (
-      (sameTime.length && (sameTime.length !== 1 || !matches(sameTime[0].summary, game))) ||
-      (existing && (existing.opponentId !== game.opponentId || !matches(existing, game)))
+      (sameTime.length && !verified) ||
+      (existing &&
+        (existing.opponentId !== game.opponentId || (!verified && !matches(existing, game))))
     ) {
       partial = true
-      page!.checked = page!.checked.filter((t) => t !== game.startedAt)
+      if (page) page.checked = page.checked.filter((t) => t !== game.startedAt)
       continue
     }
+    // A corrected result agreed by both feeds supersedes the whole stale record.
+    // Never splice its old runes or shop events into a contradictory summary.
+    if (existing && verified && !matches(existing, game)) replaced.add(existing)
     approved.push(game)
   }
-  const combined = mergeGames(previous, approved, now)
+  const combined = mergeGames(
+    previous.filter((row) => !replaced.has(row)),
+    approved,
+    now
+  )
   const pending: OpggEntry[] = []
   for (const entry of entries) {
     const row = combined.find((game) => sameSlot(entry.summary, game))
@@ -106,13 +116,21 @@ export async function loadLatest(
       break
     }
   }
+  const games = mergeGames(combined, fallback, now)
   return {
-    games: mergeGames(combined, fallback, now),
+    games,
     opgg: history.status === 'fulfilled',
     deeplol: !!page,
     limited,
     checked: page?.checked ?? checked,
-    partial: partial || pending.length !== fallback.length,
+    partial:
+      partial ||
+      pending.length !== fallback.length ||
+      entries.some((entry) =>
+        games.some(
+          (row) => sameSlot(row, entry.summary) && (!row.runes || !row.purchases || !row.skills)
+        )
+      ),
     canBackfill: !!page && page.count === 20 && !limited
   }
 }

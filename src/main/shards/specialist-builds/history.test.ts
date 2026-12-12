@@ -5,10 +5,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { verifyRuneRows } from './catalogue-loader'
+import { DeeplolLoader } from './deeplol-loader'
 import { type HistoryCache, HistoryCacheLoader } from './history-cache'
 import { SpecialistHistoryController } from './history-controller'
 import { loadLatest, mergeGames } from './history-loader'
-import type { OpggEntry } from './opgg-loader'
+import { type OpggEntry, OpggLoader } from './opgg-loader'
 import { gameSchema, recentGames } from './records'
 import { SourceError } from './transport'
 import { offlineLabels, verifiedHistory } from './verified-history'
@@ -206,6 +207,35 @@ describe('verified history and cross-source matching', () => {
     expect(corrected).toMatchObject({ games: [game], partial: false, checked: [startedAt] })
   })
 
+  it('upgrades a fallback to complete details in stages, and only replaces conflicting scores after both sources agree', async () => {
+    const get = vi.fn(async () => opOnly)
+    const run = (rows: SpecialistGame[], incoming: SpecialistGame[], summary = entry) =>
+      loadLatest(
+        {
+          opgg: { history: async () => [summary], game: get },
+          deep: {
+            page: async () => ({ games: incoming, checked: [], count: 1, incomplete: false })
+          }
+        },
+        rows,
+        [],
+        now
+      )
+    const brief = await run([], [])
+    expect(brief).toMatchObject({ partial: true, games: [opOnly] })
+    const runesOnly = await run(brief.games, [{ ...deep, purchases: null }])
+    expect(runesOnly).toMatchObject({ partial: true, games: [{ ...game, purchases: null }] })
+    const complete = await run(runesOnly.games, [{ ...deep, runes: null }])
+    expect(complete.games).toEqual([game])
+    const correction = { ...deep, kills: 22, purchases: null }
+    const changed = await run(complete.games, [correction], {
+      ...entry,
+      summary: { ...entry.summary, kills: 22 }
+    })
+    expect(changed).toMatchObject({ partial: true, games: [{ ...correction, source: 'both' }] })
+    expect(get).toHaveBeenCalledTimes(1)
+  })
+
   it('bounds fallback requests, does not erase cached games on outages, and signals a rate limit', async () => {
     const detail = vi.fn(async (e: OpggEntry) => ({ ...opOnly, startedAt: e.summary.startedAt }))
     const history = async () =>
@@ -260,6 +290,37 @@ describe('cache and lifecycle', () => {
     } finally {
       await rm(dir, { force: true, recursive: true })
     }
+  })
+
+  it('reopens cached rune slots that fail catalogue validation so the next check can repair them', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    const bad = { ...game, runes: { ...game.runes!, secondary: [9105, 9104] } }
+    const cache = {
+      load: async () => ({ ...base, catalogue, games: [bad], checked: [startedAt] }),
+      save: vi.fn()
+    }
+    const controller = new SpecialistHistoryController({
+      version: 'test',
+      cache,
+      enabled: () => true,
+      notify: vi.fn(),
+      warn: vi.fn(),
+      fetch: vi.fn()
+    })
+    const page = vi
+      .spyOn(DeeplolLoader.prototype, 'page')
+      .mockResolvedValue({ games: [deep], count: 1, checked: [startedAt], incomplete: false })
+    vi.spyOn(OpggLoader.prototype, 'history').mockResolvedValue([entry])
+    const first = await controller.read(true)
+    expect(first.games.find((g) => g.startedAt === startedAt)?.runes).toBeNull()
+    await vi.advanceTimersByTimeAsync(5)
+    expect(page).toHaveBeenCalledWith(0, [])
+    expect((await controller.read(false)).games.find((g) => g.startedAt === startedAt)).toEqual(
+      game
+    )
+    expect(cache.save).toHaveBeenCalledOnce()
+    controller.dispose()
   })
 
   it('serves cache immediately, coalesces readers, respects gates, backs off, and cancels on disposal', async () => {

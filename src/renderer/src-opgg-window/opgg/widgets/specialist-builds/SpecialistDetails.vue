@@ -250,8 +250,9 @@ const emit = defineEmits<{ close: [] }>()
 const { t } = useTranslation()
 const resources = useAkariResourceProvider()
 const selected = ref(props.featured.startedAt)
+// The full row can replace an OP.GG fallback with a slightly different rounded start.
 const game = computed(
-  () => props.games.find((g) => g.startedAt === selected.value) ?? props.featured
+  () => props.games.find((g) => Math.abs(g.startedAt - selected.value) <= 2) ?? props.featured
 )
 const older = computed(
   () =>

@@ -97,6 +97,21 @@ export class SpecialistHistoryController {
     this._state = { ...empty, games, catalogue: data.catalogue, checkedAt: data.checkedAt }
     this._checked = data.checked
     this._nextPage = data.nextPage
+    this._recheckRunes()
+  }
+
+  private _recheckRunes() {
+    const catalogue = this._state.catalogue ?? offlineLabels
+    const rejected = new Set<number>()
+    this._state.games = this._state.games.map((game) => {
+      const verified = verifyRuneRows(game, catalogue)
+      if (game.runes && !verified.runes) rejected.add(game.startedAt)
+      return verified
+    })
+    if (rejected.size) {
+      this._checked = this._checked.filter((start) => !rejected.has(start))
+      this._state.partial = true
+    }
   }
 
   private _schedule(success: boolean, limited: boolean, started = Date.now()) {
@@ -153,6 +168,7 @@ export class SpecialistHistoryController {
     this._deps.notify()
     this._state.catalogue = await catalogue
     if (!this._enabled()) return
+    this._recheckRunes()
     await this._save()
     // Deliver the first page immediately. Bound cold-start bandwidth, then resume from disk.
     const stop = Math.min(10, this._nextPage + (this._nextPage === 1 ? 4 : 1))

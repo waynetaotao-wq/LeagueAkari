@@ -133,6 +133,18 @@ describe('KR matchup identification and shop sequence', () => {
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
+  it('refuses ambiguous OP.GG summaries for the same game or time', () => {
+    testIdentity()
+    for (const duplicate of [
+      { ...listed, id: 'another-id' },
+      { ...listed, created_at: '2026-12-13T02:00:00+09:00' }
+    ]) {
+      expect(() => readOpggHistory({ data: { game_history: [listed, duplicate] } })).toThrow(
+        SourceError
+      )
+    }
+  })
+
   it('resolves both feeds to one game and preserves shard and shop order, sales, duplicates and slots', () => {
     testIdentity()
     const game = readDeepGame(fixture().raw, ref, puuid)!
@@ -258,6 +270,35 @@ describe('KR matchup identification and shop sequence', () => {
     f.player.item_seq_list[4].type = 'ITEM_PURCHASED'
     f.player.item_seq_list[4].minute = 7
     expect(readDeepGame(f.raw, ref, puuid)?.purchases).toBeNull()
+  })
+
+  it('keeps the other fields of a game while the shop, level or rune feed is incomplete', () => {
+    testIdentity()
+    const { raw, player } = fixture()
+    player.item_seq_list = []
+    const partial = readDeepGame(raw, ref, puuid)
+    expect(partial).toMatchObject({
+      opponentId: 13,
+      purchases: null,
+      skills: [1, 3, 2, 1, 1, 4],
+      runes: { primary: [8369, 8321, 8313, 8347] }
+    })
+    expect(records.gameSchema.safeParse({ ...partial, purchases: [] }).success).toBe(false)
+    Reflect.deleteProperty(player, 'item_seq_list')
+    Reflect.deleteProperty(player, 'skill_seq_list')
+    expect(readDeepGame(raw, ref, puuid)).toMatchObject({
+      purchases: null,
+      skills: null,
+      runes: partial?.runes
+    })
+    const fresh = fixture()
+    Object.assign(fresh.player.rune_detail_dict, { perk_3: null, stat_perk_2: null })
+    expect(readDeepGame(fresh.raw, ref, puuid)).toMatchObject({
+      runes: null,
+      keystone: 8369,
+      purchases: expect.any(Array),
+      skills: expect.any(Array)
+    })
   })
 
   it('retries an incomplete player payload and still retains other valid rows', async () => {
