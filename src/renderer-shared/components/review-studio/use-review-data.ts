@@ -365,6 +365,28 @@ export function useReviewData(options: {
     }
   }
 
+  function syncCandidate(match: ReviewMatch) {
+    const { meta } = match
+    const index = candidates.value.findIndex((other) => other.gameId === meta.gameId)
+    if (index < 0) return
+    const candidate = candidates.value[index]
+    if (
+      candidate.championId === meta.championId &&
+      candidate.opponentChampionId === meta.opponentChampionId &&
+      candidate.position === meta.position &&
+      candidate.win === meta.win &&
+      candidate.queueId === meta.queueId &&
+      candidate.patch === meta.patch &&
+      candidate.gameCreation === meta.gameCreation
+    )
+      return
+    // A corrected result may have been fetched while an older history page was still open.
+    summaries.delete(meta.gameId)
+    const next = candidates.value.slice()
+    next[index] = meta
+    candidates.value = next.sort((a, b) => b.gameCreation - a.gameCreation || b.gameId - a.gameId)
+  }
+
   function upsertMatch(match: ReviewMatch) {
     const id = match.meta.gameId
     failures.value = failures.value.filter((failure) => failure.gameId !== id)
@@ -429,6 +451,8 @@ export function useReviewData(options: {
         if (result.ok) {
           const match = withPriorItems(result.match)
           if (!matches.value.some((m) => m.meta.gameId === gameId)) {
+            syncCandidate(match)
+            if (selectedMatch.value?.meta.gameId === gameId) selectedMatch.value = match
             additions.set(gameId, match)
             upsertMatch(match)
           }
@@ -503,10 +527,7 @@ export function useReviewData(options: {
       }
       const match = withPriorItems(result.match)
       selectedMatch.value = match
-      if (refresh)
-        candidates.value = candidates.value.map((candidate) =>
-          candidate.gameId === gameId ? match.meta : candidate
-        )
+      syncCandidate(match)
       if (lastRequested.value.includes(gameId)) upsertMatch(match)
       // The map is also the data saved after the batch: never re-save a stale copy.
       completedBatch?.delete(gameId)

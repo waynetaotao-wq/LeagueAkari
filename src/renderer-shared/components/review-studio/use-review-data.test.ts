@@ -139,6 +139,23 @@ describe('review data lifecycle', () => {
     }
   }
 
+  it('keeps the single view and the history selector consistent after reanalysing corrected results', async () => {
+    const corrected = match(1)
+    corrected.meta.win = false
+    const { data, scope } = setup()
+    fake.scan.mockResolvedValue(scan([1]))
+    fake.load.mockResolvedValueOnce({ ok: true, match: match(1) })
+    await data.scanHistory()
+    await data.loadMatch(1)
+    fake.load.mockResolvedValueOnce({ ok: true, match: corrected })
+    await data.analyze({})
+    expect(data.matches.value[0].meta.win).toBe(false)
+    expect(data.candidates.value[0].win).toBe(false)
+    expect(data.selectedMatch.value?.meta.win).toBe(false)
+    expect(data.archivedMatches.value[0].meta.win).toBe(false)
+    scope.stop()
+  })
+
   it('continues a batch while opening another game, with separate cancellation', async () => {
     fake.scan.mockResolvedValue(scan())
     const waiting = deferred<{ ok: true; match: ReviewMatch }>()

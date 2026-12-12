@@ -192,6 +192,95 @@ describe('review data loading', () => {
     expect(source.details).toHaveBeenCalledTimes(2)
   })
 
+  it('prevents old cards or history pages from undoing an explicit correction', async () => {
+    const scope = { ...identity, ownerPuuid: 'me', ownerServerId: 'TENCENT_HN1' }
+    const source = api()
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const signal = new AbortController().signal
+    const old = summary()
+    const revised = summary()
+    revised.json.participants[2].totalMinionsKilled = 225
+    revised.json.participants[2].neutralMinionsKilled = 3
+    source.summary = vi.fn().mockResolvedValue(revised)
+    const refresh = await loader.loadMatch(scope, 1, signal, old, true)
+    expect(refresh.ok && refresh.match.digest?.metrics.cs).toBe(228)
+    await loader.loadMatch(scope, 2, signal, summary(2))
+    stageReviewCard(scope, 1, old, details())
+    const card = takeReviewCard(scope, 1)!
+    const reopened = await loader.loadMatch(
+      scope,
+      1,
+      signal,
+      card.summary,
+      false,
+      true,
+      false,
+      card.details
+    )
+    expect(reopened.ok && reopened.match.digest?.metrics.cs).toBe(228)
+    const batch = await loader.loadMatch(scope, 1, signal, structuredClone(old))
+    expect(batch.ok && batch.match.digest?.metrics.cs).toBe(228)
+  })
+
+  it('does not revive a stale card after the refresh failed, even if it has a full timeline', async () => {
+    const source = api()
+    const signal = new AbortController().signal
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    source.summary = vi
+      .fn()
+      .mockRejectedValueOnce({ response: { status: 429 } })
+      .mockResolvedValue(summary(1, 103))
+    const old = summary()
+    const failed = await loader.loadMatch(identity, 1, signal, old, true)
+    expect(failed).toMatchObject({ ok: false, failure: { kind: 'rateLimited' } })
+    const retry = await loader.loadMatch(identity, 1, signal, old, false, true, false, details())
+    expect(retry.ok && retry.match.meta.championId).toBe(103)
+  })
+
+  it('checks an expired refresh with SGP again, without affecting other viewers or servers', async () => {
+    let now = 0
+    const source = api()
+    const me = { ...identity, ownerPuuid: 'me', ownerServerId: 'TENCENT_HN1' }
+    const signal = new AbortController().signal
+    const loader = createReviewDataLoader(
+      source,
+      new ReviewRequestPool(),
+      new ReviewMatchCache(120, 100, () => now)
+    )
+    const initial = summary()
+    source.summary = vi
+      .fn()
+      .mockResolvedValueOnce(summary(1, 103))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(summary(1, 222))
+    await loader.loadMatch(me, 1, signal, initial, true)
+    now = 101
+    for (const target of [
+      { ...me, ownerPuuid: 'friend' },
+      { ...me, sgpServerId: 'TENCENT_HN2' }
+    ]) {
+      const other = await loader.loadMatch(
+        target,
+        1,
+        signal,
+        initial,
+        false,
+        true,
+        false,
+        details()
+      )
+      expect(other.ok && other.match.meta.championId).toBe(238)
+    }
+    expect(source.summary).toHaveBeenCalledTimes(1)
+    const offline = await loader.loadMatch(me, 1, signal, initial, false, true, false, details())
+    expect(offline).toMatchObject({ ok: false, failure: { kind: 'network' } })
+    const current = await loader.loadMatch(me, 1, signal, initial)
+    expect(current.ok && current.match.meta.championId).toBe(222)
+    const repeat = await loader.loadMatch(me, 1, signal, summary(1, 222))
+    expect(repeat.ok && repeat.match.meta.championId).toBe(222)
+    expect(source.summary).toHaveBeenCalledTimes(3)
+  })
+
   it('supersedes a shared background read with the explicit refresh', async () => {
     const source = api()
     const old = deferred<SgpGameDetailsLol>()

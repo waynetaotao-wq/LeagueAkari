@@ -172,6 +172,9 @@ export class ReviewRequestPool {
 
 export class ReviewMatchCache {
   private readonly pending = new Map<string, ReviewFlight>()
+  // A tab can keep a card open longer than the result cache. After a refresh, a
+  // conflicting card has no reliable revision number. Only SGP can resolve it.
+  private readonly refreshed = new Set<string>()
 
   /** A batch, a foreground read and auto-archive can all be waiting on the same game. */
   async read(
@@ -188,7 +191,13 @@ export class ReviewMatchCache {
     assertReviewNotAborted(signal)
     const key = this.key(identity, gameId)
     let flight = this.pending.get(key)
-    if (refresh) this.delete(identity, gameId)
+    if (refresh) {
+      this.entries.delete(key)
+      this.refreshed.delete(key)
+      this.refreshed.add(key)
+      if (this.refreshed.size > this.capacity)
+        this.refreshed.delete(this.refreshed.values().next().value!)
+    }
     const changed =
       !flight?.refresh && summary && flight?.summary && !sameReviewSummary(summary, flight.summary)
     if (!flight || flight.controller.signal.aborted || (refresh && !flight.refresh) || changed) {
@@ -288,8 +297,8 @@ export class ReviewMatchCache {
     }
   }
 
-  delete(identity: ReviewIdentity, gameId: number) {
-    this.entries.delete(this.key(identity, gameId))
+  needsServerRead(identity: ReviewIdentity, gameId: number) {
+    return this.refreshed.has(this.key(identity, gameId))
   }
 }
 
@@ -432,9 +441,12 @@ export function createReviewDataLoader(
       const failure = validate(summary)
       if (failure) return failure
     }
+    if (!refresh) {
+      const cached = cache.get(identity, gameId, summary)
+      if (cached) return { ok: true, match: cached }
+      refresh = cache.needsServerRead(identity, gameId)
+    }
     if (refresh) forgetHistoryTimeline(identity, gameId)
-    const cached = refresh ? null : cache.get(identity, gameId, summary)
-    if (cached) return { ok: true, match: cached }
 
     function validate(value: SgpGameSummaryLol) {
       if (value?.json?.gameId !== gameId)
