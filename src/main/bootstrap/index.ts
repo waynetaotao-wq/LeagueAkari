@@ -38,6 +38,7 @@ import { SavedPlayerMain } from '@main/shards/saved-player'
 import { SelfUpdateMain } from '@main/shards/self-update'
 import { SettingFactoryMain } from '@main/shards/setting-factory'
 import { SgpMain } from '@main/shards/sgp'
+import { SpecialistBuildsMain } from '@main/shards/specialist-builds'
 import { StatisticsMain } from '@main/shards/statistics'
 import { StorageMain } from '@main/shards/storage'
 import { TrayMain } from '@main/shards/tray'
@@ -357,6 +358,7 @@ export function bootstrap() {
     manager.use(RankLogMain)
     manager.use(SavedPlayerMain)
     manager.use(SgpMain)
+    manager.use(SpecialistBuildsMain)
     manager.use(StatisticsMain)
 
     // other

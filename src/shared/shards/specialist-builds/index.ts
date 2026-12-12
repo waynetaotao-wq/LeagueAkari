@@ -1,0 +1,54 @@
+export const SPECIALIST_BUILDS_MAIN_NAMESPACE = 'specialist-builds-main'
+
+export type SpecialistSource = 'opgg' | 'deeplol' | 'both'
+
+export interface SpecialistPurchase {
+  minute: number
+  itemId: number
+  action: 'buy' | 'sell'
+}
+
+/** One finished KR solo-queue game. Times are Unix seconds, never inferred purchase times. */
+export interface SpecialistGame {
+  startedAt: number
+  duration: number
+  patch: string | null
+  source: SpecialistSource
+  opponentId: number
+  side: 'BLUE' | 'RED'
+  won: boolean
+  kills: number
+  deaths: number
+  assists: number
+  spells: number[]
+  primaryStyle: number
+  secondaryStyle: number
+  keystone: number
+  runes: { primary: number[]; secondary: number[]; shards: number[] } | null
+  purchases: SpecialistPurchase[] | null
+  skills: number[] | null
+  finalItems: number[]
+}
+
+export interface SpecialistCatalogue {
+  patch: string
+  updatedAt: number
+  champions: Record<number, string>
+  items: Record<number, string>
+  perks: Record<number, string>
+  spells: Record<number, string>
+  largeItems: number[]
+  boots: number[]
+  styles: Record<number, number[][]>
+}
+
+export interface SpecialistHistory {
+  catalogue: SpecialistCatalogue | null
+  games: SpecialistGame[]
+  refreshing: boolean
+  checkedAt: number | null
+  opgg: boolean
+  deeplol: boolean
+  unavailable: boolean
+  partial: boolean
+}

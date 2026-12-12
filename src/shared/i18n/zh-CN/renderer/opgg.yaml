@@ -1,4 +1,75 @@
 opgg:
+  specialist:
+    title: Zed99 中单劫实战
+    queue: 韩服中单劫
+    wait: 等待敌方锁定英雄
+    choose: 查看对手
+    follow: 跟随对位判断
+    reason:
+      manual: 已指定
+      preview: 临时查看
+      assigned: 客户端分路
+      predicted: 推测
+    cache: 缓存
+    details: '看 {{count}} 场'
+    expand: 展开 Zed99 实战
+    collapse: 收起 Zed99 实战
+    win: 胜
+    loss: 负
+    starter: 出门
+    path: 购入
+    final: 结算
+    loading: 正在更新韩服实战
+    checked: '{{status}} · 上次成功读取 {{time}}'
+    unavailable: 战绩源暂时不可用，稍后自动重试
+    offline: 当前使用本地缓存
+    noCachedMatch: '缓存里暂无对阵{{champion}}的记录，联网后自动更新'
+    pendingMid: 等待敌方中路锁定
+    unconfirmed: 中路待确认
+    updated: 已同步
+    partial: 部分记录待补
+    noMatch: '已收录 {{count}} 场中单劫，暂无对阵{{champion}}的实战'
+    newerIncomplete: 最新一局资料待补，当前展示最近一场资料完整的实战。
+    incomplete: 部分细节暂缺，仅展示这局已核实的内容。
+    oldPatch: 这局与当前资源版本不同，装备和符文效果可能有变化。
+    versus: 'Zed#99KR1 · 劫 对 {{champion}}'
+    selectGame: 切换对局
+    count: '共 {{count}} 场'
+    solo: 韩服单双排 · 中单
+    side:
+      BLUE: 蓝方
+      RED: 红方
+    source:
+      opgg: OP.GG 单局
+      deeplol: DEEPLOL 单局
+      both: OP.GG 摘要与 DEEPLOL 单局一致
+    single: 仅收录 1 场同对位，打法仅供参考。
+    sameKeystone: '{{patch}} 同对位 · {{perk}} {{used}}/{{count}} 场'
+    sameFirst: '首件{{item}} {{used}}/{{count}} 场'
+    unknown: 暂无记录
+    skills: 加点顺序
+    order: 出装顺序
+    changed: 有换装
+    majorSale: '第 {{minute}} 分卖出 {{item}}'
+    noMajor: 这局没有记录到购买大件或升级鞋，以下按分钟列出买卖。
+    orderHint: 上方按购买顺序列出大件和升级鞋。下方按分钟列出全部买卖，同一分钟保留来源顺序。
+    noOrder: 该局尚无购买记录，结算装备仅供查看。
+    opening: 出门
+    minute: '第 {{minute}} 分'
+    sold: '卖出 {{item}}'
+    endInventory: 结算装备 · 按物品栏排列
+    method: 大件按当前装备总价至少 2200 金筛选。首件统计只计已买出大件的对局。自动升级可能没有单独的购买记录。时间采用本机时区。
+    gameOption: '{{when}} · {{patch}} · {{result}} {{score}} · {{rune}}'
+    stats: 属性碎片
+    spells: 召唤师技能
+    shards:
+      '5001': 成长生命值
+      '5005': 攻击速度
+      '5007': 技能急速
+      '5008': 适应之力
+      '5010': 移动速度
+      '5011': 生命值
+      '5013': 韧性和减速抗性
   bzImages:
     status:
       ready: 图片已同步

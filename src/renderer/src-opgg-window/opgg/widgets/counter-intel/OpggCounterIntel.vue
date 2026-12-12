@@ -337,6 +337,7 @@ import { NButton, NIcon, NScrollbar, NSelect, NSpin, NSwitch } from 'naive-ui'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useOpgg } from '../../context'
+import { publishDraftObservation } from '../specialist-builds/draft'
 import { type BzRuneFilterStatus, mergeBzIntoOverlay } from '../../bz-overlay'
 import {
   MATCHUP_AUTO_APPLY_MIN_PROBABILITY,
@@ -664,6 +665,15 @@ const targetResolution = computed(() =>
 )
 
 const resolvedTargetId = computed<number | null>(() => targetResolution.value?.championId ?? null)
+
+publishDraftObservation(
+  computed(() => ({
+    key: observedMatchupSessionKey.value,
+    lane: effectiveLane.value,
+    target: targetResolution.value,
+    priors: priors.value
+  }))
+)
 
 const draftPreviewOnly = computed(() => {
   const target = targetResolution.value

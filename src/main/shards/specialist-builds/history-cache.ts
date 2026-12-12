@@ -1,0 +1,50 @@
+import type { SpecialistGame } from '@shared/shards/specialist-builds'
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
+import { z } from 'zod'
+
+import { catalogueSchema } from './catalogue-loader'
+import { MAX_GAMES, gameSchema, recentGames } from './records'
+
+const schema = z.object({
+  version: z.literal(1),
+  catalogue: catalogueSchema.nullable().catch(null),
+  games: z.array(gameSchema).max(MAX_GAMES),
+  checked: z.array(z.int().positive()).max(20),
+  checkedAt: z.int().positive(),
+  nextPage: z.int().min(1).max(10)
+})
+export type HistoryCache = Omit<z.infer<typeof schema>, 'games'> & { games: SpecialistGame[] }
+
+/** All data is replaceable. Never block application startup on disk I/O or a broken cache. */
+export class HistoryCacheLoader {
+  constructor(private readonly _file: string) {}
+
+  async load(now: number): Promise<HistoryCache | null> {
+    try {
+      if ((await stat(this._file)).size > 5 * 1024 * 1024) return null
+      const parsed = schema.parse(JSON.parse(await readFile(this._file, 'utf8')))
+      if (parsed.checkedAt > now + 60000) return null
+      const expired = now - parsed.checkedAt > 7 * 86400000
+      return {
+        ...parsed,
+        games: recentGames(parsed.games, now),
+        checked: expired ? [] : parsed.checked,
+        nextPage: expired ? 1 : parsed.nextPage
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async save(data: HistoryCache) {
+    await mkdir(dirname(this._file), { recursive: true })
+    const tmp = this._file + '.tmp'
+    try {
+      await writeFile(tmp, JSON.stringify(schema.parse(data)), 'utf8')
+      await rename(tmp, this._file)
+    } finally {
+      await unlink(tmp).catch(() => {})
+    }
+  }
+}

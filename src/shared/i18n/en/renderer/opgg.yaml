@@ -1,4 +1,80 @@
 opgg:
+  specialist:
+    title: Zed99 mid Zed games
+    queue: KR mid
+    wait: Waiting for an enemy lock-in
+    choose: Choose enemy
+    follow: Follow lane opponent
+    reason:
+      manual: Manual
+      preview: Preview
+      assigned: Assigned
+      predicted: Predicted
+    cache: Cached
+    details_one: View game
+    details_other: 'View {{count}} games'
+    expand: Expand Zed99 games
+    collapse: Collapse Zed99 games
+    win: Win
+    loss: Loss
+    starter: Start
+    path: Build
+    final: Final
+    loading: Updating KR games
+    checked: '{{status}} · Last successful check {{time}}'
+    unavailable: History unavailable. Retrying automatically.
+    offline: Showing saved games
+    noCachedMatch: 'No saved game vs {{champion}}. Updates resume when online.'
+    pendingMid: Waiting for mid lock-in
+    unconfirmed: Mid unconfirmed
+    updated: Up to date
+    partial: Some records pending
+    noMatch_one: 'No {{champion}} matchup in {{count}} saved mid Zed game'
+    noMatch_other: 'No {{champion}} matchup in {{count}} saved mid Zed games'
+    newerIncomplete: A newer game is incomplete. Showing the most recent complete game.
+    incomplete: Some details are unavailable. Showing verified information for this game.
+    oldPatch: The game and current data use different patches. Items and runes may differ.
+    versus: 'Zed#99KR1 · Zed vs {{champion}}'
+    selectGame: Select game
+    count_one: '{{count}} game'
+    count_other: '{{count}} games'
+    solo: KR solo/duo · Mid
+    side:
+      BLUE: Blue side
+      RED: Red side
+    source:
+      opgg: OP.GG match
+      deeplol: DEEPLOL match
+      both: OP.GG summary matches DEEPLOL
+    single: Only one game is available for this matchup.
+    sameKeystone_one: '{{patch}} · {{perk}} in {{used}}/{{count}} game'
+    sameKeystone_other: '{{patch}} · {{perk}} in {{used}}/{{count}} games'
+    sameFirst_one: 'First item {{item}} in {{used}}/{{count}} game'
+    sameFirst_other: 'First item {{item}} in {{used}}/{{count}} games'
+    unknown: Unavailable
+    skills: Skill order
+    order: Purchase order
+    changed: Sales
+    majorSale: 'Min {{minute}} · Sold {{item}}'
+    noMajor: No major item or upgraded boot purchase recorded. Shop activity by minute follows.
+    orderHint: Major items and upgraded boots are shown above. All purchases and sales follow in the order recorded for each minute.
+    noOrder: Purchase history unavailable. Final inventory shown separately.
+    opening: Start
+    minute: 'Min {{minute}}'
+    sold: 'Sold {{item}}'
+    endInventory: Final items by inventory slot
+    method: Major items cost at least 2,200 gold at current prices. First-item counts include only games with a major purchase. Automatic upgrades may have no purchase event. Times are local.
+    gameOption: '{{when}} · {{patch}} · {{result}} {{score}} · {{rune}}'
+    stats: Shards
+    spells: Spells
+    shards:
+      '5001': Scaling health
+      '5005': Attack speed
+      '5007': Ability haste
+      '5008': Adaptive force
+      '5010': Move speed
+      '5011': Health
+      '5013': Tenacity and slow resist
   bzImages:
     status:
       ready: Images synced

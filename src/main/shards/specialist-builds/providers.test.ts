@@ -1,0 +1,422 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { DeeplolLoader, readDeepGame } from './deeplol-loader'
+import { OpggLoader, readOpggGame, readOpggHistory } from './opgg-loader'
+import { decodeRecords, readRpcResult } from './opgg-protocol'
+import * as records from './records'
+import { SourceError, request } from './transport'
+
+const puuid = 'test-account'
+const ref = { match_id: 'KR_1234567', match_creation_time: 1797097531 }
+const stats = { kill: 21, death: 4, assist: 4, result: 'LOSE' }
+const meta = {
+  id: 'example=',
+  created_at: '2026-12-13T03:20:33+09:00',
+  game_map: 'SUMMONERS_RIFT',
+  game_type: 'SOLORANKED',
+  game_length_second: 2102
+}
+const self = {
+  summoner: { puuid, game_name: 'Zed', tagline: '99KR1' },
+  champion_id: 238,
+  team_key: 'BLUE',
+  position: 'MID',
+  items: [3173, 3036, 3814, 6699],
+  spells: [12, 4],
+  stats,
+  rune: { primary_page_id: 8300, primary_rune_id: 8369, secondary_page_id: 8000 }
+}
+const listed = { ...meta, participants: [self] }
+const gameHistory = { data: { game_history: [listed] } }
+const server = () => new AbortController().signal
+
+function fixture() {
+  const seats = [238, 2, 3, 4, 5, 6, 7, 13, 9, 10].map((champion_id, i) => {
+    const position = [
+      'Middle',
+      'Top',
+      'Bot',
+      'Supporter',
+      'Jungle',
+      'Top',
+      'Bot',
+      'Middle',
+      'Supporter',
+      'Jungle'
+    ][i]
+    return {
+      puu_id: i ? `test-${i}` : puuid,
+      champion_id,
+      side: i < 5 ? 'BLUE' : 'RED',
+      position,
+      stats_position: position as string | null,
+      is_win: i >= 5
+    }
+  })
+  const player = {
+    ...seats[0],
+    riot_id_name: 'Zed',
+    riot_id_tag_line: '99KR1',
+    is_runaway: false,
+    final_stat_dict: { kills: 21, deaths: 4, assists: 4 },
+    spell_id_dict: { spell_1: 12, spell_2: 4 },
+    final_item_dict: {
+      item_0: 3173,
+      item_1: 3036,
+      item_2: 0,
+      item_3: 3814,
+      item_4: 0,
+      item_5: 6699,
+      item_6: 3363
+    },
+    rune_detail_dict: {
+      perk_primary_style: 8300,
+      perk_sub_style: 8000,
+      perk_0: 8369,
+      perk_1: 8321,
+      perk_2: 8313,
+      perk_3: 8347,
+      perk_4: 9105,
+      perk_5: 8017,
+      stat_perk_0: 5011,
+      stat_perk_1: 5008,
+      stat_perk_2: 5008
+    },
+    item_seq_list: [
+      [1, 1054],
+      [1, 2003],
+      [8, 1036],
+      [8, 1036],
+      [9, 6699],
+      [25, -1054],
+      [25, 3814]
+    ].map(([minute, id]) => ({
+      minute,
+      item_id: Math.abs(id),
+      type: id > 0 ? 'ITEM_PURCHASED' : 'ITEM_SOLD'
+    })),
+    skill_seq_list: [1, 3, 2, 1, 1, 4].map((skill_id) => ({ skill_id, type: 'NORMAL' }))
+  }
+  seats[0] = player
+  const basic = {
+    match_id: ref.match_id,
+    creation_timestamp: ref.match_creation_time + 0.492,
+    region: 'KR',
+    map_id: 11,
+    queue_id: 420,
+    game_duration: 2102,
+    blue_win: false,
+    is_remake: false,
+    game_version: '16.24'
+  }
+  const raw = { match_basic_dict: basic, participants_list: seats }
+  return { raw, basic, seats, player }
+}
+
+// Replace only the identity pin. Tests never include production player identifiers.
+function testIdentity() {
+  vi.spyOn(records, 'isSpecialist').mockImplementation((_, value) => value === puuid)
+}
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('KR matchup identification and shop sequence', () => {
+  it('rejects a recycled Riot ID on each source', async () => {
+    expect(() => readOpggHistory(gameHistory)).toThrow(SourceError)
+    const fetch = vi.fn(async () =>
+      Response.json({
+        summoner_basic_info_dict: { puu_id: puuid, riot_id_name: 'Zed', riot_id_tag_line: '99KR1' }
+      })
+    )
+    await expect(new DeeplolLoader(fetch, server()).page(0)).rejects.toThrow(SourceError)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('resolves both feeds to one game and preserves shard and shop order, sales, duplicates and slots', () => {
+    testIdentity()
+    const game = readDeepGame(fixture().raw, ref, puuid)!
+    const [entry] = readOpggHistory(gameHistory)
+    expect(records.matches(entry.summary, game)).toBe(true)
+    expect(game).toMatchObject({
+      opponentId: 13,
+      won: false,
+      finalItems: [3173, 3036, 3814, 6699],
+      spells: [12, 4],
+      runes: {
+        primary: [8369, 8321, 8313, 8347],
+        secondary: [9105, 8017],
+        shards: [5008, 5008, 5011]
+      },
+      skills: [1, 3, 2, 1, 1, 4]
+    })
+    expect(game.purchases?.map((p) => [p.minute, p.itemId, p.action])).toEqual([
+      [1, 1054, 'buy'],
+      [1, 2003, 'buy'],
+      [8, 1036, 'buy'],
+      [8, 1036, 'buy'],
+      [9, 6699, 'buy'],
+      [25, 1054, 'sell'],
+      [25, 3814, 'buy']
+    ])
+    expect(JSON.stringify(game)).not.toContain(puuid)
+  })
+
+  it.each([
+    [
+      'remake',
+      (f: ReturnType<typeof fixture>) => {
+        f.basic.is_remake = true
+      }
+    ],
+    [
+      'flex',
+      (f: ReturnType<typeof fixture>) => {
+        f.basic.queue_id = 440
+      }
+    ],
+    [
+      'wrong champion',
+      (f: ReturnType<typeof fixture>) => {
+        f.player.champion_id = 84
+      }
+    ],
+    [
+      'Zed top',
+      (f: ReturnType<typeof fixture>) => {
+        f.player.position = 'Top'
+      }
+    ],
+    [
+      'two enemy mids',
+      (f: ReturnType<typeof fixture>) => {
+        f.seats[9].position = 'Middle'
+      }
+    ],
+    [
+      'lane conflict',
+      (f: ReturnType<typeof fixture>) => {
+        f.seats[7].stats_position = 'Top'
+      }
+    ],
+    [
+      'account mismatch',
+      (f: ReturnType<typeof fixture>) => {
+        f.player.riot_id_tag_line = 'other'
+      }
+    ],
+    [
+      'missing seat',
+      (f: ReturnType<typeof fixture>) => {
+        f.seats.pop()
+      }
+    ],
+    [
+      'duplicate participant',
+      (f: ReturnType<typeof fixture>) => {
+        f.seats[2].puu_id = puuid
+      }
+    ],
+    [
+      'side conflict',
+      (f: ReturnType<typeof fixture>) => {
+        f.seats[7].is_win = false
+      }
+    ]
+  ] as const)('omits %s', (_, change) => {
+    testIdentity()
+    const f = fixture()
+    change(f)
+    expect(readDeepGame(f.raw, ref, puuid)).toBeNull()
+  })
+
+  it('accepts older records only with complete 5v5 positions and consistent index identity', () => {
+    testIdentity()
+    const f = fixture()
+    f.seats.forEach((p) => (p.stats_position = null))
+    expect(readDeepGame(f.raw, ref, puuid)?.opponentId).toBe(13)
+    expect(() => readDeepGame(f.raw, { ...ref, match_id: 'KR_9876543' }, puuid)).toThrow(
+      SourceError
+    )
+    f.seats[6].position = 'Supporter'
+    expect(readDeepGame(f.raw, ref, puuid)).toBeNull()
+  })
+
+  it('withholds malformed sequences and fragments instead of deriving purchases from final slots', () => {
+    testIdentity()
+    const f = fixture()
+    f.player.item_seq_list[4].type = 'ITEM_UNDO'
+    f.player.rune_detail_dict.stat_perk_2 = 5011
+    f.player.skill_seq_list[1].skill_id = 4
+    expect(readDeepGame(f.raw, ref, puuid)).toMatchObject({
+      purchases: null,
+      runes: null,
+      skills: null,
+      keystone: 8369,
+      finalItems: [3173, 3036, 3814, 6699]
+    })
+    f.player.item_seq_list[4].type = 'ITEM_PURCHASED'
+    f.player.item_seq_list[4].minute = 7
+    expect(readDeepGame(f.raw, ref, puuid)?.purchases).toBeNull()
+  })
+
+  it('retries an incomplete player payload and still retains other valid rows', async () => {
+    testIdentity()
+    const { raw, player } = fixture()
+    const first = structuredClone(raw)
+    first.match_basic_dict.match_id = 'KR_9876543'
+    first.match_basic_dict.creation_timestamp -= 4000
+    const other = { match_id: 'KR_9876543', match_creation_time: ref.match_creation_time - 4000 }
+    const complete = structuredClone(raw)
+    player.final_item_dict.item_5 = Number.NaN
+    const loader = new DeeplolLoader(async (url) => {
+      const target = new URL(url)
+      if (target.pathname === '/summoner/summoner')
+        return Response.json({
+          summoner_basic_info_dict: {
+            puu_id: puuid,
+            riot_id_name: 'Zed',
+            riot_id_tag_line: '99KR1'
+          }
+        })
+      if (target.pathname === '/match/match-cached') return Response.json(complete)
+      return Response.json({ match_id_list: [ref, other], match_json_list: [raw, first] })
+    }, server())
+    const page = await loader.page(0)
+    expect(page).toMatchObject({
+      checked: [other.match_creation_time],
+      incomplete: true,
+      games: [{ startedAt: other.match_creation_time }]
+    })
+    expect(await loader.page(0, page.checked)).toMatchObject({
+      incomplete: false,
+      games: [{ startedAt: ref.match_creation_time }]
+    })
+  })
+
+  it('rechecks the small index and downloads only the missing match from a fixed host', async () => {
+    testIdentity()
+    const { raw } = fixture()
+    const urls: URL[] = []
+    const deep = new DeeplolLoader(async (url, init) => {
+      const target = new URL(url)
+      urls.push(target)
+      expect(init).toMatchObject({ credentials: 'omit', redirect: 'error' })
+      if (target.pathname === '/summoner/summoner')
+        return Response.json({
+          summoner_basic_info_dict: {
+            puu_id: puuid,
+            riot_id_name: 'Zed',
+            riot_id_tag_line: '99KR1'
+          }
+        })
+      if (target.pathname === '/match/match-cached') return Response.json(raw)
+      return Response.json({
+        match_id_list: [ref, { match_id: 'KR_3333333', match_creation_time: 100 }]
+      })
+    }, server())
+    const page = await deep.page(0, [100])
+    expect(page.games.map((g) => g.opponentId)).toEqual([13])
+    expect((await deep.page(0, page.checked)).games).toEqual([])
+    expect(urls.every((url) => url.origin === 'https://b2c-api-cdn.deeplol.gg')).toBe(true)
+    expect(
+      urls
+        .filter((u) => u.pathname === '/match/match-cached')
+        .map((u) => u.searchParams.get('match_id'))
+    ).toEqual([ref.match_id])
+  })
+})
+
+describe('OP.GG public MCP', () => {
+  it('negotiates the public protocol, filters to mid Zed and refuses to guess absent build fields', async () => {
+    testIdentity()
+    const teams = ['BLUE', 'RED'].map((key, i) => ({
+      key,
+      participants: [0, 1, 2, 3, 4].map((j) => ({
+        team_key: key,
+        is_target: i === 0 && j === 0,
+        champion_id: j ? i * 5 + j : i ? 13 : 238,
+        position: j ? 'OTHER' : 'MID',
+        stats
+      }))
+    }))
+    const detail = { data: { game_detail: { ...meta, teams } } }
+    const calls: string[] = []
+    const loader = new OpggLoader(
+      async (url, init) => {
+        expect(url).toBe('https://mcp-api.op.gg/mcp')
+        expect(init).toMatchObject({ credentials: 'omit', redirect: 'error', method: 'POST' })
+        const { method, id, params } = JSON.parse(String(init.body))
+        calls.push(params.name ?? method)
+        const reply = (result: unknown) =>
+          Response.json(
+            { jsonrpc: '2.0', id, result },
+            { headers: { 'mcp-session-id': 'test-session' } }
+          )
+        if (method === 'initialize') return reply({ protocolVersion: '2025-06-18' })
+        expect(new Headers(init.headers).get('mcp-session-id')).toBe('test-session')
+        if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+        expect(params.arguments.region).toBe('KR')
+        const list = {
+          data: {
+            game_history: [
+              listed,
+              { ...listed, participants: [{ ...self, position: 'TOP' }] },
+              { ...listed, game_type: 'FLEXRANKED' }
+            ]
+          }
+        }
+        return reply({
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(params.name === 'lol_list_summoner_matches' ? list : detail)
+            }
+          ]
+        })
+      },
+      server(),
+      '1.0'
+    )
+    const history = await loader.history()
+    expect(history).toHaveLength(1)
+    expect(await loader.game(history[0])).toMatchObject({
+      opponentId: 13,
+      runes: null,
+      purchases: null,
+      skills: null,
+      source: 'opgg'
+    })
+    expect(calls).toEqual([
+      'initialize',
+      'notifications/initialized',
+      'lol_list_summoner_matches',
+      'lol_get_summoner_game_detail'
+    ])
+    teams[1].participants[3].position = 'MID'
+    expect(readOpggGame(detail, history[0])).toBeNull()
+  })
+
+  it('accepts compact records and matching SSE responses, rejects unrelated IDs and executable syntax', () => {
+    const source = 'class List: data\nclass Row: id,values\n\nList([Row("abc",[1,2,true,null])])'
+    expect(decodeRecords(source)).toEqual({ data: [{ id: 'abc', values: [1, 2, true, null] }] })
+    expect(() => decodeRecords(source + ';run()')).toThrow()
+    expect(() => decodeRecords('class List: constructor\n\nList("bad")')).toThrow()
+    const frame = 'event: message\ndata: {"jsonrpc":"2.0","id":4,"result":{"ok":true}}\n\n'
+    expect(readRpcResult(frame, 4)).toEqual({ ok: true })
+    expect(() => readRpcResult(frame, 3)).toThrow()
+  })
+
+  it('bounds untrusted response sizes and identifies 429 without echoing bodies', async () => {
+    await expect(
+      request(async () => new Response('123456'), 'https://example.invalid', server(), {}, 5)
+    ).rejects.toThrow('invalid-response')
+    await expect(
+      request(
+        async () => new Response('hidden', { status: 429 }),
+        'https://example.invalid',
+        server()
+      )
+    ).rejects.toMatchObject({ limited: true, message: 'rate-limited' })
+  })
+})

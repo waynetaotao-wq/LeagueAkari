@@ -14,6 +14,8 @@
       <NTab name="champ-select" :tab="t('opgg.workspace.champSelect')" />
     </NTabs>
 
+    <SpecialistMatchups v-if="isChampSelectAvailable" />
+
     <KeepAlive>
       <ChampSelectAssistant
         v-if="activeWorkspace === 'champ-select' && isChampSelectAvailable"
@@ -35,8 +37,11 @@ import ChampSelectAssistant from './champ-select-assistant/ChampSelectAssistant.
 import OpggView from './opgg/OpggView.vue'
 import OpggWindowTitlebar from './opgg/OpggWindowTitlebar.vue'
 import { provideOpgg } from './opgg/context'
+import SpecialistMatchups from './opgg/widgets/specialist-builds/SpecialistMatchups.vue'
+import { provideDraftObservation } from './opgg/widgets/specialist-builds/draft'
 
 provideOpgg()
+provideDraftObservation()
 
 const { t } = useTranslation()
 const leagueClientStore = useLeagueClientStore()

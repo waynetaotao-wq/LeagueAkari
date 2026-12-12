@@ -1,0 +1,308 @@
+import type { SpecialistCatalogue, SpecialistGame } from '@shared/shards/specialist-builds'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { verifyRuneRows } from './catalogue-loader'
+import { type HistoryCache, HistoryCacheLoader } from './history-cache'
+import { SpecialistHistoryController } from './history-controller'
+import { loadLatest, mergeGames } from './history-loader'
+import type { OpggEntry } from './opgg-loader'
+import { gameSchema, recentGames } from './records'
+import { SourceError } from './transport'
+import { offlineLabels, verifiedHistory } from './verified-history'
+
+const now = Date.parse('2026-12-12T22:00:00Z')
+const base = verifiedHistory(now)!
+const game = base.games.find((g) => g.startedAt === 1797097531)!
+const {
+  startedAt,
+  duration,
+  side,
+  won,
+  kills,
+  deaths,
+  assists,
+  spells,
+  finalItems,
+  primaryStyle,
+  secondaryStyle,
+  keystone
+} = game
+const entry: OpggEntry = {
+  gameId: 'example',
+  endedAt: '2026-12-13T03:20:33+09:00',
+  summary: {
+    startedAt,
+    duration,
+    side,
+    won,
+    kills,
+    deaths,
+    assists,
+    spells,
+    finalItems,
+    primaryStyle,
+    secondaryStyle,
+    keystone
+  }
+}
+const opOnly: SpecialistGame = {
+  ...entry.summary,
+  opponentId: 13,
+  source: 'opgg',
+  patch: null,
+  purchases: null,
+  skills: null,
+  runes: null
+}
+const deep: SpecialistGame = { ...game, source: 'deeplol' }
+const catalogue: SpecialistCatalogue = {
+  patch: '16.24.1',
+  updatedAt: now,
+  champions: {},
+  items: {},
+  perks: {},
+  spells: {},
+  largeItems: [],
+  boots: [],
+  styles: { 8300: [[8369], [8321], [8313], [8347]], 8000: [[8010], [8009], [9105, 9104], [8017]] }
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('verified history and cross-source matching', () => {
+  it('restores the dated starter set with valid event order and never serves expired or future games', () => {
+    expect(base.games).toHaveLength(117)
+    expect(new Set(base.games.map((g) => g.opponentId)).size).toBe(49)
+    expect(base.games.every((g) => g.runes && g.purchases && gameSchema.safeParse(g).success)).toBe(
+      true
+    )
+    expect(game.purchases?.filter((e) => e.minute === 35).map((e) => [e.action, e.itemId])).toEqual(
+      [
+        ['sell', 6697],
+        ['buy', 6676],
+        ['buy', 2140],
+        ['sell', 3171],
+        ['buy', 3111]
+      ]
+    )
+    expect(verifiedHistory(now + 91 * 86400000)).toBeNull()
+    expect(verifiedHistory(now - 86400000)).toBeNull()
+    expect(recentGames([{ ...game, startedAt: now / 1000 + 100 }, game, game], now)).toEqual([game])
+  })
+
+  it('keeps Chinese labels available before the first successful online lookup', () => {
+    const c = offlineLabels!
+    for (const g of base.games) {
+      expect(c.champions[g.opponentId]).toBeTruthy()
+      for (const id of [...g.finalItems, ...g.purchases!.map((p) => p.itemId)])
+        expect(c.items[id]).toBeTruthy()
+      for (const id of [
+        ...g.runes!.primary,
+        ...g.runes!.secondary,
+        g.primaryStyle,
+        g.secondaryStyle
+      ])
+        expect(c.perks[id]).toBeTruthy()
+      for (const id of g.spells) expect(c.spells[id]).toBeTruthy()
+      expect(verifyRuneRows(g, c).runes).toEqual(g.runes)
+    }
+    expect(c.champions[13]).toBe('瑞兹')
+    expect(c.largeItems).toContain(6699)
+    expect(c.boots).toContain(3158)
+  })
+
+  it('checks primary and secondary slot placement against the matching patch', () => {
+    expect(verifyRuneRows(game, catalogue)).toEqual(game)
+    const malformed = { ...game, runes: { ...game.runes!, secondary: [9105, 9104] } }
+    expect(verifyRuneRows(malformed, catalogue).runes).toBeNull()
+    expect(
+      verifyRuneRows(
+        { ...game, runes: { ...game.runes!, primary: [8369, 8313, 8321, 8347] } },
+        catalogue
+      ).runes
+    ).toBeNull()
+    expect(verifyRuneRows(malformed, { ...catalogue, patch: '16.25.1' })).toBe(malformed)
+  })
+
+  it('joins a unique rounded timestamp only after comparing score, spells, final slots and rune trees', async () => {
+    const detail = vi.fn(async () => opOnly)
+    const earlier = {
+      ...entry,
+      summary: { ...entry.summary, duration: duration + 1, startedAt: startedAt - 1 }
+    }
+    const page = { games: [deep], checked: [startedAt], count: 1, incomplete: false }
+    const result = await loadLatest(
+      { opgg: { history: async () => [earlier], game: detail }, deep: { page: async () => page } },
+      [],
+      [],
+      now
+    )
+    expect(result.games).toEqual([game])
+    expect(detail).not.toHaveBeenCalled()
+    const conflict = { ...deep, spells: [4, 12] }
+    const mismatch = await loadLatest(
+      {
+        opgg: { history: async () => [entry], game: detail },
+        deep: { page: async () => ({ ...page, games: [conflict] }) }
+      },
+      [],
+      [],
+      now
+    )
+    expect(mismatch.games).toEqual([opOnly])
+    expect(mismatch.partial).toBe(true)
+    expect(mismatch.checked).not.toContain(startedAt)
+    expect(mergeGames([opOnly], [{ ...deep, opponentId: 105 }], now)).toEqual([opOnly])
+    expect(mergeGames([opOnly], [{ ...deep, kills: 0 }], now)).toEqual([opOnly])
+    expect(mergeGames([opOnly], [deep], now)).toEqual([game])
+    expect(mergeGames([game], [opOnly], now)).toEqual([game])
+  })
+
+  it('retries corrected games without restoring stale cross-source labels after a restart', async () => {
+    const page = { games: [deep], checked: [startedAt], count: 1, incomplete: false }
+    const conflict = { ...entry, summary: { ...entry.summary, deaths: deaths + 1 } }
+    const result = await loadLatest(
+      {
+        opgg: { history: async () => [conflict], game: vi.fn() },
+        deep: { page: async () => page }
+      },
+      [game],
+      [],
+      now
+    )
+    expect(result).toMatchObject({ games: [deep], partial: true, checked: [] })
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    const controller = new SpecialistHistoryController({
+      version: 'test',
+      enabled: () => true,
+      cache: {
+        load: async () => ({ ...base, games: result.games, checked: result.checked }),
+        save: vi.fn()
+      },
+      notify: vi.fn(),
+      warn: vi.fn(),
+      fetch: vi.fn()
+    })
+    const restored = await controller.read(false)
+    expect(restored.games.find((g) => g.startedAt === startedAt)?.source).toBe('deeplol')
+    expect(restored.catalogue?.items[6699]).toBeTruthy()
+    controller.dispose()
+    const corrected = await loadLatest(
+      {
+        opgg: { history: async () => [entry], game: vi.fn() },
+        deep: { page: async () => ({ ...page, checked: [startedAt] }) }
+      },
+      result.games,
+      [],
+      now
+    )
+    expect(corrected).toMatchObject({ games: [game], partial: false, checked: [startedAt] })
+  })
+
+  it('bounds fallback requests, does not erase cached games on outages, and signals a rate limit', async () => {
+    const detail = vi.fn(async (e: OpggEntry) => ({ ...opOnly, startedAt: e.summary.startedAt }))
+    const history = async () =>
+      Array.from({ length: 10 }, (_, index) => ({
+        ...entry,
+        summary: { ...entry.summary, startedAt: startedAt - 3000 * index }
+      }))
+    const offline = async () => {
+      throw new SourceError(true)
+    }
+    const fallback = await loadLatest(
+      { opgg: { history, game: detail }, deep: { page: offline } },
+      [],
+      [],
+      now
+    )
+    expect(fallback).toMatchObject({ limited: true, opgg: true, deeplol: false, partial: true })
+    expect(detail).toHaveBeenCalledTimes(4)
+    const cache = await loadLatest(
+      { opgg: { history: offline, game: detail }, deep: { page: offline } },
+      [game],
+      [startedAt],
+      now
+    )
+    expect(cache).toMatchObject({
+      limited: true,
+      opgg: false,
+      deeplol: false,
+      games: [game],
+      checked: [startedAt]
+    })
+  })
+})
+
+describe('cache and lifecycle', () => {
+  it('round trips a sanitized snapshot and ignores corrupt data', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'akari-specialist-'))
+    try {
+      const path = join(dir, 'history.json')
+      const loader = new HistoryCacheLoader(path)
+      const data: HistoryCache = { ...base, games: [game], catalogue }
+      await loader.save({
+        ...data,
+        games: [{ ...game, extraPlayer: 'should-not-leak' } as SpecialistGame]
+      })
+      expect(await loader.load(now)).toEqual(data)
+      expect(await readFile(path, 'utf8')).not.toContain('should-not-leak')
+      await expect(loader.save({ ...data, games: [{ ...game, duration: -1 }] })).rejects.toThrow()
+      expect(await loader.load(now)).toEqual(data)
+      await writeFile(path, '{broken')
+      expect(await loader.load(now)).toBeNull()
+    } finally {
+      await rm(dir, { force: true, recursive: true })
+    }
+  })
+
+  it('serves cache immediately, coalesces readers, respects gates, backs off, and cancels on disposal', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    let enabled = false
+    const signals: AbortSignal[] = []
+    const cache = { load: vi.fn(async () => ({ ...base, catalogue })), save: vi.fn() }
+    const pending: ((v: Response) => void)[] = []
+    const notify = vi.fn()
+    const controller = new SpecialistHistoryController({
+      version: 'test',
+      cache,
+      enabled: () => enabled,
+      notify,
+      warn: vi.fn(),
+      fetch: async (_, init) => {
+        signals.push(init.signal!)
+        return new Promise((resolve) => pending.push(resolve))
+      }
+    })
+    controller.start()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect((await controller.read(true)).unavailable).toBe(true)
+    expect(cache.load).not.toHaveBeenCalled()
+    enabled = true
+    const [first, second] = await Promise.all([controller.read(true), controller.read(true)])
+    expect(first.games).toEqual(second.games)
+    expect(first.games.length).toBeGreaterThan(0)
+    expect(first.refreshing).toBe(true)
+    expect(cache.load).toHaveBeenCalledTimes(1)
+    expect(pending).toHaveLength(2)
+    pending.splice(0).forEach((resolve) => resolve(new Response(null, { status: 429 })))
+    await vi.advanceTimersByTimeAsync(200000)
+    expect((await controller.read(true)).refreshing).toBe(false)
+    expect(cache.save).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(401000)
+    expect((await controller.read(true)).refreshing).toBe(true)
+    controller.dispose()
+    expect(signals.slice(-2).every((signal) => signal.aborted)).toBe(true)
+    pending.splice(0).forEach((resolve) => resolve(new Response(null, { status: 500 })))
+    await vi.advanceTimersByTimeAsync(5)
+    expect(notify).toHaveBeenCalledOnce()
+  })
+})

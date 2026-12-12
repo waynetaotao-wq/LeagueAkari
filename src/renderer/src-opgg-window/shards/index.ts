@@ -16,6 +16,7 @@ import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { PiniaMobxUtilsRenderer } from '@renderer-shared/shards/pinia-mobx-utils'
 import { SettingUtilsRenderer } from '@renderer-shared/shards/setting-utils'
 import { SetupInAppScopeRenderer } from '@renderer-shared/shards/setup-in-app-scope'
+import { SpecialistBuildsRenderer } from '@renderer-shared/shards/specialist-builds'
 import { WindowManagerRenderer } from '@renderer-shared/shards/window-manager'
 
 import { OpggRenderer } from './opgg'
@@ -49,6 +50,7 @@ manager.use(OpggRenderer)
 manager.use(PiniaMobxUtilsRenderer)
 manager.use(SettingUtilsRenderer)
 manager.use(SetupInAppScopeRenderer)
+manager.use(SpecialistBuildsRenderer)
 manager.use(WindowManagerRenderer)
 
 export { manager }
