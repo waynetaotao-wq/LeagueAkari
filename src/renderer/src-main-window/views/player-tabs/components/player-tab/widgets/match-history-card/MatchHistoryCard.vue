@@ -38,6 +38,8 @@
       :puuid="puuid"
       :sgp-server-id="reviewServerId"
       :game-id="summary.gameId"
+      :summary="summary.source === 'sgp' ? summary.data : undefined"
+      :details="details?.source === 'sgp' ? details.data : undefined"
     />
   </div>
 </template>
@@ -45,7 +47,10 @@
 <script setup lang="ts">
 import MatchCard from '@renderer-shared/components/match-card/MatchCard.vue'
 import ReviewStudioEntry from '@renderer-shared/components/review-studio/ReviewStudioEntry.vue'
-import { REVIEW_ALLOWED_QUEUES } from '@renderer-shared/components/review-studio/analysis'
+import {
+  REVIEW_ALLOWED_QUEUES,
+  getReviewSummaryEligibility
+} from '@renderer-shared/components/review-studio/analysis'
 import { MATCH_CARD_COLLAPSED_HEIGHT_PX } from '@renderer-shared/components/match-card/constants'
 import type {
   MatchCardEmits,
@@ -97,7 +102,9 @@ const viewport = useMatchHistoryCardViewport()
 const playerTabContext = inject(PlayerTabContextKey, null)
 const reviewServerId = computed(() => playerTabContext?.sgpServerId.value ?? '')
 const canReview = computed(() => {
-  const game = summary.source === 'sgp' ? summary.data.json : summary.data
+  if (summary.source === 'sgp')
+    return !!puuid && getReviewSummaryEligibility(summary.data, puuid).ok
+  const game = summary.data
   return (
     game.gameMode === 'CLASSIC' &&
     game.mapId === 11 &&

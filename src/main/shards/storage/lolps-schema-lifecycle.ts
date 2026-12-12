@@ -2,9 +2,10 @@ import type { DataSource, QueryRunner } from 'typeorm'
 
 import type { StorageMainContext } from './context'
 import { lolpsV1_RankLogUpgrade } from './upgrades/lolps-version-1'
+import { lolpsV2_RankLogCandidates } from './upgrades/lolps-version-2'
 
 export const LOLPS_SCHEMA_VERSION_KEY = 'lolps-schema-version'
-export const LOLPS_SCHEMA_CURRENT_VERSION = 1
+export const LOLPS_SCHEMA_CURRENT_VERSION = 2
 
 /**
  * [lolps] 定制版自己的表结构升级链。
@@ -16,7 +17,8 @@ export const LOLPS_SCHEMA_CURRENT_VERSION = 1
  */
 export class StorageLolpsSchemaLifecycle {
   private readonly _upgrades: Record<number, (queryRunner: QueryRunner) => Promise<void>> = {
-    1: lolpsV1_RankLogUpgrade
+    1: lolpsV1_RankLogUpgrade,
+    2: lolpsV2_RankLogCandidates
   }
 
   constructor(private readonly _context: StorageMainContext) {}

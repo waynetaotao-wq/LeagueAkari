@@ -64,6 +64,19 @@ describe('computeAggregatedCherryWinLoss', () => {
 })
 
 describe('analyzeGames', () => {
+  it('has no player or team statistics when every game is excluded', () => {
+    const game = getOnlySgpGame('q_1700')
+    const games = [{ gameId: game.json.gameId, summary: wrapSgpSummary(game) }]
+    expect(analyzeGames(games, 'missing-participant')).toBeNull()
+    const custom = { ...game, json: { ...game.json, gameType: 'CUSTOM_GAME' } }
+    expect(
+      analyzeGames(
+        [{ gameId: game.json.gameId, summary: wrapSgpSummary(custom) }],
+        ARENA_FIXTURE_PLAYER_PUUID
+      )
+    ).toBeNull()
+  })
+
   it('analyzes real 1750 and 1700 Arena summaries for the fixture player', () => {
     const games = [getOnlySgpGame('q_1750'), getOnlySgpGame('q_1700')].map((game) => ({
       gameId: game.json.gameId,

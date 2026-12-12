@@ -1,4 +1,6 @@
 import {
+  REVIEW_BASELINE_EXTREME_GAMES,
+  REVIEW_BASELINE_VERDICT_GAMES,
   type ReviewBaseline,
   type ReviewBaselineRow,
   type ReviewMetricUnit,
@@ -1218,18 +1220,28 @@ export function buildReviewCoachContext(input: ReviewCoachContextInput): ReviewC
       .sort((a, b) => Math.abs(b.deviation) - Math.abs(a.deviation))
     const extreme = allExtreme.slice(0, REVIEW_COACH_MAX_EXTREME_ROWS)
     const moreExtreme = allExtreme.slice(REVIEW_COACH_MAX_EXTREME_ROWS)
-    const leaning = rows.filter((row) => row.band !== 'typical' && !row.extreme)
-    const typical = rows.filter((row) => row.band === 'typical')
+    const limited = rows.filter((row) => row.verdict === 'limited')
+    const limitedOutside = limited.filter((row) => row.band !== 'typical')
+    const leaning = rows.filter(
+      (row) => row.verdict !== 'limited' && row.band !== 'typical' && !row.extreme
+    )
+    const typical = rows.filter((row) => row.verdict !== 'limited' && row.band === 'typical')
     const brief = (row: ReviewBaselineRow) =>
       `${REVIEW_DIGEST_METRIC_LABELS[row.key]} ${formatBaselineValue(row, row.value)}（平时 ${formatBaselineValue(row, row.median, true)}）`
     add(
-      `与本人平时的对比（样本：本机档案里${scopeText}的另外 ${baseline.games} 局，其中 ${baseline.wins} 胜；不是完整战绩）`,
+      `与本人平时的对比（样本：本局之前，本机档案里${scopeText}的另外 ${baseline.games} 局，其中 ${baseline.wins} 胜；不是完整战绩）`,
       [
         `读法：这里只说明这一局和平时哪里不一样，不说明原因。样本只有 ${baseline.games} 局，单独一项偏离可能只是偶然，几项指向同一件事才值得重视；反过来，几项也可能说的是同一件事（一次被杀会同时拉开等级差、经验差和到 6 级的先后），不要当成几个独立的问题。平时的时间写成「几分几秒」，它们不是这一局的时刻。`,
         '几项的算法：带「交战」的几项沿用「交战」那一节的规则，单独的一次击杀不算交战，所以干净的单杀不会让「打赢的交战数」增加；「在己方第一个阵亡」把我方只有本人一个被记上的交战也算在内。「主动回城」两项不算紧接在阵亡之后的购物。',
+        limited.length
+          ? `样本少的项目共 ${limited.length} 项（各项不足 ${REVIEW_BASELINE_VERDICT_GAMES} 局，不评价好坏）。${limitedOutside.length ? '以下只列部分落在中间一半范围外的数字。' : ''}`
+          : null,
+        ...limitedOutside
+          .slice(0, REVIEW_COACH_MAX_EXTREME_ROWS)
+          .map((row) => `- ${describe(row)}`),
         extreme.length
-          ? '最突出的项目（比这些对局里至少九成都高，或都低；按偏离幅度从大到小）：'
-          : '没有哪一项落在这些对局的最高或最低一档。',
+          ? `最突出的项目（每项至少 ${REVIEW_BASELINE_EXTREME_GAMES} 局，严格高于或低于超过九成样本，按偏离幅度排序）：`
+          : null,
         ...extreme.map(
           (row) => `- ${describe(row)} → ${verdictText[row.verdict as keyof typeof verdictText]}。`
         ),
@@ -1258,7 +1270,7 @@ export function buildReviewCoachContext(input: ReviewCoachContextInput): ReviewC
     )
   } else {
     add('与本人平时的对比', [
-      '本机档案里可比的对局不足 5 局，没有平时水平可以对比；不要凭空假设这名玩家的平时表现。'
+      '本局之前本机档案里可比的对局不足 5 局，没有平时水平可以对比；不要凭空假设这名玩家的平时表现。'
     ])
   }
 
@@ -1296,12 +1308,12 @@ export function buildReviewCoachContext(input: ReviewCoachContextInput): ReviewC
   // ── 别人怎么带、自己以往怎么带 ────────────────────────────────────────
   if (input.statistics)
     add(
-      '同段位统计（来自 OP.GG；说的是别人怎么带、带了之后胜率多少，只是相关，不是因果）',
+      '排位参考统计（来自 OP.GG；说的是别人怎么带、带了之后胜率多少，只是相关，不是因果）',
       statisticsLines(loadout, input.statistics)
     )
   else
-    add('同段位统计', [
-      '这一次没有取到同段位的统计（来源连不上，或者它没有这个英雄这个位置的数据）。评价符文、召唤师技能和出装时不要引用使用率和胜率，也不要自己估一个。'
+    add('排位参考统计', [
+      '这一次没有取到排位参考统计（来源连不上，或者它没有这个英雄这个位置的数据）。评价符文、召唤师技能和出装时不要引用使用率和胜率，也不要自己估一个。'
     ])
   if (input.history)
     add(

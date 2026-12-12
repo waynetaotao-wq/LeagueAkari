@@ -1,5 +1,5 @@
 /**
- * [lolps] 选人助手用哪一组公开统计：按本人所在的大区和段位来取。
+ * [lolps] 选人助手和复盘台用哪一组公开统计：按本人所在的大区和段位来取。
  *
  * 实测（OP.GG 排位，16.23）同一条路在不同人群里常见的英雄差别很大：北美黄金及以下和韩服翡翠以上
  * 的登场分布有三到四成对不上，同一个英雄的胜率最多差九个点。所以「这一路常遇到谁、谁强」要看
@@ -14,18 +14,18 @@
 import type { RankedStats } from '@shared/types/league-client/ranked'
 
 /** One rank for the lanes' picture; everything from Master up is one group (tiny above it). */
-export type DraftTier =
+export type OpggTier =
   'iron' | 'bronze' | 'silver' | 'gold' | 'platinum' | 'emerald' | 'diamond' | 'master_plus' | 'all'
 
 /** A rank range for matchup tables: the widest one whose median rank is the player's own. */
-export type DraftBracket =
+export type OpggBracket =
   'ibsg' | 'all' | 'gold_plus' | 'emerald_plus' | 'diamond_plus' | 'master_plus'
 
-export interface DraftPopulation {
+export interface OpggPopulation {
   /** The player's own server as the source names it; 'global' when it has no such server. */
   region: string
-  tier: DraftTier
-  bracket: DraftBracket
+  tier: OpggTier
+  bracket: OpggBracket
   /** The client's own name of the rank (GOLD, …); null when the player has none. */
   rank: string | null
 }
@@ -72,7 +72,7 @@ const REGIONS: Record<string, string> = {
  * Half of all games are at or below Gold, so "all ranks" is centred on Gold; "Gold and below" on
  * Silver; "Gold and above" on Platinum; and so on.
  */
-const RANKS: Record<string, { tier: DraftTier; bracket: DraftBracket }> = {
+const RANKS: Record<string, { tier: OpggTier; bracket: OpggBracket }> = {
   IRON: { tier: 'iron', bracket: 'ibsg' },
   BRONZE: { tier: 'bronze', bracket: 'ibsg' },
   SILVER: { tier: 'silver', bracket: 'ibsg' },
@@ -85,7 +85,7 @@ const RANKS: Record<string, { tier: DraftTier; bracket: DraftBracket }> = {
   CHALLENGER: { tier: 'master_plus', bracket: 'master_plus' }
 }
 
-export function draftRegion(region?: string | null, platformId?: string | null) {
+export function opggRegion(region?: string | null, platformId?: string | null) {
   return (
     REGIONS[(platformId ?? '').trim().toUpperCase()] ??
     REGIONS[(region ?? '').trim().toUpperCase()] ??
@@ -97,32 +97,48 @@ export function draftRegion(region?: string | null, platformId?: string | null) 
  * The rank that describes the games being played: the queue's own rank first, then the other
  * ranked queue, then where last season ended. No rank at all reads every rank together.
  */
-export function draftRank(stats: RankedStats | null | undefined, queueId: number): string | null {
-  const solo = stats?.queueMap?.RANKED_SOLO_5x5
-  const flex = stats?.queueMap?.RANKED_FLEX_SR
+export type OpggRankSource = 'solo' | 'flex' | 'previous' | 'all'
+
+export function selectOpggRank(
+  stats: RankedStats | null | undefined,
+  queueId: number
+): { rank: string | null; source: OpggRankSource } {
+  const find = (type: 'RANKED_SOLO_5x5' | 'RANKED_FLEX_SR') =>
+    stats?.queueMap?.[type] ??
+    (Array.isArray(stats?.queues) ? stats.queues.find((q) => q?.queueType === type) : undefined)
+  const solo = find('RANKED_SOLO_5x5')
+  const flex = find('RANKED_FLEX_SR')
   const [first, second] = queueId === 440 ? [flex, solo] : [solo, flex]
-  const candidates = [
-    first?.tier,
-    second?.tier,
-    first?.previousSeasonEndTier,
-    second?.previousSeasonEndTier,
-    stats?.highestPreviousSeasonEndTier
+  const candidates: [unknown, OpggRankSource][] = [
+    [first?.tier, queueId === 440 ? 'flex' : 'solo'],
+    [second?.tier, queueId === 440 ? 'solo' : 'flex'],
+    [first?.previousSeasonEndTier, 'previous'],
+    [second?.previousSeasonEndTier, 'previous'],
+    [stats?.highestPreviousSeasonEndTier, 'previous']
   ]
-  for (const candidate of candidates) {
-    const rank = (candidate ?? '').trim().toUpperCase()
-    if (Object.hasOwn(RANKS, rank)) return rank
+  for (const [candidate, source] of candidates) {
+    const rank = typeof candidate === 'string' ? candidate.trim().toUpperCase() : ''
+    if (Object.hasOwn(RANKS, rank)) return { rank, source }
   }
-  return null
+  return { rank: null, source: 'all' }
 }
 
-export function draftPopulation(
+export function opggRank(stats: RankedStats | null | undefined, queueId: number) {
+  return selectOpggRank(stats, queueId).rank
+}
+
+export function opggTier(rank: string | null): OpggTier {
+  return rank && Object.hasOwn(RANKS, rank) ? RANKS[rank].tier : 'all'
+}
+
+export function opggPopulation(
   auth: { region?: string | null; rsoPlatformId?: string | null } | null | undefined,
   stats: RankedStats | null | undefined,
   queueId: number
-): DraftPopulation {
-  const rank = draftRank(stats, queueId)
+): OpggPopulation {
+  const rank = opggRank(stats, queueId)
   return {
-    region: draftRegion(auth?.region, auth?.rsoPlatformId),
+    region: opggRegion(auth?.region, auth?.rsoPlatformId),
     ...(rank ? RANKS[rank] : { tier: 'all' as const, bracket: 'all' as const }),
     rank
   }

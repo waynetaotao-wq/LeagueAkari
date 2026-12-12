@@ -8,7 +8,6 @@ import { AiCoachRenderer } from '@renderer-shared/shards/ai-coach'
 import { useAiCoachStore } from '@renderer-shared/shards/ai-coach/store'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { CHAMPION_DATA_MAIN_NAMESPACE } from '@renderer-shared/shards/champion-data/context'
-import { useChampionDataStore } from '@renderer-shared/shards/champion-data/store'
 import { AkariIpcRenderer } from '@renderer-shared/shards/ipc'
 import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
@@ -33,9 +32,11 @@ import {
   resolveReviewCoachLanguage
 } from './coach-prompt'
 import { ReviewCoachSessionController, type ReviewCoachTarget } from './coach-session'
-import { type ReviewLoadoutStatistics, summarizeReviewLoadoutHistory } from './coach-statistics'
-import { ReviewStatisticsLoader, type ReviewStatisticsRequest } from './coach-statistics-loader'
+import { summarizeReviewLoadoutHistory } from './coach-statistics'
+import { ReviewStatisticsLoader } from './coach-statistics-loader'
+import { untilAborted } from './data-loader'
 import type { ReviewMatch } from './types'
+import { useReviewStatistics } from './use-review-statistics'
 
 // [lolps] 对话管理器跟着教练模块本身走，不跟着界面组件走：切换页签、关掉复盘台都不会打断
 // 正在写的回答。同段位统计的读取器也是：取过的不用再取。
@@ -47,9 +48,6 @@ const championDetailCaches = new WeakMap<object, Map<number, ChampDetails>>()
 
 /** One champion entry is a small local request; a client that does not answer in time is skipped. */
 export const REVIEW_CHAMPION_DETAILS_TIMEOUT_MS = 8000
-
-/** Where the same-rank statistics stand for the game on screen. */
-export type ReviewCoachStatisticsStatus = 'idle' | 'loading' | 'ready' | 'unavailable'
 
 /**
  * Everything the coach panel needs for one game: the document that would be sent, what it is
@@ -70,7 +68,6 @@ export function useReviewCoach(options: {
   const lc = useInstance(LeagueClientRenderer)
   const coachStore = useAiCoachStore()
   const rankStore = useRankLogStore()
-  const championDataStore = useChampionDataStore()
   const leagueClient = useLeagueClientStore()
   const sgp = useSgpStore()
   const resources = useAkariResourceProvider()
@@ -102,7 +99,10 @@ export function useReviewCoach(options: {
 
   const model = computed(() => toValue(options.model))
   const self = computed(
-    () => !!model.value.meta.puuid && model.value.meta.puuid === leagueClient.summoner.me?.puuid
+    () =>
+      !!model.value.meta.puuid &&
+      model.value.meta.puuid === leagueClient.summoner.me?.puuid &&
+      model.value.meta.sgpServerId === sgp.availability.sgpServerId
   )
   const target = computed<ReviewCoachTarget>(() => {
     const { meta } = model.value
@@ -167,7 +167,7 @@ export function useReviewCoach(options: {
         leagueClient.isConnected,
         kitChampionIds.value.join(',')
       ] as const,
-    async ([active, hasReport, connected]) => {
+    async ([active, hasReport, connected], _, cleanup) => {
       const sequence = ++kitsSequence
       const ids = kitChampionIds.value
       if (!connected) kitCache.clear()
@@ -182,19 +182,34 @@ export function useReviewCoach(options: {
       if (!missing.length || !active || !hasReport || !connected) return
 
       kitsLoading.value = true
-      await Promise.all(
-        missing.map(async (id) => {
-          try {
-            const { data } = await lc.api.gameData.getChampDetails(id, {
-              signal: AbortSignal.timeout(REVIEW_CHAMPION_DETAILS_TIMEOUT_MS)
-            })
-            if (data?.id === id && Array.isArray(data.spells)) kitCache.set(id, data)
-          } catch {
-            // 取不到就没有这个英雄的技能说明，资料里会写明。
-          }
-        })
-      )
-      if (sequence !== kitsSequence) return
+      const abort = new AbortController()
+      cleanup(() => abort.abort())
+      const signal = AbortSignal.any([
+        abort.signal,
+        AbortSignal.timeout(REVIEW_CHAMPION_DETAILS_TIMEOUT_MS)
+      ])
+      await untilAborted(
+        signal,
+        Promise.all(
+          missing.map(async (id) => {
+            try {
+              const { data } = await lc.api.gameData.getChampDetails(id, {
+                signal
+              })
+              if (
+                !signal.aborted &&
+                sequence === kitsSequence &&
+                data?.id === id &&
+                Array.isArray(data.spells)
+              )
+                kitCache.set(id, data)
+            } catch {
+              // 取不到就没有这个英雄的技能说明，资料里会写明。
+            }
+          })
+        )
+      ).catch(() => undefined)
+      if (abort.signal.aborted || sequence !== kitsSequence) return
       championDetails.value = known()
       kitsLoading.value = false
     },
@@ -259,7 +274,9 @@ export function useReviewCoach(options: {
         rankStore.state.available,
         rankStore.state.revision
       ] as const,
-    async ([active, isSelf, puuid, sgpServerId, available]) => {
+    async ([active, isSelf, puuid, sgpServerId, available], previous, cleanup) => {
+      if (previous?.[2] !== puuid || previous?.[3] !== sgpServerId) rankEntries.value = []
+      cleanup(() => rankSequence++)
       const sequence = ++rankSequence
       if (!isSelf || !available) {
         rankEntries.value = []
@@ -285,43 +302,22 @@ export function useReviewCoach(options: {
       : null
   )
 
-  // ── 同段位统计 ─────────────────────────────────────────────────────────
-  // 地区和段位跟着英雄数据页的筛选走，资料里会写明是哪个地区、哪个段位、哪个版本。
-  const statisticsRequest = computed<ReviewStatisticsRequest>(() => {
-    const { meta } = model.value
-    const { region, tier } = championDataStore.settings.preferences
-    return {
-      championId: meta.championId,
-      opponentChampionId: meta.opponentChampionId,
-      position: meta.position,
-      patch: meta.patch,
-      region,
-      tier
-    }
-  })
-  const statistics = shallowRef<ReviewLoadoutStatistics | null>(null)
-  const statisticsStatus = shallowRef<ReviewCoachStatisticsStatus>('idle')
-  let statisticsAbort: AbortController | null = null
-  watch(
-    () => [toValue(options.active), !!model.value.report, statisticsRequest.value] as const,
-    async ([active, hasReport, request]) => {
-      statisticsAbort?.abort()
-      statisticsAbort = null
-      const known = statisticsSource.peek(request)
-      statistics.value = known ?? null
-      statisticsStatus.value = known ? 'ready' : 'idle'
-      // 只在教练页开着、而且这一局确实能复盘的时候才去取。
-      if (known || !active || !hasReport) return
-
-      const abort = new AbortController()
-      statisticsAbort = abort
-      statisticsStatus.value = 'loading'
-      const loaded = await statisticsSource.load(request, abort.signal)
-      if (abort.signal.aborted) return
-      statistics.value = loaded
-      statisticsStatus.value = loaded ? 'ready' : 'unavailable'
-    },
-    { immediate: true }
+  const { statistics, statisticsStatus } = useReviewStatistics(
+    () => ({
+      active: toValue(options.active) && !!model.value.report,
+      meta: model.value.meta,
+      connected: leagueClient.isConnected,
+      owner: leagueClient.summoner.me?.puuid,
+      server: sgp.availability.sgpServerId,
+      platform: leagueClient.auth?.rsoPlatformId
+    }),
+    async (puuid, isSelf, signal) =>
+      (
+        await (isSelf
+          ? lc.api.ranked.getCurrentRankedStats({ signal })
+          : lc.api.ranked.getRankedStats(puuid, { signal }))
+      ).data,
+    statisticsSource
   )
 
   /** The document that would be sent now; null when this game has no full report to build from. */

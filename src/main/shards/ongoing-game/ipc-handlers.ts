@@ -84,6 +84,7 @@ export class OngoingGameIpcHandlers {
   private _clearAndReloadAll() {
     const { ipc, settings, state } = this._context
 
+    this._matchHistory.reset()
     state.clear({ keepTagParams: true, keepAdditionalInfo: true })
     ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'clear')
 
@@ -107,13 +108,10 @@ export class OngoingGameIpcHandlers {
   }
 
   private _reloadPlayer(puuid: string, options?: OngoingGamePlayerReloadOptions) {
-    const { queueKeeper, settings, state } = this._context
+    const { settings, state } = this._context
     const scopes = resolveOngoingGamePlayerReloadScopes(options)
 
     if (scopes.includes('matchHistory')) {
-      queueKeeper.cancelByTags([puuid, 'match-history'], 'and')
-      queueKeeper.cancelByTags([puuid, 'game-summary'], 'and')
-
       this._matchHistory.loadMatchHistory(puuid, {
         params: {
           startIndex: 0,

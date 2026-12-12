@@ -1,4 +1,5 @@
 import {
+  RANK_LOG_CLOCK_TOLERANCE_MS,
   type RankLogGameFacts,
   type RankLogQueueType,
   type RankLogSyncResult,
@@ -8,6 +9,7 @@ import {
   reconcileRankSnapshots,
   toAbsoluteLp
 } from '@shared/shards/rank-log'
+import { RANK_LOG_SESSION_GAP_MS } from '@shared/shards/rank-log/stats'
 import { compareShallow } from 'mobx'
 
 import { RankLogEntry } from '../storage/entities/RankLogEntry'
@@ -55,6 +57,29 @@ const EMPTY_RANK: RankFields = {
   losses: null
 }
 
+/** null is a legacy or unwatched reading. An invalid list cannot prove an attribution. */
+function readPendingGames(raw: string | null) {
+  if (raw === null) return null
+  try {
+    const rows: unknown = JSON.parse(raw)
+    if (
+      Array.isArray(rows) &&
+      rows.every(
+        (row) =>
+          Number.isSafeInteger(row?.gameId) &&
+          row.gameId > 0 &&
+          Number.isSafeInteger(row?.endedAt) &&
+          row.endedAt > 0
+      )
+    ) {
+      return rows as Array<{ gameId: number; endedAt: number }>
+    }
+  } catch {
+    /* Preserve a damaged reading in the LP curve without guessing its match. */
+  }
+  return []
+}
+
 const PLAYING_PHASES: ReadonlySet<string> = new Set(['GameStart', 'InProgress', 'Reconnect'])
 
 function createEntry(
@@ -67,6 +92,7 @@ function createEntry(
       puuid: owner.puuid,
       sgpServerId: owner.sgpServerId,
       gameId: null,
+      pendingGames: null,
       gameCreation: null,
       gameDuration: null,
       championId: null,
@@ -140,6 +166,7 @@ const describeError = (error: unknown) => (error instanceof Error ? error.messag
  */
 export class RankLogController {
   private _trackedGames: TrackedGame[] = []
+  private _generation = 0
   private _ownerKey = ''
   private _queue: Promise<unknown> = Promise.resolve()
   private _isObserveQueued = false
@@ -161,32 +188,38 @@ export class RankLogController {
     const { leagueClient, mobxUtils, settings, sgp } = this._context
 
     // 账号、开关、登录凭据任一就绪或变化：读一次段位，并把战绩里已有的排位对局补录进来。
-    mobxUtils.reaction(
-      () => [this._readOwnerKey(), settings.enabled, sgp.state.isTokenReady] as const,
-      ([ownerKey, enabled]) => {
-        if (ownerKey !== this._ownerKey) {
-          this._ownerKey = ownerKey
-          this._trackedGames = []
-          this._clearTimers()
-        }
-        if (ownerKey && enabled) {
-          this._syncInBackground()
-        }
-      },
-      { equals: compareShallow, fireImmediately: true }
+    this._disposers.push(
+      mobxUtils.reaction(
+        () => [this._readOwnerKey(), settings.enabled, sgp.state.isTokenReady] as const,
+        ([ownerKey, enabled]) => {
+          if (!enabled || ownerKey !== this._ownerKey) {
+            this._generation++
+            this._ownerKey = ownerKey
+            this._trackedGames = []
+            this._clearTimers()
+          }
+          if (ownerKey && enabled) {
+            this._syncInBackground()
+          }
+        },
+        { equals: compareShallow, fireImmediately: true }
+      )
     )
 
     // 账号也要盯着：程序或客户端在对局中途才连上时，对局阶段可能比账号先到，账号认出来之后
     // 要回头把正在打的这一局记上。上面的监听先建立，换账号时由它先清空旧名单，这里再记。
-    mobxUtils.reaction(
-      () =>
-        [
-          leagueClient.data.gameflow.phase,
-          leagueClient.data.gameflow.session?.gameData?.gameId ?? 0,
-          this._readOwnerKey()
-        ] as const,
-      ([phase]) => this.trackGameflow(phase, leagueClient.data.gameflow.session),
-      { equals: compareShallow, fireImmediately: true }
+    this._disposers.push(
+      mobxUtils.reaction(
+        () =>
+          [
+            leagueClient.data.gameflow.phase,
+            leagueClient.data.gameflow.session?.gameData?.gameId ?? 0,
+            this._readOwnerKey(),
+            settings.enabled
+          ] as const,
+        ([phase]) => this.trackGameflow(phase, leagueClient.data.gameflow.session),
+        { equals: compareShallow, fireImmediately: true }
+      )
     )
 
     this._disposers.push(
@@ -200,7 +233,9 @@ export class RankLogController {
   }
 
   dispose() {
+    this._generation++
     this._clearTimers()
+    this._trackedGames = []
     this._disposers.splice(0).forEach((dispose) => dispose())
   }
 
@@ -273,7 +308,10 @@ export class RankLogController {
 
       state.setSyncing(true)
       try {
+        const generation = this._generation
         const historyLoaded = await this._loadHistory(owner, historyCount)
+        if (!this._isCurrentOwner(owner, generation))
+          return { result: 'failed', reason: 'unavailable', historyLoaded: false }
         const rankRead = await this._observe(historyLoaded)
         return rankRead
           ? { result: 'ok', historyLoaded }
@@ -312,9 +350,15 @@ export class RankLogController {
     return owner ? `${owner.sgpServerId}:${owner.puuid}` : ''
   }
 
-  private _isCurrentOwner(owner: RankLogOwner) {
+  private _isCurrentOwner(owner: RankLogOwner, generation: number) {
     const current = this._readOwner()
-    return current?.puuid === owner.puuid && current.sgpServerId === owner.sgpServerId
+    return (
+      generation === this._generation &&
+      this._context.settings.enabled &&
+      this._context.state.available &&
+      current?.puuid === owner.puuid &&
+      current.sgpServerId === owner.sgpServerId
+    )
   }
 
   /** @param isHistoryFresh match history was refilled just before this reading */
@@ -325,6 +369,7 @@ export class RankLogController {
       return false
     }
 
+    const generation = this._generation
     let snapshots: RankSnapshot[]
     try {
       snapshots = await this._clientDataLoader.loadSnapshots()
@@ -334,14 +379,16 @@ export class RankLogController {
     }
 
     // 读数回来时账号已经换了：这份读数不属于现在的账号。
-    if (!this._isCurrentOwner(owner)) {
+    if (!this._isCurrentOwner(owner, generation)) {
       return false
     }
 
     let isChanged = false
     for (const snapshot of snapshots) {
+      if (!this._isCurrentOwner(owner, generation)) break
       isChanged = (await this._applySnapshot(owner, snapshot, isHistoryFresh)) || isChanged
     }
+    if (!this._isCurrentOwner(owner, generation)) return false
     if (isChanged) {
       state.bumpRevision()
     }
@@ -363,7 +410,9 @@ export class RankLogController {
       return false
     }
 
+    const generation = this._generation
     const previous = await this._entryLoader.findLatestSnapshot(owner, snapshot.queueType)
+    if (!this._isCurrentOwner(owner, generation)) return false
     const change = reconcileRankSnapshots(
       previous && {
         tier: previous.tier ?? '',
@@ -407,6 +456,7 @@ export class RankLogController {
         ...rankOf(snapshot, observedAt, change.kind === 'baseline' ? null : change.lpDelta)
       })
     )
+    if (!this._isCurrentOwner(owner, generation)) return false
     if (change.kind !== 'adjustment') {
       // 起点和漏记已经把之前打完的对局算进去了，它们不能再去认领以后的变化。
       this._trackedGames = this._trackedGames.filter(
@@ -428,19 +478,33 @@ export class RankLogController {
     now: number,
     isHistoryFresh: boolean
   ) {
+    const generation = this._generation
     const rank = rankOf(snapshot, observedAt.current, change.lpDelta)
-    let row = await this._takeTrackedRow(owner, snapshot.queueType, change.win, now)
+    const candidates = await this._trackedCandidates(owner, snapshot.queueType, change.win, now)
+    if (!this._isCurrentOwner(owner, generation)) return
+    const only = candidates.length === 1 ? candidates[0] : null
+    let row = only
+      ? (only.row ??
+        createEntry(owner, {
+          kind: 'game',
+          queueType: snapshot.queueType,
+          occurredAt: only.endedAt,
+          gameId: only.gameId
+        }))
+      : null
     if (!row) {
       if (!isHistoryFresh) {
         await this._loadHistory(owner, RANK_LOG_HISTORY_RECENT_COUNT)
       }
-      row = await this._pickHistoryRow(owner, snapshot.queueType, {
-        after: observedAt.previous,
-        before: observedAt.current,
-        win: change.win
-      })
+      if (!candidates.length)
+        row = await this._pickHistoryRow(owner, snapshot.queueType, {
+          after: observedAt.previous,
+          before: observedAt.current,
+          win: change.win
+        })
     }
 
+    if (!this._isCurrentOwner(owner, generation)) return
     await this._entryLoader.save(
       row
         ? Object.assign(row, rank, { win: row.win ?? change.win })
@@ -449,16 +513,25 @@ export class RankLogController {
             queueType: snapshot.queueType,
             occurredAt: now,
             win: change.win,
+            pendingGames:
+              candidates.length > 1
+                ? JSON.stringify(candidates.map(({ gameId, endedAt }) => ({ gameId, endedAt })))
+                : null,
             ...rank
           })
     )
+    if (!this._isCurrentOwner(owner, generation)) return
+    // One increment of the counters accounts for at most one watched game. With three or
+    // more endings outstanding, the second increment is still ambiguous.
+    if (candidates.length) this._untrack(candidates[0].gameId)
+    await this._resolveUnidentifiedGames(owner)
   }
 
   /**
-   * The finished game this client watched that owns a rank change. null when there is none, and
-   * also when more than one could own it: 认不准就不认，这次变化先记成未识别，等战绩来分。
+   * Finished games in play order that could own this change. A single reading can only
+   * advance the lower bound on the next possible game by one.
    */
-  private async _takeTrackedRow(
+  private async _trackedCandidates(
     owner: RankLogOwner,
     queueType: RankLogQueueType,
     win: boolean,
@@ -468,6 +541,7 @@ export class RankLogController {
       (game) => game.endedAt === null || now - game.endedAt <= RANK_LOG_TRACKED_GAME_TTL_MS
     )
 
+    const generation = this._generation
     const candidates: Array<{ gameId: number; endedAt: number; row: RankLogEntry | null }> = []
     for (const game of [...this._trackedGames]) {
       if (game.queueType !== queueType || game.endedAt === null) {
@@ -475,44 +549,23 @@ export class RankLogController {
       }
 
       const row = await this._entryLoader.findGame(owner, game.gameId)
+      if (!this._isCurrentOwner(owner, generation)) return []
       if (row && row.observedAt !== null) {
         this._untrack(game.gameId)
         continue
       }
       // 战绩已经说明这一局是重开或胜负不同：这次变化不是它的。
-      if (row && (row.remake || (row.win !== null && row.win !== win))) {
+      if (
+        row &&
+        (row.queueType !== queueType || row.remake || (row.win !== null && row.win !== win))
+      ) {
         continue
       }
 
       candidates.push({ gameId: game.gameId, endedAt: game.endedAt, row })
     }
 
-    if (candidates.length > 1) {
-      // 不止一局都可能是这次变化的主人（比如前一局其实是重开，战绩还没读到）：认不准就不认。
-      // 变化按对局先后到来，更早的几局要么就是这次的主人，要么等不到变化了，不再留着；
-      // 只有最后打完的那一局可能还在等自己的那一次。
-      candidates.slice(0, -1).forEach((candidate) => this._untrack(candidate.gameId))
-      this._context.logger.info(
-        `Rank change in ${queueType} fits ${candidates.length} watched games, none was picked`
-      )
-      return null
-    }
-
-    const [candidate] = candidates
-    if (!candidate) {
-      return null
-    }
-
-    this._untrack(candidate.gameId)
-    return (
-      candidate.row ??
-      createEntry(owner, {
-        kind: 'game',
-        queueType,
-        occurredAt: candidate.endedAt,
-        gameId: candidate.gameId
-      })
-    )
+    return candidates
   }
 
   private async _pickHistoryRow(
@@ -540,6 +593,7 @@ export class RankLogController {
       return false
     }
 
+    const generation = this._generation
     let games: RankLogGameFacts[]
     try {
       games = await this._clientDataLoader.loadHistory(owner, count)
@@ -548,16 +602,19 @@ export class RankLogController {
       return false
     }
 
-    if (!this._isCurrentOwner(owner)) {
+    if (!this._isCurrentOwner(owner, generation)) {
       return false
     }
 
     let isChanged = false
     for (const facts of games) {
+      if (!this._isCurrentOwner(owner, generation)) return false
       isChanged = (await this._applyFacts(owner, facts)) || isChanged
     }
+    if (!this._isCurrentOwner(owner, generation)) return false
     isChanged = (await this._resolveUnidentifiedGames(owner)) || isChanged
 
+    if (!this._isCurrentOwner(owner, generation)) return false
     state.setLastSyncedAt(this._now())
     if (isChanged) {
       state.bumpRevision()
@@ -580,12 +637,18 @@ export class RankLogController {
     }
 
     let isChanged = false
-    if (row.observedAt !== null && (facts.remake || (row.win !== null && row.win !== facts.win))) {
+    if (
+      row.observedAt !== null &&
+      (facts.queueType !== row.queueType ||
+        facts.remake ||
+        (row.win !== null && row.win !== facts.win))
+    ) {
       // 战绩和当时按胜负计数推出的结果对不上：那次胜点变化不属于这一局，拆出来重新认领。
       this._context.logger.warn(
         `Game ${facts.gameId} contradicts the rank change recorded for it, the change was detached`
       )
-      await this._entryLoader.save(
+      await this._entryLoader.detachReading(
+        Object.assign(new RankLogEntry(), row, EMPTY_RANK, factsOf(facts)),
         createEntry(owner, {
           kind: 'game',
           queueType: row.queueType,
@@ -594,8 +657,7 @@ export class RankLogController {
           ...rankFieldsOf(row)
         })
       )
-      Object.assign(row, EMPTY_RANK)
-      isChanged = true
+      return true
     }
 
     const values = factsOf(facts)
@@ -610,31 +672,95 @@ export class RankLogController {
     return isChanged
   }
 
-  /** Gives rank changes that had no game yet the history game they belong to. */
+  /** [lolps] Delayed changes can all arrive after the last game ended. Resolve a contiguous
+   * run together, bounded by the preceding reading, never across a gap, adjustment or reset.
+   * A single change may still use the ordinary unique-result rule.
+   */
   private async _resolveUnidentifiedGames(owner: RankLogOwner) {
-    let isChanged = false
-    for (const entry of await this._entryLoader.findUnidentifiedGames(owner)) {
+    const generation = this._generation
+    const pending = await this._entryLoader.findUnidentifiedGames(owner)
+    const runs: { after: number; changes: RankLogEntry[] }[] = []
+    const byLastId = new Map<number, (typeof runs)[number]>()
+    for (const entry of pending) {
       const previous = await this._entryLoader.findSnapshotBefore(entry)
-      if (!previous || entry.observedAt === null || entry.win === null) {
-        continue
-      }
-
-      const row = await this._pickHistoryRow(owner, entry.queueType, {
-        after: previous.observedAt!,
-        before: entry.observedAt,
-        win: entry.win
-      })
-      if (!row) {
-        continue
-      }
-
-      // 先删掉未识别的那一行再写入，免得同一次读数短暂出现两份。
-      const rank = rankFieldsOf(entry)
-      await this._entryLoader.remove(entry)
-      await this._entryLoader.save(Object.assign(row, rank))
-      isChanged = true
+      if (!previous || entry.observedAt === null || entry.win === null) continue
+      // The preceding rank reading can itself have arrived several games late.
+      const after = previous.gameId !== null ? previous.occurredAt : previous.observedAt!
+      const run = byLastId.get(previous.id) ?? { after, changes: [] }
+      if (!run.changes.length) runs.push(run)
+      run.changes.push(entry)
+      byLastId.set(entry.id, run)
     }
-    return isChanged
+
+    let resolved = false
+    for (const { after, changes } of runs) {
+      const { queueType } = changes[0]
+      const before = changes.at(-1)!.observedAt!
+      const games = (await this._entryLoader.findUnattributedGames(owner, queueType))
+        .filter(
+          (game) =>
+            !game.remake &&
+            game.win !== null &&
+            game.occurredAt > after &&
+            game.occurredAt <= before + RANK_LOG_CLOCK_TOLERANCE_MS
+        )
+        .sort((a, b) => a.occurredAt - b.occurredAt)
+      const matching =
+        changes.length === 1 ? games.filter((game) => game.win === changes[0].win) : games
+      if (matching.length !== changes.length) continue
+      const pairs = changes.map((reading, i) => ({
+        reading,
+        game: matching[i],
+        watched: readPendingGames(reading.pendingGames)
+      }))
+      if (
+        pairs.some(
+          ({ reading, game, watched }, i) =>
+            watched?.length === 0 ||
+            reading.win !== game.win ||
+            game.occurredAt > reading.observedAt! + RANK_LOG_CLOCK_TOLERANCE_MS ||
+            (i > 0 && game.occurredAt === matching[i - 1].occurredAt)
+        )
+      )
+        continue
+      // A partial page isn't proof that its last game owns the first change. An older
+      // missing game may only be skipped if there was a real gap before the *first* known
+      // game, never just because several consecutive games took more than an hour.
+      const watchedIds = new Set(
+        pairs.flatMap(({ watched }) => watched?.map((g) => g.gameId) ?? [])
+      )
+      if (watchedIds.size) {
+        const known = await this._entryLoader.findGames(owner, [...watchedIds])
+        const confirmed = new Set(known.map((g) => g.gameId))
+        const firstStart = Math.min(...known.map((g) => g.gameCreation ?? g.occurredAt))
+        if (
+          pairs.some(({ watched, game }) => {
+            return (
+              watched &&
+              (!watched.some((g) => g.gameId === game.gameId) ||
+                watched.some(
+                  (g) =>
+                    !confirmed.has(g.gameId) && g.endedAt >= firstStart - RANK_LOG_SESSION_GAP_MS
+                ))
+            )
+          })
+        )
+          continue
+      }
+      if (!this._isCurrentOwner(owner, generation)) return resolved
+      await this._entryLoader.mergeReadings(
+        pairs.map(({ reading, game }) => ({
+          reading,
+          game: Object.assign(game, rankFieldsOf(reading))
+        }))
+      )
+      if (!this._isCurrentOwner(owner, generation)) return resolved
+      for (const { game } of pairs) {
+        this._untrack(game.gameId!)
+      }
+      resolved = true
+    }
+    return resolved
   }
 
   private _untrack(gameId: number) {

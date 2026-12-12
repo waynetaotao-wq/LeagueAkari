@@ -165,6 +165,7 @@ async function createHarness() {
     (await dataSource.manager.findOneBy(RankLogEntry, { gameId, puuid: 'self' }))!
 
   return {
+    dataSource,
     client,
     remote,
     clock,
@@ -519,6 +520,211 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       expect(await harness.gameRow(509)).toMatchObject({ win: false, lpDelta: -19 })
       expect((await harness.rows()).filter((row) => row.kind === 'game')).toHaveLength(2)
     })
+
+    it.each([true, false])(
+      'never gives the second late change to game three (second win=%s)',
+      async (middleWin) => {
+        const h = await createHarness()
+        await h.controller.sync()
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const results = [true, middleWin, true]
+        const history = results.map((win, i) => {
+          h.clock.now += 30 * MINUTE
+          h.play(h.controller, 520 + i)
+          return game(520 + i, h.clock.now - 1000, { win })
+        })
+        h.remote.isHistoryAvailable = false
+        const second = middleWin
+          ? { wins: 12, losses: 8, leaguePoints: 81 }
+          : { wins: 11, losses: 9, leaguePoints: 40 }
+        for (const changes of [{ wins: 11, leaguePoints: 59 }, second]) {
+          h.clock.now += MINUTE
+          h.remote.snapshots = [rank(changes)]
+          await h.controller.observe()
+        }
+        expect(await h.gameRow(522)).toBeNull()
+        expect(
+          (await h.rows()).filter((row) => row.kind === 'game' && row.gameId === null)
+        ).toHaveLength(2)
+        h.remote.isHistoryAvailable = true
+        h.remote.history = history.toReversed()
+        h.clock.now += MINUTE
+        h.remote.snapshots = [
+          rank({ ...second, wins: second.wins + 1, leaguePoints: second.leaguePoints + 15 })
+        ]
+        await h.controller.sync()
+        await h.controller.sync()
+        expect((await h.rows()).filter((row) => row.kind === 'game')).toHaveLength(3)
+        expect(await h.gameRow(520)).toMatchObject({ lpDelta: 19 })
+        expect(await h.gameRow(521)).toMatchObject({ lpDelta: middleWin ? 22 : -19 })
+        expect(await h.gameRow(522)).toMatchObject({ lpDelta: 15 })
+      }
+    )
+
+    it('does not give a partial last page of three watched games the first change', async () => {
+      const h = await createHarness()
+      await h.controller.sync()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      for (let i = 1; i <= 3; i++) {
+        h.clock.now += 30 * MINUTE
+        h.play(h.controller, 530 + i)
+      }
+      h.remote.history = [game(533, h.clock.now - 1000)]
+      h.clock.now += MINUTE
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 61 })]
+      await h.controller.sync()
+      await h.controller.sync()
+      expect(await h.gameRow(533)).toMatchObject({ lpDelta: null })
+      expect((await h.rows()).find((r) => r.kind === 'game' && r.gameId === null)).toMatchObject({
+        lpDelta: 21
+      })
+      h.remote.history.push(
+        game(532, START + 59 * MINUTE, { remake: true }),
+        game(531, START + 29 * MINUTE)
+      )
+      h.remote.snapshots = [rank({ wins: 12, leaguePoints: 78 })]
+      h.clock.now += MINUTE
+      await h.controller.sync()
+      expect(await h.gameRow(531)).toMatchObject({ lpDelta: 21 })
+      expect(await h.gameRow(532)).toMatchObject({ remake: true, lpDelta: null })
+      expect(await h.gameRow(533)).toMatchObject({ lpDelta: 17 })
+    })
+
+    it('keeps the unresolved candidates across a restart when only the last of three games is visible', async () => {
+      const h = await createHarness()
+      await h.controller.sync()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      for (let i = 0; i < 3; i++) {
+        h.clock.now += 30 * MINUTE
+        h.play(h.controller, 570 + i)
+      }
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 59 })]
+      h.remote.history = [game(572, h.clock.now - 1000)]
+      await h.controller.sync()
+      expect((await h.gameRow(572)).lpDelta).toBeNull()
+      const pending = await h.entryLoader.query({ puuid: 'self', sgpServerId: 'NA1' })
+      expect(pending.some((entry) => 'pendingGames' in entry)).toBe(false)
+      h.controller.dispose()
+      const restarted = h.createController()
+      await restarted.sync()
+      expect((await h.gameRow(572)).lpDelta).toBeNull()
+      h.remote.history.push(
+        game(571, START + 59 * MINUTE, { remake: true }),
+        game(570, START + 29 * MINUTE)
+      )
+      h.remote.snapshots = [rank({ wins: 12, leaguePoints: 80 })]
+      h.clock.now += MINUTE
+      await restarted.sync()
+      expect((await h.gameRow(570)).lpDelta).toBe(19)
+      expect((await h.gameRow(571)).lpDelta).toBeNull()
+      expect((await h.gameRow(572)).lpDelta).toBe(21)
+      const rows = await h.entryLoader.query({ puuid: 'self', sgpServerId: 'NA1' })
+      const summary = summarizeRankLog(rows, { queueType: 'RANKED_SOLO_5x5', now: h.clock.now })
+      expect(summary.total).toMatchObject({ games: 2, wins: 2, lpDelta: 40 })
+    })
+
+    it('recovers a run of same-result changes after restarting with the history service back', async () => {
+      const h = await createHarness()
+      await h.controller.sync()
+      h.remote.isHistoryAvailable = false
+      h.clock.now += 95 * MINUTE
+      for (const wins of [11, 12, 13]) {
+        h.remote.snapshots = [rank({ wins, leaguePoints: 40 + (wins - 10) * (wins - 3) })]
+        h.clock.now += MINUTE
+        await h.controller.observe()
+      }
+      h.remote.isHistoryAvailable = true
+      h.remote.history = [
+        game(543, START + 90 * MINUTE),
+        game(541, START + 30 * MINUTE),
+        game(542, START + 60 * MINUTE)
+      ]
+      const fresh = h.createController()
+      await fresh.sync()
+      await fresh.sync()
+      expect(
+        (await h.rows())
+          .filter((r) => r.kind === 'game')
+          .sort((a, b) => a.occurredAt - b.occurredAt)
+          .map((r) => [r.gameId, r.lpDelta])
+      ).toEqual([
+        [541, 8],
+        [542, 10],
+        [543, 12]
+      ])
+    })
+
+    it('does not mistake three consecutive long games for separate sessions on a partial response', async () => {
+      const h = await createHarness()
+      await h.controller.sync()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      for (let i = 0; i < 3; i++) {
+        h.clock.now += 50 * MINUTE
+        h.play(h.controller, 600 + i)
+      }
+      h.remote.history = [game(602, h.clock.now - 1000, { gameCreation: START + 101 * MINUTE })]
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 60 })]
+      await h.controller.sync()
+      expect(await h.gameRow(602)).toMatchObject({ lpDelta: null })
+    })
+
+    it.each([
+      ['WLL', 'first'],
+      ['LWW', 'first'],
+      ['WLLW', 'last'],
+      ['WRLL', 'partial'],
+      ['LLLW', 'partial'],
+      ['RWWW', 'last'],
+      ['LWWL', 'first'],
+      ['WWWLW', 'events']
+    ])(
+      'attributes late readings in order for %s with history available %s',
+      async (pattern, timing) => {
+        const h = await createHarness()
+        await h.controller.sync()
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const facts = Array.from(pattern, (result, i) => {
+          h.clock.now += (result === 'R' ? 4 : 50) * MINUTE
+          h.play(h.controller, 620 + i)
+          return game(620 + i, h.clock.now - 1000, { win: result === 'W', remake: result === 'R' })
+        })
+        const counted = facts.filter((f) => !f.remake)
+        let wins = 10,
+          losses = 8,
+          leaguePoints = 40
+        const changes = counted.map((f, i) => (f.win ? 7 + i : -7 - i))
+        for (const [i, f] of counted.entries()) {
+          h.clock.now += MINUTE
+          if (f.win) wins++
+          else losses++
+          leaguePoints += changes[i]
+          h.remote.snapshots = [rank({ wins, losses, leaguePoints })]
+          h.remote.history =
+            timing === 'first'
+              ? facts.toReversed()
+              : timing === 'last'
+                ? []
+                : facts.toReversed().slice(0, i + 1)
+          if (timing === 'events') await h.controller.observe()
+          else await h.controller.sync()
+          const rows = await h.rows()
+          for (const row of rows.filter((r) => r.gameId !== null && r.lpDelta !== null)) {
+            expect(row.lpDelta).toBe(changes[counted.findIndex((g) => g.gameId === row.gameId)])
+          }
+        }
+        h.remote.history = facts.toReversed()
+        await h.controller.sync()
+        await h.controller.sync()
+        const rows = (await h.rows()).filter((row) => row.kind === 'game')
+        expect(rows).toHaveLength(facts.length)
+        expect(
+          rows
+            .filter((r) => !r.remake)
+            .sort((a, b) => a.occurredAt - b.occurredAt)
+            .map((r) => r.lpDelta)
+        ).toEqual(changes)
+      }
+    )
 
     it('uses the known results to match two finished games', async () => {
       const harness = await createHarness()
@@ -974,6 +1180,26 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
   })
 
   describe('guards', () => {
+    it('rolls the pending LP reading back if the database rejects the second half of a merge', async () => {
+      const h = await createHarness()
+      await h.controller.sync()
+      h.clock.now += 40 * MINUTE
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 63 })]
+      await h.controller.observe()
+      h.remote.history = [game(880, START + 35 * MINUTE)]
+      await h.dataSource.query(
+        "CREATE TRIGGER fail_merge BEFORE UPDATE ON RankLogEntries WHEN NEW.gameId=880 AND NEW.observedAt IS NOT NULL BEGIN SELECT RAISE(ABORT, 'merge rejected'); END"
+      )
+      await expect(h.controller.sync()).rejects.toThrow('merge rejected')
+      expect((await h.rows()).filter((r) => r.gameId === null && r.kind === 'game')).toMatchObject([
+        { lpDelta: 23 }
+      ])
+      await h.dataSource.query('DROP TRIGGER fail_merge')
+      await h.controller.sync()
+      expect(await h.gameRow(880)).toMatchObject({ lpDelta: 23 })
+      expect(await h.rows()).toHaveLength(2)
+    })
+
     it('does nothing while switched off', async () => {
       const harness = await createHarness()
       harness.settings.setEnabled(false)
@@ -1042,6 +1268,28 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
 
       expect(await harness.rows()).toEqual([])
       expect(await harness.rows('second')).toEqual([])
+    })
+
+    it('does not publish the old account’s sync after a switch during reconciliation', async () => {
+      const h = await createHarness()
+      await h.controller.sync()
+      h.clock.now += 31 * MINUTE
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 61 })]
+      await h.controller.observe()
+      h.remote.history = [game(902, h.clock.now - MINUTE)]
+      h.clock.now += MINUTE
+      const lastSync = h.state.lastSyncedAt
+      const revision = h.state.revision
+      const merge = h.entryLoader.mergeReadings.bind(h.entryLoader)
+      vi.spyOn(h.entryLoader, 'mergeReadings').mockImplementationOnce(async (pairs) => {
+        await merge(pairs)
+        runInAction(() => (h.client.puuid = 'second'))
+      })
+      expect(await h.controller.sync()).toMatchObject({ result: 'failed' })
+      expect(h.state.lastSyncedAt).toBe(lastSync)
+      expect(h.state.revision).toBe(revision)
+      expect(await h.gameRow(902)).toMatchObject({ lpDelta: 21 })
+      expect(await h.rows('second')).toEqual([])
     })
 
     it('keeps every account in its own log', async () => {
@@ -1168,6 +1416,39 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
   })
 
   describe('wiring', () => {
+    it('tracks a game when recording is enabled during play and stops following up once disabled', async () => {
+      const h = await createHarness()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      h.settings.setEnabled(false)
+      h.remote.isHistoryAvailable = false
+      h.controller.watch()
+      runInAction(() => {
+        h.client.phase = 'InProgress'
+        h.client.session = session(1104)
+      })
+      h.settings.setEnabled(true)
+      await h.controller.observe()
+      h.clock.now += 20 * MINUTE
+      runInAction(() => {
+        h.client.phase = 'EndOfGame'
+      })
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 60 })]
+      await h.controller.observe()
+      expect(await h.gameRow(1104)).toMatchObject({ lpDelta: 20 })
+      h.settings.setEnabled(false)
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('ignores a rank read that comes back after automatic recording was disabled', async () => {
+      const h = await createHarness()
+      h.loadSnapshots.mockImplementationOnce(async () => {
+        h.settings.setEnabled(false)
+        return [rank()]
+      })
+      await h.controller.observe()
+      expect(await h.rows()).toEqual([])
+    })
+
     it('syncs when an account is ready and follows the client by itself', async () => {
       const harness = await createHarness()
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })

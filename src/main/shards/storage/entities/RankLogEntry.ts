@@ -93,4 +93,8 @@ export class RankLogEntry {
 
   @Column({ type: 'integer', nullable: true })
   losses: number | null
+
+  /** Main process only. Watched game IDs and end times of an unresolved change. */
+  @Column({ type: 'text', nullable: true })
+  pendingGames: string | null
 }

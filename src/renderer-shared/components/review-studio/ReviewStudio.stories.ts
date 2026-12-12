@@ -849,6 +849,11 @@ const meta = {
       // The champion kits are read from the client one champion at a time.
       const leagueClient = {
         api: {
+          ranked: {
+            getCurrentRankedStats: async () => ({
+              data: { queueMap: { RANKED_SOLO_5x5: { tier: 'GOLD' } } }
+            })
+          },
           gameData: {
             getChampDetails: async (championId: number) => {
               await wait()

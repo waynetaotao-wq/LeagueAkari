@@ -11,6 +11,9 @@ import type { ReviewItemKindResolver } from './match-report'
 import type { ReviewFilter, ReviewMatch, ReviewPosition } from './types'
 
 export interface ReviewIdentity {
+  /** Locally scoped cache keys only. Never sent to the match history endpoints. */
+  ownerPuuid?: string
+  ownerServerId?: string
   puuid: string
   sgpServerId: string
 }
@@ -54,7 +57,7 @@ export interface ReviewLoadProgress {
 
 export interface ReviewLoadFailure {
   gameId: number
-  kind: 'network' | 'unavailable' | 'invalid'
+  kind: 'network' | 'unavailable' | 'invalid' | 'access' | 'rateLimited'
   reason: string
 }
 
@@ -70,6 +73,34 @@ export function isReviewAbort(error: unknown) {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'CanceledError')
 }
 
+/** Request timeout starts when a slot opens, not while a batch is waiting its turn. */
+export const REVIEW_REQUEST_TIMEOUT_MS = 30_000
+
+export async function untilAborted<T>(signal: AbortSignal, task: Promise<T>): Promise<T> {
+  let rejectAbort: () => void = () => {}
+  try {
+    return await Promise.race([
+      task,
+      new Promise<never>((_, reject) => {
+        rejectAbort = () => reject(signal.reason ?? reviewAbortError())
+        if (signal.aborted) rejectAbort()
+        else signal.addEventListener('abort', rejectAbort, { once: true })
+      })
+    ])
+  } finally {
+    signal.removeEventListener('abort', rejectAbort)
+  }
+}
+
+interface ReviewFlight {
+  controller: AbortController
+  readers: number
+  refresh: boolean
+  promise: Promise<ReviewMatchResult>
+}
+type ReviewMatchResult =
+  { ok: true; match: ReviewMatch } | { ok: false; failure: ReviewLoadFailure }
+
 /** One renderer-wide pool, shared by historical scans, single games and all open studios. */
 export class ReviewRequestPool {
   private active = 0
@@ -77,7 +108,7 @@ export class ReviewRequestPool {
 
   constructor(private readonly limit = 3) {}
 
-  private acquire(signal: AbortSignal): Promise<() => void> {
+  private acquire(signal: AbortSignal, priority = false): Promise<() => void> {
     assertReviewNotAborted(signal)
     return new Promise((resolve, reject) => {
       const abort = () => {
@@ -102,26 +133,106 @@ export class ReviewRequestPool {
       }
       if (this.active < this.limit) start()
       else {
-        this.queue.push(start)
+        if (priority) this.queue.unshift(start)
+        else this.queue.push(start)
         signal.addEventListener('abort', abort, { once: true })
       }
     })
   }
 
-  async run<T>(signal: AbortSignal, task: () => Promise<T>): Promise<T> {
-    const release = await this.acquire(signal)
+  async run<T>(
+    signal: AbortSignal,
+    task: (active: AbortSignal) => Promise<T>,
+    priority = false
+  ): Promise<T> {
+    const release = await this.acquire(signal, priority)
+    const deadline = new AbortController()
+    const timer = setTimeout(
+      () => deadline.abort(new DOMException('SGP request timed out', 'TimeoutError')),
+      REVIEW_REQUEST_TIMEOUT_MS
+    )
+    const active = AbortSignal.any([signal, deadline.signal])
     try {
       assertReviewNotAborted(signal)
-      const result = await task()
+      const result = await untilAborted(active, task(active))
       assertReviewNotAborted(signal)
       return result
+    } catch (error) {
+      if (signal.aborted) throw reviewAbortError()
+      if (deadline.signal.aborted) throw deadline.signal.reason
+      throw error
     } finally {
+      clearTimeout(timer)
       release()
     }
   }
 }
 
 export class ReviewMatchCache {
+  private readonly pending = new Map<string, ReviewFlight>()
+
+  /** A batch, a foreground read and auto-archive can all be waiting on the same game. */
+  async read(
+    identity: ReviewIdentity,
+    gameId: number,
+    signal: AbortSignal,
+    refresh: boolean,
+    fetch: (signal: AbortSignal) => Promise<ReviewMatchResult>
+  ): Promise<ReviewMatchResult> {
+    assertReviewNotAborted(signal)
+    const key = this.key(identity, gameId)
+    let flight = this.pending.get(key)
+    if (refresh) this.delete(identity, gameId)
+    if (!flight || flight.controller.signal.aborted || (refresh && !flight.refresh)) {
+      const controller = new AbortController()
+      const current: ReviewFlight = {
+        controller,
+        readers: 0,
+        refresh,
+        promise: fetch(controller.signal)
+          .then((result) => {
+            assertReviewNotAborted(controller.signal)
+            if (this.pending.get(key) !== current) throw reviewAbortError()
+            if (
+              result.ok &&
+              result.match.quality.timelineCoverage === 1 &&
+              result.match.quality.eventCoverage === 'complete' &&
+              result.match.digest?.itemsKnown !== false
+            ) {
+              this.put(identity, gameId, result.match)
+            }
+            return result
+          })
+          .finally(() => {
+            if (this.pending.get(key) === current) this.pending.delete(key)
+          })
+      }
+      this.pending.set(key, current)
+      flight?.controller.abort()
+      flight = current
+    }
+    flight.readers++
+    try {
+      const result = await untilAborted(signal, flight.promise)
+      assertReviewNotAborted(signal)
+      return result
+    } catch (error) {
+      if (signal.aborted) throw reviewAbortError()
+      // A force refresh superseded an older background read. Consumers still waiting
+      // for it can share the newer result instead of archiving the older reply.
+      if (this.pending.get(key) && this.pending.get(key) !== flight)
+        return this.read(identity, gameId, signal, false, fetch)
+      const replacement = this.get(identity, gameId)
+      if (replacement) return { ok: true, match: replacement }
+      return { ok: false, failure: describeReviewFailure(gameId, error) }
+    } finally {
+      if (!--flight.readers && this.pending.get(key) === flight) {
+        this.pending.delete(key)
+        flight.controller.abort()
+      }
+    }
+  }
+
   private readonly entries = new Map<string, { expires: number; match: ReviewMatch }>()
 
   constructor(
@@ -131,7 +242,13 @@ export class ReviewMatchCache {
   ) {}
 
   private key(identity: ReviewIdentity, gameId: number) {
-    return JSON.stringify([identity.sgpServerId, identity.puuid, gameId])
+    return JSON.stringify([
+      identity.ownerServerId ?? identity.sgpServerId,
+      identity.ownerPuuid ?? identity.puuid,
+      identity.sgpServerId,
+      identity.puuid,
+      gameId
+    ])
   }
 
   get(identity: ReviewIdentity, gameId: number) {
@@ -158,7 +275,7 @@ export class ReviewMatchCache {
   }
 }
 
-const sharedPool = new ReviewRequestPool()
+export const sharedReviewPool = new ReviewRequestPool()
 const sharedCache = new ReviewMatchCache()
 
 export function getReviewCandidate(
@@ -205,14 +322,18 @@ export function matchesReviewCandidate(candidate: ReviewCandidate, filter: Revie
 }
 
 export function describeReviewFailure(gameId: number, error: unknown): ReviewLoadFailure {
+  if (error instanceof Error && error.name === 'TimeoutError')
+    return { gameId, kind: 'network', reason: 'SGP 请求超时，请重试' }
   const status = (error as { response?: { status?: number } } | null)?.response?.status
   if (status === 401 || status === 403) {
     return {
       gameId,
-      kind: 'unavailable',
+      kind: 'access',
       reason: '服务器拒绝访问，请检查登录状态或该区战绩访问权限'
     }
   }
+  if (status === 429)
+    return { gameId, kind: 'rateLimited', reason: '战绩服务暂时限制请求，请稍后再试' }
   if (status === 404) {
     return { gameId, kind: 'unavailable', reason: '服务器未提供该场对局或时间线' }
   }
@@ -221,7 +342,7 @@ export function describeReviewFailure(gameId: number, error: unknown): ReviewLoa
 
 export function createReviewDataLoader(
   api: ReviewFetchApi,
-  pool = sharedPool,
+  pool = sharedReviewPool,
   cache = sharedCache
 ) {
   async function scanHistory(
@@ -243,10 +364,10 @@ export function createReviewDataLoader(
       assertReviewNotAborted(signal)
       let page: SgpGameSummaryLol[]
       try {
-        page = await pool.run(signal, () => api.history(identity, start, 100, signal))
+        page = await pool.run(signal, (active) => api.history(identity, start, 100, active))
         if (!Array.isArray(page)) throw new Error('Invalid history response')
       } catch (error) {
-        if (isReviewAbort(error) || signal.aborted) throw reviewAbortError()
+        if (signal.aborted) throw reviewAbortError()
         failure = describeReviewFailure(0, error)
         break
       }
@@ -281,60 +402,95 @@ export function createReviewDataLoader(
     gameId: number,
     signal: AbortSignal,
     summary?: SgpGameSummaryLol,
-    refresh = false
-  ) {
+    refresh = false,
+    foreground = false,
+    knownEligible = false,
+    providedDetails?: SgpGameDetailsLol
+  ): Promise<ReviewMatchResult> {
     assertReviewNotAborted(signal)
-    if (refresh) cache.delete(identity, gameId)
+    if (!Number.isSafeInteger(gameId) || gameId <= 0 || !identity.puuid || !identity.sgpServerId)
+      return { ok: false, failure: { gameId, kind: 'invalid', reason: '对局或玩家标识无效' } }
+    if (!refresh && summary) {
+      const failure = validate(summary)
+      if (failure) return failure
+    }
     const cached = refresh ? null : cache.get(identity, gameId)
-    if (cached) return { ok: true as const, match: cached }
-    try {
-      const actualSummary =
-        (!refresh && summary) ||
-        (await pool.run(signal, () => api.summary(identity, gameId, signal)))
-      if (actualSummary?.json?.gameId !== gameId) {
+    if (cached) return { ok: true, match: cached }
+
+    function validate(value: SgpGameSummaryLol) {
+      if (value?.json?.gameId !== gameId)
         return {
           ok: false as const,
           failure: { gameId, kind: 'invalid' as const, reason: '服务器返回了不匹配的对局编号' }
         }
-      }
-      const eligibility = getReviewSummaryEligibility(actualSummary, identity.puuid)
-      if (!eligibility.ok) {
+      const eligibility = getReviewSummaryEligibility(value, identity.puuid)
+      if (!eligibility.ok)
         return {
           ok: false as const,
           failure: { gameId, kind: 'invalid' as const, reason: eligibility.reason }
         }
-      }
-      const details = await pool.run(signal, () => api.details(identity, gameId, signal))
-      if (details?.json?.gameId !== gameId) {
-        return {
-          ok: false as const,
-          failure: { gameId, kind: 'invalid' as const, reason: '服务器返回了不匹配的时间线编号' }
-        }
-      }
-      const parsed = parseReviewMatch(
-        actualSummary,
-        details,
-        identity.puuid,
-        identity.sgpServerId,
-        { coreItem: api.coreItem, itemKind: api.itemKind }
-      )
-      assertReviewNotAborted(signal)
-      if (!parsed.ok)
-        return {
-          ok: false as const,
-          failure: { gameId, kind: 'invalid' as const, reason: parsed.reason }
-        }
-      if (
-        parsed.match.quality.timelineCoverage === 1 &&
-        parsed.match.quality.eventCoverage === 'complete'
-      ) {
-        cache.put(identity, gameId, parsed.match)
-      }
-      return parsed
-    } catch (error) {
-      if (isReviewAbort(error) || signal.aborted) throw reviewAbortError()
-      return { ok: false as const, failure: describeReviewFailure(gameId, error) }
+      return null
     }
+
+    return cache.read(identity, gameId, signal, refresh, async (shared) => {
+      const paired = new AbortController()
+      const bounded = AbortSignal.any([shared, paired.signal])
+      const timeline = () =>
+        pool.run(bounded, (active) => api.details(identity, gameId, active), foreground)
+      try {
+        const known = refresh && summary && !validate(summary)
+        const fresh = refresh || !summary
+        // Parallel only when we already know this is an eligible game. Validate the fresh
+        // summary again before accepting either response.
+        const summaryRequest = fresh
+          ? pool.run(bounded, (active) => api.summary(identity, gameId, active), foreground)
+          : null
+        const ahead =
+          fresh && (known || knownEligible)
+            ? timeline().then(
+                (details) => ({ details }),
+                (error) => ({ error })
+              )
+            : null
+        const actualSummary = summaryRequest ? await summaryRequest : summary!
+        if (fresh) {
+          const failure = validate(actualSummary)
+          if (failure) return failure
+        }
+        const parse = (details: SgpGameDetailsLol) =>
+          parseReviewMatch(actualSummary, details, identity.puuid, identity.sgpServerId, {
+            coreItem: api.coreItem,
+            itemKind: api.itemKind
+          })
+        if (!fresh && providedDetails?.json?.gameId === gameId) {
+          const card = parse(providedDetails)
+          if (
+            card.ok &&
+            card.match.quality.timelineCoverage === 1 &&
+            card.match.quality.eventCoverage === 'complete'
+          )
+            return card
+        }
+        const earlier = ahead ? await ahead : null
+        if (earlier && 'error' in earlier) throw earlier.error
+        const details = earlier ? earlier.details : await timeline()
+        if (details?.json?.gameId !== gameId)
+          return {
+            ok: false,
+            failure: { gameId, kind: 'invalid', reason: '服务器返回了不匹配的时间线编号' }
+          }
+        const parsed = parse(details)
+        assertReviewNotAborted(shared)
+        return parsed.ok
+          ? parsed
+          : { ok: false, failure: { gameId, kind: 'invalid', reason: parsed.reason } }
+      } catch (error) {
+        if (shared.aborted) throw reviewAbortError()
+        return { ok: false, failure: describeReviewFailure(gameId, error) }
+      } finally {
+        paired.abort()
+      }
+    })
   }
 
   return { scanHistory, loadMatch }

@@ -1,10 +1,18 @@
 <template>
   <div class="baseline-view">
-    <NText v-if="!baseline" depth="3" class="text-xs">{{
+    <NText v-if="!baseline || !groups.length" depth="3" class="text-xs">{{
       t('baseline.none', { count: REVIEW_BASELINE_MIN_GAMES })
     }}</NText>
     <template v-else>
-      <div class="baseline-hint">{{ scopeText }} {{ t('baseline.hint') }}</div>
+      <div class="baseline-hint">
+        {{ scopeText }}
+        {{
+          t('baseline.hint', {
+            verdict: REVIEW_BASELINE_VERDICT_GAMES,
+            extreme: REVIEW_BASELINE_EXTREME_GAMES
+          })
+        }}
+      </div>
       <div v-for="group in groups" :key="group.id" class="baseline-group">
         <NText strong class="text-xs">{{ t(`baseline.groups.${group.id}`) }}</NText>
         <div class="baseline-table" role="table" :aria-label="t(`baseline.groups.${group.id}`)">
@@ -16,7 +24,12 @@
             <span role="columnheader">{{ t('baseline.columns.verdict') }}</span>
           </div>
           <div v-for="row in group.rows" :key="row.key" class="baseline-row" role="row">
-            <span role="cell">{{ t(`baseline.metrics.${row.key}`) }}</span>
+            <span role="cell"
+              >{{ t(`baseline.metrics.${row.key}`) }}
+              <span class="baseline-muted sample">{{
+                t('baseline.samples', { games: row.samples })
+              }}</span></span
+            >
             <strong role="cell">{{ format(row, row.value) }}</strong>
             <span role="cell">{{ format(row, row.median) }}</span>
             <span role="cell" class="baseline-muted"
@@ -43,12 +56,14 @@ import { computed } from 'vue'
 
 import {
   REVIEW_BASELINE_MIN_GAMES,
+  REVIEW_BASELINE_VERDICT_GAMES,
+  REVIEW_BASELINE_EXTREME_GAMES,
   type ReviewBaselineRow,
   compareToReviewBaseline,
   selectReviewBaseline
 } from './baseline'
 import type { ReviewDigestMetricKey } from './match-digest'
-import { REVIEW_POSITION_LABELS, reviewClock, reviewSigned } from './review-display'
+import { reviewClock, reviewSigned } from './review-display'
 import type { ReviewMatch } from './types'
 
 /** 界面上只列最常用的一部分指标；AI 教练拿到的是全部。 */
@@ -106,7 +121,7 @@ const scopeText = computed(() => {
   const { meta } = props.model
   return t(`baseline.scope.${value.scope}`, {
     champion: resources.champions.name(meta.championId),
-    position: REVIEW_POSITION_LABELS[meta.position],
+    position: t(`role.${meta.position}`),
     opponent:
       meta.opponentChampionId === null ? '' : resources.champions.name(meta.opponentChampionId),
     games: value.games,
@@ -134,6 +149,7 @@ function format(row: ReviewBaselineRow, value: number) {
   }
 }
 function verdictKey(row: ReviewBaselineRow) {
+  if (row.verdict === 'limited') return 'limited'
   if (row.band === 'typical') return 'typical'
   // 没有好坏之分的时间类指标说「偏晚 / 偏早」，比「偏高 / 偏低」好懂。
   if (row.verdict === 'neutral' && row.unit === 'time')
@@ -172,6 +188,7 @@ function tone(row: ReviewBaselineRow) {
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  container-type: inline-size;
 }
 .baseline-hint {
   font-size: 12px;
@@ -180,6 +197,10 @@ function tone(row: ReviewBaselineRow) {
 }
 .baseline-muted {
   opacity: 0.6;
+}
+.sample {
+  white-space: nowrap;
+  font-size: 11px;
 }
 .baseline-group {
   display: flex;
@@ -224,9 +245,9 @@ function tone(row: ReviewBaselineRow) {
   font-size: 11px;
   opacity: 0.65;
 }
-@media (max-width: 720px) {
+@container (max-width: 600px) {
   .baseline-row {
-    grid-template-columns: minmax(110px, 1.4fr) minmax(52px, 0.7fr) minmax(52px, 0.7fr) 8.5em;
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.76fr) minmax(0, 0.76fr) minmax(0, 1.1fr);
     gap: 6px;
     padding: 7px 8px;
   }

@@ -520,7 +520,7 @@ describe('buildReviewCoachContext', () => {
     expect(text).toContain('不要凭空假设')
   })
 
-  it('compares the game with the player baseline and marks what stands out', () => {
+  it('gives numbers without judging how well the player did from a small baseline', () => {
     const match = richGame()
     const others = [1, 2, 3, 4, 5, 6].map((index) => {
       const other = richGame({ gameId: 5000 + index, win: index % 2 === 0 })
@@ -535,18 +535,21 @@ describe('buildReviewCoachContext', () => {
     const section = text.split('## ').find((part) => part.startsWith('与本人平时的对比'))!
 
     expect(section).toContain('同英雄同位置（劫 中单）的另外 6 局，其中 3 胜')
+    expect(section).toContain('样本少的项目')
+    expect(section).not.toMatch(/最突出的项目|比平时好|比平时差|略[高低]于平时/)
     expect(section).toContain(
-      '- 死亡：本局 1，平时中位数 7.5（中间一半的对局在 6.3 到 8.8 之间，6 局） → 比平时好。'
+      '- 死亡：本局 1，平时中位数 7.5（中间一半的对局在 6.3 到 8.8 之间，6 局）'
     )
     expect(section).toContain(
-      '- 每分钟补刀：本局 7.9，平时中位数 6.3（中间一半的对局在 6.2 到 6.5 之间，6 局） → 比平时好。'
+      '- 每分钟补刀：本局 7.9，平时中位数 6.3（中间一半的对局在 6.2 到 6.5 之间，6 局）'
     )
     // A time of this game is a clock; the usual times are not moments of this game.
     expect(section).toContain(
       '- 第一件成装时间：本局 10:10，平时中位数 11 分 54 秒（中间一半的对局在 11 分 49 秒 到 11 分 59 秒 之间，6 局）'
     )
-    // What is close to the usual is counted, not listed.
-    expect(section).toMatch(/其余 \d+ 项落在平时中间一半的范围里，不逐个列出。/)
+    // No metric has enough samples to be characterized as typical.
+    expect(section).toMatch(/样本少的项目共 \d+ 项/)
+    expect(section).not.toContain('项落在平时中间一半的范围里')
     expect(section).not.toContain('与平时相近的项目')
     expect(section).not.toContain('到 2 级相对对位的先后')
     // The fight numbers follow the fight rule, which is said where they are read.
@@ -555,8 +558,8 @@ describe('buildReviewCoachContext', () => {
 
   it('separates what stands out from what merely leans away from the usual', () => {
     const match = richGame()
-    const others = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((index) => {
-      const other = richGame({ gameId: 6000 + index })
+    const others = Array.from({ length: 20 }, (_, i) => (i % 10) + 1).map((index, i) => {
+      const other = richGame({ gameId: 6000 + i })
       // 本局 190 刀出头：补刀高于大多数对局但不是最高的一档；阵亡数低于全部对局。
       other.digest!.metrics.cs = index <= 8 ? 150 + index : 230 + index
       other.digest!.metrics.deaths = 5 + index
@@ -567,12 +570,12 @@ describe('buildReviewCoachContext', () => {
       .find((part) => part.startsWith('与本人平时的对比'))!
 
     expect(section).toContain(
-      '最突出的项目（比这些对局里至少九成都高，或都低；按偏离幅度从大到小）：'
+      '最突出的项目（每项至少 20 局，严格高于或低于超过九成样本，按偏离幅度排序）：'
     )
     expect(section).toMatch(/- 死亡：本局 1，.* → 比平时好。/)
     expect(section).not.toMatch(/- 补刀：/)
     expect(section).toMatch(/略高于平时的项目：.*补刀 198（平时 155\.5）/)
-    expect(section).toContain('样本只有 10 局，单独一项偏离可能只是偶然')
+    expect(section).toContain('样本只有 20 局，单独一项偏离可能只是偶然')
   })
 
   it('spells out only the most unusual numbers and lists the rest briefly', () => {
@@ -581,7 +584,7 @@ describe('buildReviewCoachContext', () => {
       (key) => typeof match.digest!.metrics[key] === 'number'
     )
     // 让本局的每个数字都高于平时的全部对局，幅度各不相同。
-    const others = [1, 2, 3, 4, 5, 6].map((index) => {
+    const others = Array.from({ length: 20 }, (_, i) => i + 1).map((index) => {
       const other = richGame({ gameId: 7000 + index })
       keys.forEach((key, order) => {
         other.digest!.metrics[key] = match.digest!.metrics[key]! - (order + 2) * 10 - index
@@ -1368,12 +1371,20 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
   it('says plainly when there are no statistics and no history', () => {
     const { text } = buildLoadout()
 
-    expect(sectionOf(text, '同段位统计')).toContain('不要引用使用率和胜率，也不要自己估一个')
+    expect(sectionOf(text, '排位参考统计')).toContain('不要引用使用率和胜率，也不要自己估一个')
     expect(sectionOf(text, '本人以往的带法')).toContain('看不出以往带什么')
   })
 
+  it('labels exact ranks and never calls all-rank statistics the player’s own rank', () => {
+    const self = buildLoadout({ statistics: { ...statistics, tier: 'gold', region: 'na' } })
+    expect(self.text).toContain('口径：北美、黄金的排位')
+    const other = buildLoadout({ statistics: { ...statistics, tier: 'all', region: 'global' } })
+    expect(other.text).toContain('全球、全部段位')
+    expect(other.text).not.toContain('同段位统计')
+  })
+
   it('lists the common setups with their samples and marks what the player took', () => {
-    const lines = sectionOf(buildLoadout({ statistics }).text, '同段位统计').split('\n')
+    const lines = sectionOf(buildLoadout({ statistics }).text, '排位参考统计').split('\n')
 
     expect(lines[0]).toContain('只是相关，不是因果')
     expect(lines[1]).toBe('口径：韩国、翡翠及以上的排位，版本 16.17（就是这一局的版本）。')
@@ -1397,7 +1408,8 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
       '单件装备（出过它的对局，不分第几件出）：中娅沙漏——胜率 52%（3000 局）。',
       // No rune rows for this opponent, so nothing is said about how they would be counted.
       '只看对 阿狸 的对局（样本小得多，胜率的波动很大）：',
-      '召唤师技能：闪现+传送——使用率 30%，胜率 55%（120 局）。'
+      '召唤师技能：闪现+传送——使用率 30%，胜率 55%（120 局）。',
+      '只用这一段列出的带法讨论对位使用率和胜率。缺项不得用英雄通用统计代替。'
     ])
     expect(lines[2]).toContain('不到 30 局的带法不列')
   })
@@ -1435,7 +1447,7 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
         ]
       }
     }
-    const block = sectionOf(buildLoadout({ statistics: grouped }).text, '同段位统计')
+    const block = sectionOf(buildLoadout({ statistics: grouped }).text, '排位参考统计')
       .split('只看对 阿狸 的对局')[1]
       .split('\n')
 
@@ -1484,7 +1496,7 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
         ]
       }
     }
-    const block = sectionOf(buildLoadout({ statistics: grouped }).text, '同段位统计')
+    const block = sectionOf(buildLoadout({ statistics: grouped }).text, '排位参考统计')
       .split('只看对 阿狸 的对局')[1]
       .split('\n')
 
@@ -1507,10 +1519,10 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
       matchup: null,
       versus: null
     }
-    const section = sectionOf(buildLoadout({ statistics: offRole }).text, '同段位统计')
+    const section = sectionOf(buildLoadout({ statistics: offRole }).text, '排位参考统计')
 
     expect(section).toContain(
-      '劫 中单：来源没有给这个位置的总体胜率和样本数（它只给这个英雄常打的位置列），下面各表是这个位置的，样本比常打的位置小得多。对 阿狸 的对局来源没有单独列出。'
+      '劫 中单：来源没有给这个位置的总体胜率和样本数（它只给这个英雄常打的位置列），下面各表是这个位置的，样本比常打的位置小得多。对 阿狸 的对局没有足够的可核对样本。'
     )
     expect(section).not.toContain('未知')
   })
@@ -1520,10 +1532,10 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
       ...statistics,
       general: { ...statistics.general, runePages: statistics.general.runePages.slice(1) }
     }
-    const section = sectionOf(buildLoadout({ statistics: others }).text, '同段位统计')
+    const section = sectionOf(buildLoadout({ statistics: others }).text, '排位参考统计')
 
     expect(section).toContain('上面列出的符文页里，没有哪一套和本人这局的六颗完全相同。')
-    expect(sectionOf(buildLoadout({ statistics }).text, '同段位统计')).not.toContain(
+    expect(sectionOf(buildLoadout({ statistics }).text, '排位参考统计')).not.toContain(
       '没有哪一套和本人这局的六颗完全相同'
     )
   })
@@ -1534,7 +1546,7 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
     )
 
     expect(sectionOf(text, '出装与回城')).toContain('0:05 开局购买：多兰之刃、物品3340')
-    expect(sectionOf(text, '同段位统计')).toContain(
+    expect(sectionOf(text, '排位参考统计')).toContain(
       '出门装：多兰之刃——使用率 67%，胜率 50%（8000 局） ← 本人这局。'
     )
   })
@@ -1543,13 +1555,13 @@ describe('buildReviewCoachContext: what others and the player usually take', () 
     const { text } = buildLoadout({
       statistics: { ...statistics, patch: '16.23', samePatch: false, matchup: null, versus: null }
     })
-    const section = sectionOf(text, '同段位统计')
+    const section = sectionOf(text, '排位参考统计')
 
+    expect(section).toContain('版本 16.23（与本局 16.17 不同，只作跨版本参考）')
+    expect(section).toContain('对 阿狸 的对局没有足够的可核对样本。')
     expect(section).toContain(
-      '版本 16.23（这一局是 16.17，来源已经没有那个版本的统计，用的是它现有的最新版本）'
+      '只看对 阿狸 的对局：未取得可靠的单独构筑统计。不得把英雄通用带法当作这个对位的带法。'
     )
-    expect(section).toContain('对 阿狸 的对局来源没有单独列出。')
-    expect(section).toContain('只看对 阿狸 的对局：来源的样本不够，没有单独的统计。')
   })
 
   it('describes the common items that neither laner bought', () => {

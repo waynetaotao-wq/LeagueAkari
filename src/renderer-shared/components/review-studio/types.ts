@@ -589,6 +589,8 @@ export interface ReviewReport {
  * game cannot prove it; nothing is filled in with zero.
  */
 export interface ReviewDigest {
+  /** False if some purchases could not be classified. Missing on older archives. */
+  itemsKnown?: boolean
   metrics: Record<string, number | null>
   /** First three completed items with purchase times. */
   coreItems: Array<{ timestamp: number; itemId: number }>

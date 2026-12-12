@@ -729,6 +729,13 @@ const REGION: Record<string, string> = {
 }
 const TIER: Record<string, string> = {
   all: '全部段位',
+  iron: '黑铁',
+  bronze: '青铜',
+  silver: '白银',
+  gold: '黄金',
+  platinum: '铂金',
+  emerald: '翡翠',
+  diamond: '钻石',
   bronze_plat: '青铜到铂金',
   ibsg: '黄金及以下',
   gold_plus: '黄金及以上',
@@ -886,12 +893,20 @@ export function statisticsLines(
 
   const overall = statistics.champion
   const scope = describeReviewStatisticsScope(statistics)
+  const reference = statistics.rankSource
+    ? {
+        solo: '参考当前单双排位',
+        flex: '参考当前灵活排位',
+        previous: '参考上赛季结束段位',
+        all: '未确认段位，采用全部段位'
+      }[statistics.rankSource]
+    : null
   return [
     `口径：${scope.region}、${scope.tier}的排位，版本 ${scope.patch}${
       statistics.samePatch
         ? '（就是这一局的版本）'
-        : `（这一局是 ${meta.patch}，来源已经没有那个版本的统计，用的是它现有的最新版本）`
-    }。`,
+        : `（与本局 ${meta.patch} 不同，只作跨版本参考）`
+    }。${reference ? `${reference}，不能据此推断本局当时的段位。` : ''}`,
     `读法：使用率和局数是来源给的，符文、技能、出装各按有记录的对局算，分母不完全相同，不要拿不同类别的局数互相除。每一类只列最常见的几项，不到 ${REVIEW_STATISTICS_MIN_GAMES} 局的带法不列，没列出来的不等于没人带。「前三件成装」只统计出满三件的对局，「单件装备」里越靠后才出的装备，胜率越偏高：能出到那一步的多半是打得久、打得顺的局。所以这两类的胜率不要和英雄的总体胜率比，只在同一类里互相比。`,
     // 来源只给英雄常打的那几个位置列总体数字；打的是别的位置时，下面各表仍然是这个位置的。
     `${
@@ -904,7 +919,7 @@ export function statisticsLines(
       opponentName
         ? statistics.matchup
           ? `对 ${opponentName}：胜率 ${percentFine(statistics.matchup.wins / statistics.matchup.games)}（${statistics.matchup.games} 局）。`
-          : `对 ${opponentName} 的对局来源没有单独列出。`
+          : `对 ${opponentName} 的对局没有足够的可核对样本。`
         : ''
     }`,
     ...table(statistics.general),
@@ -915,10 +930,13 @@ export function statisticsLines(
               ? '。这一份里符文按「基石加副系」合计：一行是同一个基石、同一个副系的全部带法，不是某一页'
               : ''
           }）：`,
-          ...table(statistics.versus)
+          ...table(statistics.versus),
+          '只用这一段列出的带法讨论对位使用率和胜率。缺项不得用英雄通用统计代替。'
         ]
       : opponentName
-        ? [`只看对 ${opponentName} 的对局：来源的样本不够，没有单独的统计。`]
+        ? [
+            `只看对 ${opponentName} 的对局：未取得可靠的单独构筑统计。不得把英雄通用带法当作这个对位的带法。`
+          ]
         : [])
   ]
 }

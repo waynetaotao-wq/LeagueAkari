@@ -367,6 +367,14 @@ describe('readRankLogGame', () => {
 
   it.each([
     ['another queue', summary({ queueId: 430 })],
+    ['a broken queue', summary({ queueId: 'constructor' })],
+    ['invalid duration', summary({ gameDuration: Infinity })],
+    ['invalid start', summary({ gameCreation: Infinity })],
+    ['unknown champion', summary({}, { championId: 0 })],
+    [
+      'conflicting identities',
+      summary({ participants: [participant({ win: true }), participant({ win: false })] })
+    ],
     ['another map', summary({ mapId: 12 })],
     ['a broken id', summary({ gameId: 0 })],
     ['no creation time', summary({ gameCreation: 0 })],

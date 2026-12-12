@@ -2,6 +2,7 @@ import { useOngoingGameProvider } from '@renderer-shared/providers/ongoing-game'
 import { useInstance } from '@renderer-shared/shards'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
+import { opggPopulation } from '@renderer-shared/utils/opgg-population'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import {
@@ -26,7 +27,6 @@ import {
   rankPicks,
   readPlayerHistory
 } from './model'
-import { draftPopulation } from './population'
 
 export type DraftHistoryStatus = 'loading' | 'error' | 'ready' | 'empty' | 'pending' | 'waiting'
 
@@ -76,7 +76,7 @@ export function useDraftAdvisor() {
     const current = context.value
     const ownRank = game.selfPuuid ? game.rankedStats[game.selfPuuid] : undefined
     if (!current || !(ownRank || rankWaited.value)) return null
-    return draftPopulation(leagueClient.auth, ownRank, current.queueId)
+    return opggPopulation(leagueClient.auth, ownRank, current.queueId)
   })
   // Anonymous drafts read only the local player's own history; nobody else is identified.
   const historyPlayers = computed(() =>

@@ -35,6 +35,9 @@
 </template>
 
 <script setup lang="ts">
+import type { SgpGameSummaryLol, SgpGameDetailsLol } from '@shared/types/sgp/match-history'
+import { stageReviewCard } from './review-card'
+import { useSgpStore } from '@renderer-shared/shards/sgp/store'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { NButton, NCard, NTag } from 'naive-ui'
 import { computed } from 'vue'
@@ -47,16 +50,37 @@ const props = defineProps<{
   gameId?: number
   championId?: number
   compact?: boolean
+  summary?: SgpGameSummaryLol
+  details?: SgpGameDetailsLol
 }>()
 const { open, opening, error } = useOpenReviewStudio()
 /** 上分日志只对登录账号本人出现。 */
 const leagueClient = useLeagueClientStore()
-const isSelf = computed(() => !!props.puuid && props.puuid === leagueClient.summoner.me?.puuid)
-const openTarget = () =>
-  open({
+const sgpStore = useSgpStore()
+const isSelf = computed(
+  () =>
+    !!props.puuid &&
+    props.puuid === leagueClient.summoner.me?.puuid &&
+    props.sgpServerId === sgpStore.availability.sgpServerId
+)
+function openTarget() {
+  if (props.summary && props.gameId)
+    stageReviewCard(
+      {
+        ownerPuuid: leagueClient.summoner.me?.puuid,
+        ownerServerId: sgpStore.availability.sgpServerId,
+        puuid: props.puuid,
+        sgpServerId: props.sgpServerId
+      },
+      props.gameId,
+      props.summary,
+      props.details
+    )
+  return open({
     puuid: props.puuid,
     sgpServerId: props.sgpServerId,
     gameId: props.gameId,
     championId: props.championId
   })
+}
 </script>

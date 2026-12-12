@@ -156,6 +156,19 @@ describe('selectReviewBaseline', () => {
     expect(baseline!.metrics.deaths.values).toEqual(Array(REVIEW_BASELINE_MIN_GAMES).fill(5))
   })
 
+  it('does not use later matches or missing dates to describe past form', () => {
+    const match = target()
+    const older = many(5)
+    const newer = many(7, { gameCreation: match.meta.gameCreation + 3600_000 })
+    const undated = many(6, { gameCreation: 0 })
+    expect(selectReviewBaseline(match, [...older, ...newer, ...undated])).toMatchObject({
+      games: 5
+    })
+    expect(
+      selectReviewBaseline({ ...match, meta: { ...match.meta, gameCreation: 0 } }, older)
+    ).toBeNull()
+  })
+
   it('counts a game once even when it is listed twice', () => {
     const games = many(REVIEW_BASELINE_MIN_GAMES)
     expect(selectReviewBaseline(target(), [...games, ...games])).toMatchObject({
@@ -181,7 +194,7 @@ describe('selectReviewBaseline', () => {
 
   it('still uses the champion when the lane opponent is unknown', () => {
     expect(
-      selectReviewBaseline(game({ deaths: 3 }, { opponentChampionId: null }), many(6))
+      selectReviewBaseline(game({ deaths: 3 }, { gameId: 9000, opponentChampionId: null }), many(6))
     ).toMatchObject({ scope: 'champion' })
   })
 })
@@ -192,6 +205,21 @@ describe('compareToReviewBaseline', () => {
       values.map((value) => game({ [key]: value })),
       'champion'
     )!
+
+  it('uses the number of observations for each metric, not the size of the archive', () => {
+    const base = buildReviewBaseline(
+      Array.from({ length: 20 }, (_, i) => game({ deaths: 4, firstCoreAt: i < 5 ? 620000 : null })),
+      'champion'
+    )!
+    const rows = compareToReviewBaseline(digest({ deaths: 10, firstCoreAt: 980000 }), base)
+    expect(rows.find((r) => r.key === 'deaths')).toMatchObject({ extreme: true, verdict: 'worse' })
+    expect(rows.find((r) => r.key === 'firstCoreAt')).toMatchObject({
+      samples: 5,
+      extreme: false,
+      verdict: 'limited',
+      median: 620000
+    })
+  })
 
   it('places a value against the middle half of the baseline games', () => {
     const baseline = baselineOf('deaths', [2, 3, 4, 5, 6, 7, 8, 9])
@@ -207,17 +235,22 @@ describe('compareToReviewBaseline', () => {
       q3: 7.25,
       samples: 8,
       band: 'typical',
-      verdict: 'typical',
+      verdict: 'limited',
       percentile: 0.4375
     })
     expect(row(5).extreme).toBe(false)
-    // 死得比平时少是好事，多是坏事。
-    expect(row(1)).toMatchObject({ band: 'below', verdict: 'better', percentile: 0, extreme: true })
+    // Eight observations still support the range but not a value judgement.
+    expect(row(1)).toMatchObject({
+      band: 'below',
+      verdict: 'limited',
+      percentile: 0,
+      extreme: false
+    })
     expect(row(10)).toMatchObject({
       band: 'above',
-      verdict: 'worse',
+      verdict: 'limited',
       percentile: 1,
-      extreme: true
+      extreme: false
     })
   })
 
@@ -233,9 +266,11 @@ describe('compareToReviewBaseline', () => {
 
     // 20 局里排在第 17 位：在中间一半之外，但还不到九成。
     expect(row(17)).toMatchObject({ band: 'above', extreme: false, percentile: 0.825 })
-    expect(row(19)).toMatchObject({ band: 'above', extreme: true, percentile: 0.925 })
+    expect(row(19)).toMatchObject({ band: 'above', extreme: false, percentile: 0.925 })
+    expect(row(20)).toMatchObject({ band: 'above', verdict: 'worse', extreme: true })
     expect(row(3)).toMatchObject({ band: 'below', extreme: false, percentile: 0.125 })
-    expect(row(2)).toMatchObject({ band: 'below', extreme: true, percentile: 0.075 })
+    expect(row(2)).toMatchObject({ band: 'below', extreme: false, percentile: 0.075 })
+    expect(row(1)).toMatchObject({ band: 'below', verdict: 'better', extreme: true })
     expect(row(10)).toMatchObject({ band: 'typical', extreme: false })
   })
 
@@ -246,9 +281,9 @@ describe('compareToReviewBaseline', () => {
         (item) => item.key === 'deaths'
       )!
 
-    // 与五局里最高和最低的那一局打平：两头各有恰好一成的对局在它之外。
-    expect(row(5)).toMatchObject({ band: 'above', percentile: 0.9, extreme: true })
-    expect(row(1)).toMatchObject({ band: 'below', percentile: 0.1, extreme: true })
+    // A tie at the end of a tiny sample is not evidence of a strong deviation.
+    expect(row(5)).toMatchObject({ band: 'above', percentile: 0.9, extreme: false })
+    expect(row(1)).toMatchObject({ band: 'below', percentile: 0.1, extreme: false })
   })
 
   it('does not call a value extreme when most baseline games share it', () => {
@@ -260,15 +295,20 @@ describe('compareToReviewBaseline', () => {
   })
 
   it('reads a higher-is-better metric the other way round', () => {
-    const baseline = baselineOf('csPerMinute', [6, 6.5, 7, 7.5, 8])
+    const baseline = baselineOf('csPerMinute', [6, 6.5, 7, 7.5, 8, 6, 6.5, 7, 7.5, 8])
     const rows = (value: number) =>
       compareToReviewBaseline(digest({ csPerMinute: value }), baseline)
-    expect(rows(9)[0]).toMatchObject({ band: 'above', verdict: 'better', unit: 'rate' })
+    expect(rows(9)[0]).toMatchObject({
+      band: 'above',
+      verdict: 'better',
+      unit: 'rate',
+      extreme: false
+    })
     expect(rows(5)[0]).toMatchObject({ band: 'below', verdict: 'worse' })
   })
 
   it('stays neutral for metrics without a direction', () => {
-    const baseline = baselineOf('damageTaken', [10, 20, 30, 40, 50])
+    const baseline = baselineOf('damageTaken', [10, 20, 30, 40, 50, 10, 20, 30, 40, 50])
     expect(compareToReviewBaseline(digest({ damageTaken: 90 }), baseline)[0]).toMatchObject({
       band: 'above',
       verdict: 'neutral'

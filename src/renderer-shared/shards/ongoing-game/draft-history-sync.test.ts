@@ -7,6 +7,45 @@ import { useOngoingGameStore } from './store'
 import { OngoingGameStoreEventHandlers } from './store-event-handlers'
 
 describe('draft history window synchronization', () => {
+  it('keeps regular cards, their cache and the latest clear in sync while opening another window', async () => {
+    setActivePinia(createPinia())
+    const store = useOngoingGameStore()
+    const callbacks = new Map<string, (...args: any[]) => void>()
+    const handlers = new OngoingGameStoreEventHandlers({
+      ipc: {
+        onEvent: (_ns: string, name: string, fn: (...args: any[]) => void) =>
+          callbacks.set(name, fn)
+      }
+    } as any)
+    handlers.register()
+    const stale = { source: 'sgp' as const, params: { tag: 'q_440' }, data: [] }
+    const latest = {
+      source: 'sgp',
+      params: { tag: 'q_710' },
+      data: [{ gameId: 12, source: 'sgp' }]
+    }
+    callbacks.get('match-history-loaded')!('old', latest)
+    callbacks.get('clear')!()
+    callbacks.get('match-history-loaded')!('a', latest)
+    callbacks.get('match-history-loaded')!('b', stale)
+    callbacks.get('match-history-removed')!('b')
+    callbacks.get('additional-game-loaded')!(15, { gameId: 15, source: 'sgp' })
+    await handlers.loadInitialData({
+      matchHistory: { a: stale, b: stale },
+      summoner: {},
+      gameDetails: {},
+      rankedStats: {},
+      additionalGames: { 4: { gameId: 4, source: 'sgp' } },
+      championMastery: {},
+      savedInfo: {},
+      draftMatchHistory: {}
+    })
+    expect(store.matchHistory).toEqual({ a: latest })
+    expect(Object.keys(store.cachedGames)).toEqual(['12', '15'])
+    callbacks.get('match-history-removed')!('a')
+    expect(store.matchHistory).toEqual({})
+  })
+
   it.each(['loaded', 'removed', 'clear'] as const)(
     'preserves a %s event that arrives while the initial snapshot is in flight',
     async (event) => {

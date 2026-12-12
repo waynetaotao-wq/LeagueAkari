@@ -257,6 +257,7 @@ export function digestReviewMatch(match: ReviewMatch): ReviewDigest | null {
 
   return {
     metrics,
+    itemsKnown: catalogueKnown,
     coreItems: catalogueKnown ? core.slice(0, 3).map((item) => ({ ...item })) : [],
     bootsItemId: catalogueKnown ? (report.build.boots?.itemId ?? null) : null,
     keystone: own.runes?.perks[0] ?? null,

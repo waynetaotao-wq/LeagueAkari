@@ -162,6 +162,43 @@ describe('runReviewAutoArchive', () => {
     expect(api.details).not.toHaveBeenCalled()
   })
 
+  it.each([401, 403, 429])(
+    'stops on a server-wide %s without blacklisting any game',
+    async (status) => {
+      const { run, api, archivedIds } = setup([1, 2, 3])
+      const skipped = new Set<number>()
+      const failures = new Map<number, number>()
+      api.details.mockRejectedValueOnce({ response: { status } })
+      await expect(run({ skipped, failures })).resolves.toMatchObject({
+        archived: 0,
+        failed: 1,
+        blocked: true
+      })
+      expect(api.details).toHaveBeenCalledTimes(1)
+      expect(skipped.size + failures.size).toBe(0)
+      await run({ skipped, failures })
+      expect(await archivedIds()).toEqual([3, 2, 1])
+    }
+  )
+
+  it('repairs an archived unknown catalogue and does not download the corrected result again', async () => {
+    const { games, api, run, storage } = setup([1])
+    const fixture = games.get(1)!
+    const parsed = parseReviewMatch(
+      fixture.summary,
+      fixture.details,
+      identity.puuid,
+      identity.sgpServerId
+    )
+    if (!parsed.ok || !parsed.match.digest) throw new Error('missing digest')
+    parsed.match.digest.itemsKnown = false
+    await writeReviewArchive(storage, scope, [parsed.match])
+    await run()
+    await run()
+    expect(api.details).toHaveBeenCalledTimes(1)
+    expect((await readReviewArchive(storage, scope))[0].match.digest?.itemsKnown).not.toBe(false)
+  })
+
   it('stops on a network failure, keeps what it has and tries the game again later', async () => {
     const { run, api, archivedIds } = setup([1, 2, 3])
     api.details.mockImplementationOnce(

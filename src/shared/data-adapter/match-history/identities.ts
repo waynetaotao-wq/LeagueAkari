@@ -7,6 +7,7 @@ export type MatchParticipantIdentity = {
   profileIconId: number
   participantId: number
   teamId: number // raw
+  playerSubteamId: number // Arena squad, independent of the red/blue side
 }
 
 export function toIdentities(summary: LcuOrSgpGameSummary): MatchParticipantIdentity[] {
@@ -17,15 +18,12 @@ export function toIdentities(summary: LcuOrSgpGameSummary): MatchParticipantIden
       tagLine: participant.riotIdTagline,
       profileIconId: participant.profileIcon,
       participantId: participant.participantId,
-      teamId: participant.teamId
+      teamId: participant.teamId,
+      playerSubteamId: participant.playerSubteamId
     }))
   }
 
-  const teamIdMap = new Map<number, number>()
-
-  summary.data.participants.forEach((participant) => {
-    teamIdMap.set(participant.participantId, participant.teamId)
-  })
+  const players = new Map(summary.data.participants.map((player) => [player.participantId, player]))
 
   return summary.data.participantIdentities.map((identity) => ({
     puuid: identity.player.puuid,
@@ -33,6 +31,7 @@ export function toIdentities(summary: LcuOrSgpGameSummary): MatchParticipantIden
     tagLine: identity.player.tagLine,
     profileIconId: identity.player.profileIcon,
     participantId: identity.participantId,
-    teamId: teamIdMap.get(identity.participantId) ?? 0
+    teamId: players.get(identity.participantId)?.teamId ?? 0,
+    playerSubteamId: players.get(identity.participantId)?.stats?.playerSubteamId ?? 0
   }))
 }

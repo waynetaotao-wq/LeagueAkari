@@ -249,6 +249,48 @@ describe('summarizeRankLog', () => {
     expect(summary.days).toMatchObject([{ tally: { games: 1, wins: 1 }, net: 21 }])
   })
 
+  it('counts each known result once while a whole run of changes is waiting for history', () => {
+    const changes = [true, false, true].map((win, i) =>
+      entry({
+        occurredAt: NOON + (101 + i) * MINUTE,
+        win,
+        lpDelta: win ? 20 : -18,
+        ...reading([1460, 1442, 1462][i], (101 + i) * MINUTE)
+      })
+    )
+    const entries = [
+      played(0, true),
+      played(30 * MINUTE, false),
+      played(60 * MINUTE, true),
+      ...changes
+    ]
+    const summary = summarize(entries.toReversed())
+    expect(summary.total).toMatchObject({ games: 3, wins: 2, losses: 1 })
+    expect(summary.points).toHaveLength(3)
+    expect(summary.days[0].net).toBe(22)
+    expect(
+      summarize([...entries, entry({ occurredAt: NOON + 104 * MINUTE, win: true, lpDelta: 21 })])
+        .total.games
+    ).toBe(4)
+  })
+
+  it.each(['gap', 'baseline'] as const)(
+    'keeps a new win after a %s even if an older win had no change',
+    (kind) => {
+      const summary = summarize([
+        played(-30 * MINUTE, true),
+        entry({ kind, ...reading(1440, 0) }),
+        entry({
+          occurredAt: NOON + 2 * MINUTE,
+          win: true,
+          lpDelta: 20,
+          ...reading(1460, 2 * MINUTE)
+        })
+      ])
+      expect(summary.total.games).toBe(2)
+    }
+  )
+
   it('keeps counting a change without a game when the game before it has its own change or another result', () => {
     const change = (at: number, win: boolean) => entry({ occurredAt: NOON + at, win, lpDelta: 20 })
 
@@ -263,6 +305,23 @@ describe('summarizeRankLog', () => {
     expect(
       summarize([played(0, true), change(HOUR, true), change(2 * HOUR, true)]).total
     ).toMatchObject({ games: 2, wins: 2 })
+  })
+
+  it('keeps a late reading in its original run when the following game is already paired', () => {
+    const delayed = entry({
+      occurredAt: NOON + 70 * MINUTE,
+      win: true,
+      lpDelta: 20,
+      ...reading(1460, 70 * MINUTE)
+    })
+    const later = played(60 * MINUTE, false, { lpDelta: -18, ...reading(1442, 71 * MINUTE) })
+    const result = summarize([later, delayed, played(0, true)])
+    expect(result.total).toMatchObject({ games: 2, wins: 1, losses: 1 })
+    expect(result.streak).toEqual({ win: false, length: 1 })
+    expect(result.days[0].net).toBe(2)
+    expect(
+      summarize([played(0, true), later, { ...delayed, ...reading(1462, 72 * MINUTE) }]).total.games
+    ).toBe(3)
   })
 
   it('reports the last session only while it may still be running', () => {

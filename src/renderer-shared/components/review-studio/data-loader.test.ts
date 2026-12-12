@@ -7,12 +7,14 @@ import { describe, expect, it, vi } from 'vitest'
 
 import {
   type ReviewFetchApi,
+  type ReviewIdentity,
   ReviewMatchCache,
   ReviewRequestPool,
   createReviewDataLoader,
   getReviewCandidate,
   matchesReviewCandidate
 } from './data-loader'
+import { stageReviewCard, takeReviewCard } from './review-card'
 import { filterReviewMatches } from './statistics'
 
 const identity = { puuid: 'player-3', sgpServerId: 'TENCENT_HN1' }
@@ -141,6 +143,154 @@ describe('review data loading', () => {
     expect(source.summary).toHaveBeenCalledTimes(2)
     expect(next.ok && next.match.meta.patch).toBe('16.19')
   })
+  it('shares the same game while readers are independent and cancels when the last leaves', async () => {
+    const source = api()
+    const delayed = deferred<SgpGameDetailsLol>()
+    const read = vi.fn(
+      async (_: ReviewIdentity, _id: number, _signal: AbortSignal) => delayed.promise
+    )
+    source.details = read
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const first = new AbortController(),
+      next = new AbortController()
+    const one = loader.loadMatch(identity, 1, first.signal, summary())
+    const two = loader.loadMatch(identity, 1, next.signal, summary())
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(read).toHaveBeenCalledTimes(1)
+    const cancelled = expect(one).rejects.toMatchObject({ name: 'AbortError' })
+    first.abort()
+    expect(read.mock.calls[0][2].aborted).toBe(false)
+    delayed.resolve(details())
+    await cancelled
+    expect((await two).ok).toBe(true)
+  })
+
+  it('keeps the same target isolated across a change of logged-in account', async () => {
+    const source = api()
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const signal = new AbortController().signal
+    const other = { ...identity, ownerPuuid: 'other' }
+    await loader.loadMatch(identity, 1, signal, summary())
+    await loader.loadMatch(other, 1, signal, summary())
+    expect(source.details).toHaveBeenCalledTimes(2)
+  })
+
+  it('supersedes a shared background read with the explicit refresh', async () => {
+    const source = api()
+    const old = deferred<SgpGameDetailsLol>()
+    source.details = vi
+      .fn()
+      .mockImplementationOnce(() => old.promise)
+      .mockResolvedValue(details())
+    source.summary = vi.fn().mockResolvedValue(summary(1, 103))
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const signal = new AbortController().signal
+    const background = loader.loadMatch(identity, 1, signal, summary())
+    await vi.waitFor(() => expect(source.details).toHaveBeenCalledTimes(1))
+    const refresh = loader.loadMatch(identity, 1, signal, summary(), true, true)
+    const both = await Promise.all([background, refresh])
+    old.resolve(details())
+    expect(both.map((result) => result.ok && result.match.meta.championId)).toEqual([103, 103])
+    expect(source.details).toHaveBeenCalledTimes(2)
+    expect(source.summary).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses a verified card once, never reusing the card for another account or region', async () => {
+    const game = { ...identity, ownerPuuid: 'me', ownerServerId: 'TENCENT_HN1' }
+    const source = api()
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const signal = new AbortController().signal
+    stageReviewCard(game, 1, summary(), details())
+    expect(takeReviewCard({ ...game, ownerPuuid: 'other' }, 1)).toBeUndefined()
+    expect(takeReviewCard({ ...game, sgpServerId: 'TENCENT_HN2' }, 1)).toBeUndefined()
+    const card = takeReviewCard(game, 1)!
+    expect(takeReviewCard(game, 1)).toBeUndefined()
+    const result = await loader.loadMatch(
+      game,
+      1,
+      signal,
+      card.summary,
+      false,
+      true,
+      false,
+      card.details
+    )
+    expect(result.ok).toBe(true)
+    expect(source.details).not.toHaveBeenCalled()
+    expect(source.summary).not.toHaveBeenCalled()
+  })
+
+  it('falls back to the server if a card timeline cannot be verified', async () => {
+    const source = api()
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const result = await loader.loadMatch(
+      identity,
+      1,
+      new AbortController().signal,
+      summary(),
+      false,
+      true,
+      false,
+      details(2)
+    )
+    expect(result.ok).toBe(true)
+    expect(source.details).toHaveBeenCalledTimes(1)
+    expect(source.summary).not.toHaveBeenCalled()
+  })
+
+  it('starts fresh summary and timeline together for a previously eligible game', async () => {
+    const source = api()
+    const delayed = deferred<SgpGameSummaryLol>()
+    source.summary = vi.fn(() => delayed.promise)
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const pending = loader.loadMatch(identity, 1, new AbortController().signal, summary(), true)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(source.summary).toHaveBeenCalledTimes(1)
+    expect(source.details).toHaveBeenCalledTimes(1)
+    delayed.resolve(summary())
+    expect((await pending).ok).toBe(true)
+  })
+
+  it('frees a stalled request slot and ignores the late response on timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      const source = api()
+      const delayed = deferred<SgpGameDetailsLol>()
+      source.details = vi
+        .fn()
+        .mockImplementationOnce(() => delayed.promise)
+        .mockResolvedValueOnce(details(2))
+        .mockResolvedValueOnce(details())
+      const loader = createReviewDataLoader(
+        source,
+        new ReviewRequestPool(1),
+        new ReviewMatchCache()
+      )
+      const results: number[] = []
+      const controller = new AbortController()
+      const first = loader.loadMatch(identity, 1, controller.signal, summary()).then((result) => {
+        results.push(1)
+        return result
+      })
+      const second = loader.loadMatch(identity, 2, controller.signal, summary(2)).then((result) => {
+        results.push(2)
+        return result
+      })
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(results).toEqual([1, 2])
+      expect(await first).toMatchObject({ ok: false, failure: { kind: 'network' } })
+      expect((await second).ok).toBe(true)
+      delayed.resolve(details())
+      await vi.advanceTimersByTimeAsync(1)
+      await loader.loadMatch(identity, 1, controller.signal, summary())
+      expect(source.details).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('limits all callers to three active requests and removes cancelled queued work', async () => {
     const pool = new ReviewRequestPool(3)
     const gates = [deferred<number>(), deferred<number>(), deferred<number>()]

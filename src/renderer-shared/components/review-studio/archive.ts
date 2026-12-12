@@ -283,6 +283,7 @@ function parseDigest(value: unknown): ReviewDigest | null {
   }
   return {
     metrics,
+    ...(typeof digest.itemsKnown === 'boolean' ? { itemsKnown: digest.itemsKnown } : {}),
     coreItems,
     bootsItemId: digest.bootsItemId,
     keystone: digest.keystone,
@@ -391,15 +392,73 @@ export function toReviewArchiveRecord(match: ReviewMatch, now = Date.now()): Rev
   return { match: compact, savedAt: now }
 }
 
+function sameReviewGame(a: ReviewMatch, b: ReviewMatch) {
+  const { meta } = a
+  return (
+    meta.puuid === b.meta.puuid &&
+    meta.gameId === b.meta.gameId &&
+    meta.sgpServerId === b.meta.sgpServerId &&
+    meta.championId === b.meta.championId &&
+    meta.queueId === b.meta.queueId &&
+    meta.gameCreation === b.meta.gameCreation &&
+    meta.participantId === b.meta.participantId
+  )
+}
+
+/** An unreadable catalogue must not erase verified purchases of the same player/game.
+ * A complete re-read, including a genuine no-item game, always wins. */
+export function retainReviewItems(match: ReviewMatch, previous?: ReviewMatch): ReviewMatch {
+  const { digest, early } = match
+  if (!previous || digest?.itemsKnown !== false || !sameReviewGame(match, previous)) return match
+  const prior = previous.digest
+  const saved = previous.early
+  const keepCore =
+    early && early.firstCoreItemId === null && saved && saved.firstCoreItemId !== null
+  if (!prior?.coreItems.length && !prior?.bootsItemId && !keepCore) return match
+  const metrics = { ...digest.metrics }
+  if (prior)
+    for (const key of ['firstCoreAt', 'secondCoreAt', 'thirdCoreAt', 'bootsAt'])
+      metrics[key] = prior.metrics[key] ?? null
+  return {
+    ...match,
+    digest: {
+      ...digest,
+      metrics,
+      coreItems: prior?.coreItems ?? [],
+      bootsItemId: prior?.bootsItemId ?? null,
+      itemsKnown: prior?.itemsKnown === true
+    },
+    early: keepCore
+      ? { ...early, firstCoreItemAt: saved.firstCoreItemAt, firstCoreItemId: saved.firstCoreItemId }
+      : early
+  }
+}
+
 export function mergeReviewArchive(
   existing: ReviewArchiveRecord[],
   incoming: ReviewArchiveRecord[]
 ): ReviewArchiveRecord[] {
   const records = new Map<string, ReviewArchiveRecord>()
   for (const record of [...existing, ...incoming]) {
-    const key = JSON.stringify([record.match.meta.sgpServerId, record.match.meta.gameId])
+    const key = JSON.stringify([
+      record.match.meta.sgpServerId,
+      record.match.meta.puuid,
+      record.match.meta.gameId
+    ])
     const previous = records.get(key)
-    if (!previous || previous.savedAt <= record.savedAt) records.set(key, record)
+    if (!previous || previous.savedAt <= record.savedAt) {
+      if (
+        previous &&
+        sameReviewGame(record.match, previous.match) &&
+        previous.match.quality.timelineCoverage === 1 &&
+        previous.match.quality.eventCoverage === 'complete' &&
+        (record.match.quality.timelineCoverage < 1 ||
+          record.match.quality.eventCoverage !== 'complete')
+      )
+        continue
+      const match = retainReviewItems(record.match, previous?.match)
+      records.set(key, match === record.match ? record : { ...record, match })
+    }
   }
   return [...records.values()]
     .sort((a, b) => b.match.meta.gameCreation - a.match.meta.gameCreation || b.savedAt - a.savedAt)
@@ -414,6 +473,13 @@ export async function readReviewArchive(
   storage: ReviewStorageAdapter,
   scope: ReviewArchiveScope
 ): Promise<ReviewArchiveRecord[]> {
+  const captured = { ...scope }
+  const pending = queues.get(storage)?.get(`archive:${reviewScopeKey(captured)}`)
+  if (pending) await pending
+  return readStoredArchive(storage, captured)
+}
+
+async function readStoredArchive(storage: ReviewStorageAdapter, scope: ReviewArchiveScope) {
   const value = object(
     await storage.get(REVIEW_STORAGE_NAMESPACE, `archive:${reviewScopeKey(scope)}`)
   )
@@ -453,7 +519,7 @@ export function writeReviewArchive(
   }
   const previous = storageQueues.get(key) ?? Promise.resolve()
   const result = previous.then(async () => {
-    const existing = await readReviewArchive(storage, capturedScope)
+    const existing = await readStoredArchive(storage, capturedScope)
     const records = mergeReviewArchive(existing, incoming)
     await storage.set(REVIEW_STORAGE_NAMESPACE, key, { version: 1, records })
     return records

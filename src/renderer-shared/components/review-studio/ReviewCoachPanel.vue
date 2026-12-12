@@ -60,6 +60,7 @@
               }}
             </li>
             <li>{{ statisticsText }}</li>
+            <li v-if="matchupBuildText">{{ matchupBuildText }}</li>
             <li>
               {{
                 history
@@ -341,12 +342,38 @@ const statisticsText = computed(() => {
   if (!loaded)
     return t(statisticsLoading.value ? 'coach.start.statisticsLoading' : 'coach.start.noStatistics')
   // 地区和段位的中文叫法只在中文界面用；其它语言照原样显示来源的写法。
-  return t(
-    'coach.start.statistics',
-    i18next.language?.toLowerCase().startsWith('zh')
-      ? describeReviewStatisticsScope(loaded)
-      : { region: loaded.region, tier: loaded.tier, patch: loaded.patch ?? '?' }
-  )
+  const scope = i18next.language?.toLowerCase().startsWith('zh')
+    ? describeReviewStatisticsScope(loaded)
+    : {
+        region: loaded.region,
+        tier: loaded.tier.replaceAll('_plus', '+'),
+        patch: loaded.patch ?? '?'
+      }
+  return [
+    t('coach.start.statistics', scope),
+    loaded.rankSource && loaded.rankSource !== 'all'
+      ? t(`coach.start.rankSource.${loaded.rankSource}`)
+      : null,
+    !loaded.samePatch ? t('coach.start.otherPatch', { patch: props.model.meta.patch }) : null
+  ]
+    .filter(Boolean)
+    .join(' · ')
+})
+
+const matchupBuildText = computed(() => {
+  const loaded = statistics.value
+  if (!loaded || !props.model.meta.opponentChampionId) return ''
+  const versus = loaded.versus
+  if (!versus)
+    return t(
+      Object.values(loaded.general).some((rows) => rows.length)
+        ? 'coach.start.generalBuild'
+        : 'coach.start.noBuild'
+    )
+  const labels = Object.entries(versus)
+    .filter(([, rows]) => rows.length)
+    .map(([key]) => t(`coach.start.buildSection.${key}`))
+  return t('coach.start.matchupBuild', { sections: labels.join(t('coach.start.listSeparator')) })
 })
 
 const showSetup = ref(false)

@@ -4,7 +4,7 @@ import {
   type RankLogQueueType,
   normalizeRankLogLimit
 } from '@shared/shards/rank-log'
-import { type FindOptionsWhere, IsNull, LessThanOrEqual, Not } from 'typeorm'
+import { type FindOptionsWhere, In, IsNull, LessThanOrEqual, Not } from 'typeorm'
 
 import type { StorageMain } from '../storage'
 import { RankLogEntry } from '../storage/entities/RankLogEntry'
@@ -33,7 +33,9 @@ export class RankLogEntryLoader {
       order: { occurredAt: 'DESC', id: 'DESC' },
       take: normalizeRankLogLimit(query.limit)
     })
-    return entries.map(({ puuid: _puuid, sgpServerId: _sgpServerId, ...entry }) => entry)
+    return entries.map(
+      ({ puuid: _puuid, sgpServerId: _sgpServerId, pendingGames: _pendingGames, ...entry }) => entry
+    )
   }
 
   /** The most recent row that carries a rank reading for this queue. */
@@ -73,6 +75,10 @@ export class RankLogEntryLoader {
     return this._manager.findOne(RankLogEntry, { where: { ...owner, gameId } })
   }
 
+  findGames(owner: RankLogOwner, ids: number[]) {
+    return this._manager.find(RankLogEntry, { where: { ...owner, gameId: In(ids) } })
+  }
+
   /** History games that no rank change has been attached to yet. */
   findUnattributedGames(owner: RankLogOwner, queueType: RankLogQueueType) {
     return this._manager.find(RankLogEntry, {
@@ -101,7 +107,20 @@ export class RankLogEntryLoader {
     return this._manager.save(entry)
   }
 
-  remove(entry: RankLogEntry) {
-    return this._manager.remove(entry)
+  /** Losing the reading or recording it twice is worse than leaving it unresolved. */
+  mergeReadings(pairs: { reading: RankLogEntry; game: RankLogEntry }[]) {
+    return this._manager.transaction(async (manager) => {
+      for (const { reading, game } of pairs) {
+        await manager.save(game)
+        await manager.delete(RankLogEntry, reading.id)
+      }
+    })
+  }
+
+  detachReading(game: RankLogEntry, reading: RankLogEntry) {
+    return this._manager.transaction(async (manager) => {
+      await manager.save(game)
+      await manager.save(reading)
+    })
   }
 }

@@ -1,4 +1,5 @@
 import type { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
+import type { OpggBracket, OpggPopulation } from '@renderer-shared/utils/opgg-population'
 import type {
   ChampionDataDetails,
   ChampionDataOverview,
@@ -7,7 +8,6 @@ import type {
 
 import type { DraftMeta, LaneChampion } from './blind-model'
 import { DRAFT_ROLES, type DraftRole, type MatchupSample } from './model'
-import type { DraftBracket, DraftPopulation } from './population'
 
 type DataSource = Pick<ChampionDataRenderer, 'loadPatches' | 'loadDetails' | 'loadOverview'>
 export interface DraftMatchups {
@@ -15,7 +15,7 @@ export interface DraftMatchups {
   /** The patch before it, when thin tables of the newest patch were filled in from it. */
   pooledPatch: string | null
   /** The rank range the tables were read for (always worldwide). */
-  bracket: DraftBracket | null
+  bracket: OpggBracket | null
   samples: Record<number, MatchupSample[]>
   failed: number[]
 }
@@ -23,7 +23,7 @@ export interface DraftMatchups {
 const QUERY = { source: 'opgg', mode: 'ranked' } satisfies ChampionDataQuery
 /**
  * [lolps] Matchup tables are read worldwide: a single pair of champions needs hundreds of games
- * to mean anything, and one server alone seldom has them. See population.ts.
+ * to mean anything, and one server alone seldom has them. See opgg-population.
  */
 const MATCHUP_REGION = 'global'
 /**
@@ -136,7 +136,7 @@ export function poolMatchupSamples(
 export function readDraftMeta(
   data: ChampionDataOverview,
   patch: string,
-  population: Pick<DraftPopulation, 'region' | 'tier'> = { region: 'global', tier: 'all' }
+  population: Pick<OpggPopulation, 'region' | 'tier'> = { region: 'global', tier: 'all' }
 ): DraftMeta | null {
   if (
     data.metadata.source !== 'opgg' ||
@@ -298,7 +298,7 @@ export class DraftMatchupLoader {
    */
   async loadMeta(
     signal: AbortSignal,
-    population: Pick<DraftPopulation, 'region' | 'tier'> = { region: 'global', tier: 'all' }
+    population: Pick<OpggPopulation, 'region' | 'tier'> = { region: 'global', tier: 'all' }
   ): Promise<DraftMeta | null> {
     signal.throwIfAborted()
     const { boundedSignal, wait, done } = this._bounded(signal)
@@ -353,7 +353,7 @@ export class DraftMatchupLoader {
     championIds: number[],
     signal: AbortSignal,
     onProgress?: (result: DraftMatchups) => void,
-    bracket: DraftBracket = 'emerald_plus'
+    bracket: OpggBracket = 'emerald_plus'
   ): Promise<DraftMatchups> {
     signal.throwIfAborted()
     const { boundedSignal, wait, done } = this._bounded(signal)

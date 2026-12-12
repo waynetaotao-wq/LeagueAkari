@@ -141,6 +141,13 @@ describe('selectReviewStatisticsPatch', () => {
     })
   })
 
+  it('finds the latest usable patch even if the server lists the previous one first', () => {
+    expect(selectReviewStatisticsPatch(['16.9', '16.23', '16.11'], '16.1')).toEqual({
+      patch: '16.23',
+      samePatch: false
+    })
+  })
+
   it('falls back to the newest patch and says that it is another one', () => {
     expect(selectReviewStatisticsPatch(['16.23', '16.22'], '16.15')).toEqual({
       patch: '16.23',
@@ -252,14 +259,41 @@ describe('readReviewChampionStatistics', () => {
 
   it.each([
     ['another champion', details({ championId: 103 })],
+    [
+      'another champion in the summary',
+      details({ summary: { ...details().summary, championId: 103 } })
+    ],
+    ['another game mode', details({ metadata: { ...details().metadata, mode: 'aram' } })],
     ['another position', details({ summary: { ...details().summary, position: 'top' } })],
     ['another source', details({ metadata: { ...details().metadata, source: 'lolps' } })]
   ])('refuses an answer about %s', (_, answer) => {
     expect(readReviewChampionStatistics(answer, expected)).toBeNull()
   })
 
+  it('does not show a matchup that exceeds the role sample or is contradicted by duplicate rows', () => {
+    const base = details()
+    base.sections.matchups!.push({
+      championId: 103,
+      relationship: 'unknown',
+      performance: performance(408, 200)
+    })
+    expect(readReviewChampionStatistics(base, expected)!.matchup).toBeNull()
+    base.sections.matchups = [
+      { championId: 103, relationship: 'unknown', performance: performance(12200, 6100) }
+    ]
+    expect(readReviewChampionStatistics(base, expected)!.matchup).toBeNull()
+  })
+
   it('does not count a row with impossible numbers', () => {
     const odd = details()
+    Object.assign(odd.summary.performance, { games: -1, pickRate: -0.75, winRate: 1.5 })
+    expect(readReviewChampionStatistics(odd, expected)!.champion).toEqual({
+      games: null,
+      pickRate: null,
+      winRate: null
+    })
+    odd.sections.matchups![0].performance = performance(5, 4)
+    expect(readReviewChampionStatistics(odd, expected)!.matchup).toBeNull()
     odd.sections.summonerSpells = [
       { spellIds: [4, 14], performance: performance(100, 140, 0.5) },
       { spellIds: [4, 12], performance: performance(100, 40, 1.5) }
@@ -293,7 +327,7 @@ describe('readReviewMatchupStatistics', () => {
           stat_mod_ids: [5008, 5008, 5001],
           play: 90,
           win: 50,
-          pick_rate: 0.22
+          pick_rate: 0.225
         }
       ],
       skill_masteries: [],
@@ -321,7 +355,7 @@ describe('readReviewMatchupStatistics', () => {
           shards: [5008, 5008, 5001],
           games: 90,
           wins: 50,
-          pickRate: 0.22
+          pickRate: 0.225
         }
       ],
       spells: [{ ids: [4, 12], games: 120, wins: 66, pickRate: 0.3 }],
@@ -330,6 +364,45 @@ describe('readReviewMatchupStatistics', () => {
       core: [{ ids: [6692, 3142, 3814], games: 40, wins: 22, pickRate: 0.1 }],
       late: []
     })
+  })
+
+  it.each([
+    [
+      'one setup has more games than the matchup',
+      [{ ids: [4, 14], play: 1012, win: 511, pick_rate: 0.9476 }]
+    ],
+    [
+      'two exclusive choices exceed the wins',
+      [
+        { ids: [4, 12], play: 240, win: 150, pick_rate: 0.46 },
+        { ids: [4, 14], play: 250, win: 140, pick_rate: 0.45 }
+      ]
+    ],
+    [
+      'two exclusive choices exceed the losses',
+      [
+        { ids: [4, 12], play: 270, win: 110, pick_rate: 0.49 },
+        { ids: [4, 14], play: 250, win: 110, pick_rate: 0.45 }
+      ]
+    ]
+  ] as const)('rejects a different matchup population when %s', (_, spells) => {
+    const answer = result({ meta: { play: 568, win: 283 } })
+    answer.overlay!.summoner_spells = spells
+    const stats = readReviewMatchupStatistics(answer, pair)!
+    expect(stats.spells).toEqual([])
+    expect(stats.runePages[0].games).toBe(90)
+    expect(stats.starting[0].games).toBe(200)
+  })
+
+  it('ignores a larger build population but preserves a rounded pick rate', () => {
+    const answer = result({ meta: { play: 568, win: 283 } })
+    answer.overlay!.core_items = [
+      { ids: [6692, 3142, 3814], play: 151, win: 78, pick_rate: 0.1793 }
+    ]
+    answer.overlay!.boots = [{ ids: [3158], play: 101, win: 45, pick_rate: 0.1778 }]
+    const stats = readReviewMatchupStatistics(answer, pair)!
+    expect(stats.core).toEqual([])
+    expect(stats.boots[0].games).toBe(101)
   })
 
   it('leaves out setups with too few games to say anything about', () => {
@@ -384,9 +457,9 @@ describe('readReviewMatchupStatistics', () => {
     Object.assign(many.overlay!, {
       last_items: Array.from({ length: 20 }, (_, index) => ({
         ids: [3000 + index],
-        play: 400 - index,
-        win: 200,
-        pick_rate: 0.1
+        play: 180 - index,
+        win: 88,
+        pick_rate: (180 - index) / 400
       }))
     })
     expect(readReviewMatchupStatistics(many, pair)!.late).toHaveLength(
@@ -402,6 +475,8 @@ describe('readReviewMatchupStatistics', () => {
       result({ targetVerified: false, overlay: null })
     ],
     ['there is no overlay', result({ overlay: null })],
+    ['the matchup sample is unknown', result({ meta: null })],
+    ['the matchup has too few games', result({ meta: { play: 29, win: 12 } })],
     ['it is about another opponent', result({ opponentChampionId: 75 })],
     ['it is about another champion', result({ myChampionId: 91 })],
     ['every table is empty', result({ overlay: { runes: [], summoner_spells: 'broken' } })],
@@ -452,7 +527,7 @@ describe('summarizeReviewLoadoutHistory', () => {
         gameId: nextId++,
         sgpServerId: 'TEST',
         puuid: values.puuid ?? 'player-8',
-        gameCreation: 0,
+        gameCreation: 1_790_000_000_000 - nextId * 3600_000,
         gameDuration: values.duration ?? 1500,
         queueId: 420,
         patch: '16.23',
@@ -473,6 +548,15 @@ describe('summarizeReviewLoadoutHistory', () => {
       digest: values.digest === false ? null : digest
     }
   }
+
+  it('never presents later and undated games as previous rune or item choices', () => {
+    const target = game(),
+      later = game(),
+      missing = game()
+    later.meta.gameCreation = target.meta.gameCreation + 3600_000
+    missing.meta.gameCreation = 0
+    expect(summarizeReviewLoadoutHistory(target, [later, missing])).toBeNull()
+  })
 
   it('counts how each setup went on the same champion in the same role', () => {
     const target = game()
@@ -607,8 +691,9 @@ describe('summarizeReviewLoadoutHistory', () => {
   })
 
   it('counts a game once even when the archive lists it twice', () => {
+    const target = game()
     const other = game({ win: true })
-    expect(summarizeReviewLoadoutHistory(game(), [other, other])!.champion.games).toBe(1)
+    expect(summarizeReviewLoadoutHistory(target, [other, other])!.champion.games).toBe(1)
   })
 
   it('skips what a game does not record instead of counting it as a setup', () => {

@@ -18,7 +18,6 @@ import { createDefaultOngoingGamePanelPlayerCardTagSettings } from '@shared/shar
 import type { SavedInfo } from '@shared/shards/saved-player'
 import type { RankedStats } from '@shared/types/league-client/ranked'
 import type { SummonerInfo } from '@shared/types/league-client/summoner'
-import { removeSubsets } from '@shared/utils/team-up-calc'
 import {
   computedStruct,
   makeAutoObservable,
@@ -43,6 +42,7 @@ import {
   getLiveTeamParticipantGroups,
   getLiveTeams
 } from './computed-state'
+import { uniquePlayerSides } from './context'
 
 export class OngoingGameSettings implements OngoingGameSettingsData {
   enabled: boolean = true
@@ -306,38 +306,50 @@ export class OngoingGameState {
   }
 
   get mergedPremadeTeamMap() {
-    const teamIdentifierMap: Record<string, string> = {}
-    for (const [teamIdentifier, puuids] of Object.entries(this.teams)) {
-      for (const puuid of puuids) {
-        teamIdentifierMap[puuid] = teamIdentifier
+    const sideByPlayer = uniquePlayerSides(this.teams)
+    const result: Record<string, number> = {}
+    const confirmed = new Map<string, Set<string>>()
+    for (const [id, members] of Object.entries(this.teamParticipantGroups)) {
+      if (!/^\d+$/.test(id) || Number(id) <= 0) continue
+      for (const member of members) {
+        if (!sideByPlayer.has(member)) continue
+        const groups = confirmed.get(member) ?? new Set<string>()
+        groups.add(id)
+        confirmed.set(member, groups)
       }
     }
-
-    let assignedTeamIndex = 0
-    const premadeTeamMap: Record<string, number> = {}
-    const participationGroups = Object.values(this.teamParticipantGroups)
-    const inferredGroups = this.inferredPremadeTeams
-
-    const simplified = removeSubsets(
-      [...participationGroups, ...inferredGroups].filter((team) => team.length > 1),
-      (team) => team
-    )
-
-    for (const puuids of simplified) {
-      if (puuids.some((puuid) => teamIdentifierMap[puuid] !== teamIdentifierMap[puuids[0]])) {
-        continue
-      }
-
-      const index = ++assignedTeamIndex
-      for (const puuid of puuids) {
-        premadeTeamMap[puuid] = index
-      }
+    // Client groups take precedence, even over a larger historical group. A
+    // player with contradictory live data cannot identify either party.
+    let index = 0
+    const assign = (players: string[]) => {
+      const ids = [...new Set(players)]
+      if (
+        ids.length < 2 ||
+        ids.some(
+          (id) =>
+            !sideByPlayer.has(id) ||
+            sideByPlayer.get(id) !== sideByPlayer.get(ids[0]) ||
+            Object.hasOwn(result, id)
+        )
+      )
+        return
+      index++
+      for (const id of ids) result[id] = index
     }
-
-    return premadeTeamMap
+    for (const [id, members] of Object.entries(this.teamParticipantGroups)) {
+      assign(
+        members.filter(
+          (member) => confirmed.get(member)?.size === 1 && confirmed.get(member)?.has(id)
+        )
+      )
+    }
+    for (const members of this.inferredPremadeTeams) {
+      assign(members.filter((member) => !confirmed.has(member)))
+    }
+    return result
   }
 
-  get apiShouldUse() {
+  get apiShouldUse(): 'sgp' | 'lcu' {
     if (
       this._appCommon.settings.preferredLolSource === 'sgp' &&
       this._sgpMain.state.availability.serversSupported.matchHistory

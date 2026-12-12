@@ -1,3 +1,9 @@
+import {
+  getOnlySgpGame,
+  readLcuGameFixture,
+  wrapLcuGame,
+  wrapSgpSummary
+} from '@shared/data-adapter/analysis/player/test-utils/fixtures'
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
 import { describe, expect, it } from 'vitest'
 
@@ -7,9 +13,11 @@ import {
   type DraftRankingOptions,
   type DraftRole,
   type PoolChampion,
+  buildTargetPool,
   effectiveGames,
   familiarity,
   getDraftContext,
+  inferRole,
   masteryExperience,
   pickCandidates,
   rankBans,
@@ -78,6 +86,40 @@ describe('which games describe a player’s pool', () => {
     expect(effectiveGames(history.champions[1])).toBeGreaterThan(4.9)
   })
 
+  it.each([710, 700] as const)(
+    'uses solo at half weight for both personal and joint lane inference in %i',
+    (queueId) => {
+      const { game, session } = createDraftFixture(queueId)
+      session.theirTeam[0].assignedPosition = ''
+      session.theirTeam[2].assignedPosition = ''
+      const context = getDraftContext(game, session)!
+      const own = historyFixture('player-7', Array(12).fill(105), 'middle', NOW, queueId)
+      const extra = historyFixture('player-7', Array(24).fill(86), 'top', NOW, 420).map(
+        renumbered(1000)
+      )
+      const history = (n: number) =>
+        readPlayerHistory(
+          'player-7',
+          [...own, ...extra.slice(0, n)],
+          NOW,
+          DRAFT_HISTORY_QUEUES[queueId]
+        )
+      const mixed = history(18)
+      expect(mixed.roles).toMatchObject({ middle: 12, top: 18 })
+      expect(inferRole(mixed)).toBe('middle')
+      expect(inferRole(history(24))).toBeNull()
+      const target = buildTargetPool(context, { 'player-7': mixed }, 'middle', null)
+      expect(target.source).toBe('history')
+      expect(
+        target.players.find(({ player }) => player.puuid === 'player-7')?.weight
+      ).toBeGreaterThan(0.5)
+      expect(
+        buildTargetPool(context, { 'player-7': mixed }, 'middle', 'player-5').players[0].player
+          .puuid
+      ).toBe('player-5')
+    }
+  )
+
   it('leaves solo queue out altogether once the mode itself has twenty games', () => {
     const own = historyFixture('player-7', Array(20).fill(105), 'middle', NOW, 710)
     const history = readPlayerHistory(
@@ -128,6 +170,25 @@ describe('which games describe a player’s pool', () => {
       readPlayerHistory('player-7', [...many, ...nineteen], NOW, DRAFT_HISTORY_QUEUES[710])
         .gamesByQueue
     ).toEqual({ 710: 19, 420: 30 })
+  })
+
+  it('counts one consistent game across both sources and rejects an ambiguous LCU participant', () => {
+    const sgp = getOnlySgpGame('q_420')
+    const lcu = readLcuGameFixture('q_420')
+    const player = sgp.json.participants[0]
+    const now = sgp.json.gameCreation + sgp.json.gameDuration * 1000
+    const read = (...games: LcuOrSgpGameSummary[]) =>
+      readPlayerHistory(player.puuid, games, now, DRAFT_HISTORY_QUEUES[710])
+    const a = wrapSgpSummary(sgp)
+    const b = wrapLcuGame(lcu)
+    expect(read(a, b)).toEqual(read(b, a))
+    expect(read(b)).toMatchObject({ games: 1, champions: [{ championId: player.championId }] })
+    expect(read(a, b)).toMatchObject({ games: 1, champions: [{ championId: player.championId }] })
+    const other = lcu.participantIdentities.find((p) => p.player.puuid !== player.puuid)!
+    const self = lcu.participantIdentities.find((p) => p.player.puuid === player.puuid)!
+    other.participantId = self.participantId
+    expect(read(b).games).toBe(0)
+    expect(read(a, b)).toEqual(read(a))
   })
 
   it('counts both ranked queues in full for the anonymous queues, and nothing else', () => {

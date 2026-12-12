@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { getLiveQueryStage } from './computed-state'
 import type { OngoingGameMainContext } from './context'
 import { OngoingGameDraftHistoryLoader } from './draft-history-loader'
+import { OngoingHistoryPages } from './history-pages'
+import { OngoingGameMatchHistoryLoader } from './match-history-loader'
 
 vi.mock('@main/native', () => ({ magic: vi.fn() }))
 
@@ -66,7 +68,13 @@ function harness(source: 'sgp' | 'lcu' = 'sgp') {
     draftMatchHistory: {} as OngoingGameMainContext['state']['draftMatchHistory'],
     draftMatchHistoryLoadingState:
       {} as OngoingGameMainContext['state']['draftMatchHistoryLoadingState'],
-    matchHistory: { unrelated: { data: ['preserve'] } },
+    matchHistory: {
+      unrelated: { data: ['preserve'] }
+    } as unknown as OngoingGameMainContext['state']['matchHistory'],
+    matchHistoryLoadingState: {} as Record<string, string>,
+    setMatchHistoryLoadingState(id: string, status: string) {
+      this.matchHistoryLoadingState[id] = status
+    },
     matchHistoryTagParams: { tag: undefined }
   })
   const sgpApi = vi.fn().mockResolvedValue({ data: { games: [] } })
@@ -91,7 +99,9 @@ function harness(source: 'sgp' | 'lcu' = 'sgp') {
       reaction: (...args: Parameters<typeof reaction>) => disposers.push(reaction(...args))
     }
   } as unknown as OngoingGameMainContext
-  const loader = new OngoingGameDraftHistoryLoader(context)
+  const pages = new OngoingHistoryPages(context)
+  const cards = new OngoingGameMatchHistoryLoader(context, pages)
+  const loader = new OngoingGameDraftHistoryLoader(context, pages)
   cleanups.push(() => {
     disposers.forEach((dispose) => dispose())
     runInAction(() => {
@@ -102,6 +112,7 @@ function harness(source: 'sgp' | 'lcu' = 'sgp') {
   })
   return {
     loader,
+    cards,
     settings,
     state,
     data,
@@ -160,6 +171,93 @@ describe('visible premade draft history flow', () => {
     expect(h.state.matchHistoryTagParams).toEqual({ tag: undefined })
   })
 
+  it('downloads one shared 50-game page per player, keeping solo supplements off the cards', async () => {
+    const h = harness()
+    const created = Date.now() - 1_000_000
+    h.sgpApi.mockImplementation(async (puuid, options) => ({
+      data: {
+        games: Array.from({ length: options.tag === 'q_710' ? 19 : 30 }, (_, i) => ({
+          json: {
+            gameId: (options.tag === 'q_710' ? 100 : 200) + i,
+            queueId: options.tag === 'q_710' ? 710 : 420,
+            gameCreation: created,
+            gameDuration: 1200,
+            gameMode: 'CLASSIC',
+            mapId: 11,
+            participants: [{ puuid, championId: 1, win: true }]
+          }
+        }))
+      }
+    }))
+    h.loader.watch()
+    const ids = Array.from({ length: 10 }, (_, i) => 'player-' + i)
+    h.cards.updateMatchHistories(ids, { startIndex: 0, count: 50, tag: 'q_710' }, 'sgp')
+    await flush()
+    expect(h.sgpApi.mock.calls.filter(([, params]) => params.tag === 'q_710')).toHaveLength(10)
+    expect(h.sgpApi.mock.calls.filter(([, params]) => params.tag === 'q_420')).toHaveLength(10)
+    for (const id of ids) {
+      expect(h.state.draftMatchHistory[id].data).toHaveLength(49)
+      expect(h.state.matchHistory[id].data).toHaveLength(19)
+      expect(h.state.matchHistoryLoadingState[id]).toBe('loaded')
+    }
+    expect(h.queueKeeper.tasks.size).toBe(0)
+  })
+
+  it('releases only the reader that changed filters or exited draft and cancels after both leave', async () => {
+    const h = harness()
+    const pending = deferred<any>()
+    h.sgpApi.mockImplementation((id, params) =>
+      id === 'player-0' && params.tag === 'q_710'
+        ? pending.promise
+        : Promise.resolve({ data: { games: [] } })
+    )
+    const params = { startIndex: 0, count: 50, tag: 'q_710' }
+    h.cards.updateMatchHistories(['player-0'], params, 'sgp')
+    h.loader.watch()
+    await flush()
+    const signal = h.sgpApi.mock.calls[0][1].signal
+    h.cards.updateMatchHistories(['player-0'], { ...params, tag: 'q_420' }, 'sgp')
+    await flush()
+    expect(signal.aborted).toBe(false)
+    expect(h.state.matchHistory['player-0'].params.tag).toBe('q_420')
+    h.cards.updateMatchHistories(['player-0'], params, 'sgp')
+    runInAction(() => {
+      h.data.champSelect.session.isSpectating = true
+    })
+    await flush()
+    expect(
+      h.sgpApi.mock.calls.filter(([id, p]) => id === 'player-0' && p.tag === 'q_710')
+    ).toHaveLength(1)
+    expect(signal.aborted).toBe(false)
+    h.cards.updateMatchHistories([], params, 'sgp')
+    expect(signal.aborted).toBe(true)
+    pending.resolve({ data: { games: [{ json: { gameId: 7, queueId: 710 } }] } })
+    await flush()
+    expect(h.state.matchHistory).toEqual({})
+    expect(h.state.draftMatchHistory).toEqual({})
+  })
+
+  it('does not share a forced refresh or a different sample size with a pending draft', async () => {
+    const h = harness()
+    const pending = deferred<any>()
+    h.sgpApi
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({ data: { games: [{ json: { gameId: 25, queueId: 710 } }] } })
+    const params = { startIndex: 0, count: 50, tag: 'q_710' }
+    h.loader.watch()
+    h.cards.updateMatchHistories(['player-0'], { ...params, count: 20 }, 'sgp')
+    await flush()
+    h.cards.updateMatchHistories(['player-0'], params, 'sgp', true)
+    await flush()
+    expect(
+      h.sgpApi.mock.calls.filter(([id, p]) => id === 'player-0' && p.tag === 'q_710')
+    ).toHaveLength(3)
+    pending.resolve({ data: { games: [{ json: { gameId: 7, queueId: 710 } }] } })
+    await flush()
+    expect(h.state.matchHistory['player-0'].data[0].gameId).toBe(25)
+    expect(h.state.draftMatchHistory['player-0'].data[0].gameId).toBe(7)
+  })
+
   it('waits for public identity and token, then reads it without using obfuscated identities', async () => {
     const h = harness()
     runInAction(() => {
@@ -185,6 +283,55 @@ describe('visible premade draft history flow', () => {
       h.sgpApi.mock.calls.filter((c) => c[0] === puuid).map((c) => c[1].tag)
     expect(requests('player-6')).toEqual(['q_710', 'q_420'])
     expect(requests('player-0')).toEqual(['q_710', 'q_420'])
+  })
+
+  it('does not restart successful pages after a short token interruption', async () => {
+    const h = harness()
+    h.loader.watch()
+    await flush()
+    expect(h.state.draftMatchHistoryLoadingState['player-0']).toBe('loaded')
+    h.sgpApi.mockClear()
+    runInAction(() => {
+      h.token.isTokenReady = false
+    })
+    await flush()
+    runInAction(() => {
+      h.token.isTokenReady = true
+    })
+    await flush()
+    expect(h.sgpApi).not.toHaveBeenCalled()
+  })
+
+  it('retries only the failed supplement when SGP already supplied the mode page', async () => {
+    const h = harness()
+    let fail = true
+    h.sgpApi.mockImplementation(async (player, params) => {
+      if (player === 'player-5' && params.tag === 'q_420' && fail) throw Error('timeout')
+      return {
+        data: {
+          games: [
+            {
+              json: {
+                queueId: params.tag === 'q_710' ? 710 : 420,
+                gameId: params.tag === 'q_710' ? 7 : 9
+              }
+            }
+          ]
+        }
+      }
+    })
+    h.loader.watch()
+    await flush()
+    expect(h.state.draftMatchHistoryLoadingState['player-5']).toBe('error')
+    expect(h.state.draftMatchHistory['player-5'].data.map((row) => row.gameId)).toEqual([7])
+    fail = false
+    h.sgpApi.mockClear()
+    h.loader.update(true)
+    await flush()
+    expect(h.sgpApi.mock.calls.map(([id, params]) => [id, params.tag])).toEqual([
+      ['player-5', 'q_420']
+    ])
+    expect(h.state.draftMatchHistory['player-5'].data.map((row) => row.gameId)).toEqual([7, 9])
   })
 
   it('cancels in-flight reads when authorization becomes unavailable and ignores their late results after recovery', async () => {
@@ -568,6 +715,11 @@ describe('visible premade draft history flow', () => {
             gameMode: 'CLASSIC',
             gameCreation: Date.now() - ageInDays * day,
             gameDuration: 1800,
+            participants: [5, 6, 7].map((id) => ({
+              puuid: 'player-' + id,
+              championId: id,
+              win: true
+            })),
             endOfGameResult: 'GameComplete'
           }
         }))
@@ -612,6 +764,78 @@ describe('visible premade draft history flow', () => {
     ).toEqual([...Array(19).fill(710), 420, 420, 420])
     expect(h.state.draftMatchHistoryLoadingState['player-6']).toBe('loaded')
   })
+
+  it.each([710, 700])(
+    'counts distinct usable games of the requested player before supplementing %i',
+    async (queueId) => {
+      const h = harness()
+      runInAction(() => {
+        h.data.gameflow.session.gameData.queue.id = queueId
+        h.data.champSelect.session.queueId = queueId
+      })
+      h.sgpApi.mockImplementation(async (puuid: string, { tag }) => {
+        const game = (gameId: number, change = {}, endOfGameResult = 'GameComplete') => ({
+          json: {
+            gameId,
+            endOfGameResult,
+            queueId: tag === 'q_420' ? 420 : queueId,
+            gameCreation: Date.now() - 60_000,
+            gameDuration: 1800,
+            mapId: 11,
+            gameMode: 'CLASSIC',
+            participants: [{ puuid, championId: 105, win: true, ...change }]
+          }
+        })
+        if (tag === 'q_420') return { data: { games: [game(100)] } }
+        const games = Array.from({ length: 19 }, (_, i) => game(i + 1))
+        switch (puuid) {
+          case 'player-0':
+            games.push(game(19))
+            break
+          case 'player-1':
+            games.push(game(20, { win: undefined }))
+            break
+          case 'player-2':
+            games.push(game(20, { puuid: 'someone-else' }))
+            break
+          case 'player-3':
+            games.push(game(20, { gameEndedInEarlySurrender: true }))
+            break
+          case 'player-4':
+            games.push(game(20), game(20, { win: false }))
+            break
+          case 'player-5':
+            games.push(game(20, { championId: 0 }))
+            break
+          case 'player-6': {
+            const early = game(20)
+            const teammate = {
+              puuid: 'other',
+              championId: 86,
+              win: false,
+              gameEndedInEarlySurrender: true
+            }
+            early.json.participants.push(teammate)
+            games.push(early)
+            break
+          }
+          case 'player-7':
+            games.push(game(20, {}, 'REMAKE'))
+            break
+          default:
+            games.push(game(20), game(20))
+        }
+        return { data: { games } }
+      })
+      h.loader.watch()
+      await flush()
+      const supplemented = h.sgpApi.mock.calls
+        .filter(([, options]) => options.tag === 'q_420')
+        .map(([id]) => id)
+      expect(supplemented.sort()).toEqual([0, 1, 2, 3, 4, 5, 6, 7].map((i) => 'player-' + i))
+      expect(h.state.draftMatchHistory['player-0'].data.at(-1)?.gameId).toBe(100)
+    }
+  )
 })
 
 describe('anonymous ranked drafts: only the local player’s own history', () => {

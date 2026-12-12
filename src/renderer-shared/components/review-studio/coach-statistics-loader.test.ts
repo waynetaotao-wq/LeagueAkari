@@ -190,7 +190,33 @@ describe('ReviewStatisticsLoader', () => {
     expect(statistics).toMatchObject({ matchup: null, versus: null })
   })
 
+  it('keeps counters but drops a build from a different underlying matchup sample', async () => {
+    const source = sources({
+      matchup: async (params) => ({ ...matchup(params.version), meta: { play: 410, win: 200 } })
+    })
+    const stats = await new ReviewStatisticsLoader(source).load(request)
+    expect(stats?.matchup).toEqual({ games: 400, wins: 188 })
+    expect(stats?.versus).toBeNull()
+  })
+
+  it('tries a temporarily failed matchup again without losing the general statistics', async () => {
+    const source = sources()
+    source.loadMatchup.mockRejectedValueOnce(new Error('temporary'))
+    const loader = new ReviewStatisticsLoader(source)
+    expect((await loader.load(request))?.versus).toBeNull()
+    expect((await loader.load(request))?.versus?.spells[0].games).toBe(120)
+  })
+
   it('keeps the general tables when the matchup tables fail or are not verified', async () => {
+    const missing = sources({
+      matchup: () => {
+        throw new Error('handler missing')
+      }
+    })
+    expect(await new ReviewStatisticsLoader(missing).load(request)).toMatchObject({
+      champion: { games: 12000 },
+      versus: null
+    })
     const failing = sources({ matchup: async () => Promise.reject(new Error('offline')) })
     expect(await new ReviewStatisticsLoader(failing).load(request)).toMatchObject({
       patch: '16.22',
@@ -220,6 +246,45 @@ describe('ReviewStatisticsLoader', () => {
       await new ReviewStatisticsLoader(source).load({ ...request, position: 'UNKNOWN' })
     ).toBeNull()
     expect(source.loadPatches).not.toHaveBeenCalled()
+  })
+
+  it.each([{ region: 'na' }, { tier: 'gold' }, { position: 'top' as const }, { version: '16.21' }])(
+    'drops a matchup from other filters %o',
+    async (mismatch) => {
+      const source = sources({ matchup: async (p) => ({ ...matchup(p.version), ...mismatch }) })
+      expect(await new ReviewStatisticsLoader(source).load(request)).toMatchObject({
+        versus: null,
+        champion: { games: 12000 }
+      })
+    }
+  )
+
+  it('never treats an answer with no patch as a verified patch', async () => {
+    const source = sources({ details: () => details('') })
+    expect(await new ReviewStatisticsLoader(source).load(request)).toBeNull()
+  })
+
+  it('ignores pre-cancelled requests and refreshes an old cached patch', async () => {
+    vi.useFakeTimers()
+    const source = sources()
+    const loader = new ReviewStatisticsLoader(source)
+    await loader.load(request, AbortSignal.abort())
+    expect(source.loadPatches).not.toHaveBeenCalled()
+    await loader.load(request)
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(loader.peek(request)).toBeUndefined()
+    await loader.load(request)
+    expect(source.loadPatches).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps verified general statistics if only the extra matchup stalls', async () => {
+    vi.useFakeTimers()
+    const source = sources({ matchup: async () => new Promise(() => {}) })
+    const loader = new ReviewStatisticsLoader(source, 3000)
+    const pending = loader.load(request)
+    await vi.advanceTimersByTimeAsync(3001)
+    expect(await pending).toMatchObject({ champion: { games: 12000 }, versus: null })
+    expect(loader.peek(request)).toBeUndefined()
   })
 
   it('never rejects, whatever the source throws', async () => {

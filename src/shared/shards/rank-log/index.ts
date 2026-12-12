@@ -81,7 +81,7 @@ export interface RankSnapshot {
 }
 
 const count = (value: unknown) =>
-  typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
 
 /** Reads one queue entry of the client's ranked stats; null for other queues or broken data. */
 export function readRankSnapshot(entry: unknown): RankSnapshot | null {
@@ -249,7 +249,7 @@ interface HistoryParticipant {
 export function readRankLogGame(summary: unknown, puuid: string): RankLogGameFacts | null {
   const game = (summary as { json?: Record<string, unknown> } | null)?.json
   if (!game || typeof game !== 'object') return null
-  const queueType = RANK_LOG_QUEUE_IDS[game.queueId as number]
+  const queueType = typeof game.queueId === 'number' && RANK_LOG_QUEUE_IDS[game.queueId]
   const gameId = game.gameId
   const creation = game.gameCreation
   const duration = game.gameDuration
@@ -260,15 +260,19 @@ export function readRankLogGame(summary: unknown, puuid: string): RankLogGameFac
     !Number.isSafeInteger(gameId) ||
     gameId <= 0 ||
     typeof creation !== 'number' ||
-    !(creation > 0) ||
+    !Number.isSafeInteger(creation) ||
+    creation <= 0 ||
     typeof duration !== 'number' ||
-    !(duration >= 0) ||
+    duration < 0 ||
+    !Number.isSafeInteger(creation + duration * 1000) ||
     !Array.isArray(game.participants)
   )
     return null
   const participants = game.participants as HistoryParticipant[]
-  const own = participants.find((participant) => participant?.puuid === puuid)
-  if (!own || typeof own.win !== 'boolean' || count(own.championId) === null) return null
+  const matches = participants.filter((participant) => participant?.puuid === puuid)
+  const own = matches[0]
+  const championId = count(own?.championId)
+  if (!puuid || matches.length !== 1 || typeof own.win !== 'boolean' || !championId) return null
   const lane = count(own.totalMinionsKilled)
   const jungle = count(own.neutralMinionsKilled)
   const position = [own.teamPosition, own.individualPosition].find(
@@ -279,9 +283,12 @@ export function readRankLogGame(summary: unknown, puuid: string): RankLogGameFac
     gameId,
     queueType,
     gameCreation: creation,
-    gameEnd: typeof end === 'number' && end > creation ? end : creation + duration * 1000,
+    gameEnd:
+      typeof end === 'number' && Number.isSafeInteger(end) && end > creation
+        ? end
+        : creation + duration * 1000,
     gameDuration: duration,
-    championId: own.championId as number,
+    championId,
     position: position ?? '',
     win: own.win,
     // 重开的对局不计胜负，也不动胜点。
@@ -306,7 +313,8 @@ export function readRankLogTrackedGame(session: unknown, puuid: string): RankLog
   const data = (session as { gameData?: Record<string, unknown> } | null)?.gameData
   if (!data || typeof data !== 'object' || data.isCustomGame === true) return null
   const gameId = data.gameId
-  const queueType = RANK_LOG_QUEUE_IDS[(data.queue as { id?: number } | null)?.id as number]
+  const queueId = (data.queue as { id?: unknown } | null)?.id
+  const queueType = typeof queueId === 'number' && RANK_LOG_QUEUE_IDS[queueId]
   if (!queueType || typeof gameId !== 'number' || !Number.isSafeInteger(gameId) || gameId <= 0)
     return null
   const players = [data.teamOne, data.teamTwo].flatMap((team) => (Array.isArray(team) ? team : []))

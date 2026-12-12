@@ -2,7 +2,7 @@ import type { SgpSelection } from '@shared/types/sgp/match-history'
 import { describe, expect, it } from 'vitest'
 
 import { parseReviewMatch } from './analysis'
-import { toReviewArchiveRecord } from './archive'
+import { mergeReviewArchive, toReviewArchiveRecord } from './archive'
 import { REVIEW_DIGEST_METRIC_KEYS } from './match-digest'
 import type { ReviewItemKindResolver } from './match-report'
 import {
@@ -254,6 +254,31 @@ describe('review game digest', () => {
     expect(digest.metrics).toMatchObject({ firstCoreAt: null, bootsAt: null, takedowns: 1 })
     expect(digest.coreItems).toEqual([])
     expect(digest.bootsItemId).toBeNull()
+  })
+
+  it('protects known item timings when the client catalogue disappears and accepts verified corrections', () => {
+    const first = toReviewArchiveRecord(parse(scenario()), 1)
+    const missing = toReviewArchiveRecord(
+      parse(scenario(), () => null),
+      2
+    )
+    first.match.early = { ...first.match.early!, firstCoreItemAt: 740000, firstCoreItemId: 6692 }
+    const retained = mergeReviewArchive([first], [missing])[0].match
+    expect(retained.digest?.metrics).toMatchObject({
+      firstCoreAt: 740000,
+      secondCoreAt: 900000,
+      bootsAt: 510000
+    })
+    expect(retained.early).toMatchObject({ firstCoreItemAt: 740000, firstCoreItemId: 6692 })
+    expect(retained.digest?.coreItems).toEqual(first.match.digest?.coreItems)
+    expect(missing.match.digest?.metrics.firstCoreAt).toBeNull()
+    const corrected = toReviewArchiveRecord(
+      parse(scenario(), () => 'component'),
+      3
+    )
+    expect(mergeReviewArchive([first], [corrected])[0].match.digest?.metrics.firstCoreAt).toBeNull()
+    missing.match.meta.championId = 99
+    expect(mergeReviewArchive([first], [missing])[0].match.digest?.coreItems).toEqual([])
   })
 
   it('archives the digest but never the full report', () => {

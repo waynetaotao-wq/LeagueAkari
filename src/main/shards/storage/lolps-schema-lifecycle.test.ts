@@ -13,6 +13,7 @@ import {
   createTestDataSource,
   isSqliteAvailable
 } from './test-database'
+import { lolpsV1_RankLogUpgrade } from './upgrades/lolps-version-1'
 
 const dataSources: DataSource[] = []
 
@@ -78,6 +79,29 @@ describe.skipIf(!isSqliteAvailable)('StorageLolpsSchemaLifecycle', () => {
         ['rank_log_entries_owner_time_index', 0]
       ])
     )
+  })
+
+  it('upgrades an existing v1 database without losing LP, changing the official schema or duplicating games', async () => {
+    const { context } = createContext()
+    const dataSource = await createDatabase(context)
+    const runner = dataSource.createQueryRunner()
+    try {
+      await lolpsV1_RankLogUpgrade(runner)
+      await runner.query(`INSERT INTO Metadata(key,value) VALUES(?,1)`, [LOLPS_SCHEMA_VERSION_KEY])
+      await runner.query(`INSERT INTO RankLogEntries(puuid,sgpServerId,kind,queueType,gameId,occurredAt,lpDelta)
+        VALUES('self','NA1','game','RANKED_SOLO_5x5',12,1700000000000,17)`)
+    } finally {
+      await runner.release()
+    }
+    const lifecycle = new StorageLolpsSchemaLifecycle(context)
+    expect(await lifecycle.initialize(dataSource)).toBe(true)
+    expect(await lifecycle.initialize(dataSource)).toBe(true)
+    expect(await metadata(dataSource, 'version')).toBe(15)
+    expect(await metadata(dataSource, LOLPS_SCHEMA_VERSION_KEY)).toBe(LOLPS_SCHEMA_CURRENT_VERSION)
+    expect(await dataSource.manager.find(RankLogEntry)).toMatchObject([
+      { gameId: 12, lpDelta: 17, pendingGames: null }
+    ])
+    await expect(dataSource.manager.save(entry({ gameId: 12 }))).rejects.toThrow()
   })
 
   it('does nothing on the next start', async () => {

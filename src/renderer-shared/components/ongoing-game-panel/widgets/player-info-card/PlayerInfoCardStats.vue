@@ -1,10 +1,14 @@
 <template>
   <div class="mb-1 flex items-center">
     <template v-if="queueType === 'CHERRY'">
-      <NPopover :keep-alive-on-hover="false" :disabled="!analysis" :delay="50">
+      <NPopover
+        :keep-alive-on-hover="false"
+        :disabled="!analysis?.winLoss.cherry.count"
+        :delay="50"
+      >
         <template #trigger>
           <div
-            v-if="analysis"
+            v-if="analysis?.winLoss.cherry.count"
             class="flex-1 text-center text-[13px] font-bold"
             :class="{
               'text-green-700 dark:text-green-300': analysis.winLoss.cherry.winRate >= 0.53,

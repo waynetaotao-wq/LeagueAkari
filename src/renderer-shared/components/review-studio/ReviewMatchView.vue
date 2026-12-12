@@ -7,7 +7,7 @@
           <div class="match-name">
             <NText strong>{{ resources.champions.name(model.meta.championId) }}</NText>
             <NText depth="3" class="text-xs"
-              >{{ REVIEW_POSITION_LABELS[model.meta.position] }} · {{ text.versus }}</NText
+              >{{ t(`role.${model.meta.position}`) }} · {{ t('matchHeader.versus') }}</NText
             >
             <ChampionIcon
               v-if="model.meta.opponentChampionId"
@@ -17,22 +17,22 @@
             <NText class="text-sm">{{
               model.meta.opponentChampionId
                 ? resources.champions.name(model.meta.opponentChampionId)
-                : text.unknownOpponent
+                : t('matchHeader.unknown')
             }}</NText>
           </div>
           <NText depth="3" class="text-xs"
             >{{ resources.queues.name(model.meta.queueId) }} · {{ creationDate }} ·
-            {{ reviewTime(model.meta.gameDuration * 1000) }} · {{ text.patch }}
+            {{ reviewTime(model.meta.gameDuration * 1000) }} · {{ t('matchHeader.patch') }}
             {{ model.meta.patch }}</NText
           >
         </div>
       </div>
       <NTag :type="model.meta.win ? 'success' : 'error'" :bordered="false" size="large">{{
-        model.meta.win ? text.victory : text.defeat
+        t(model.meta.win ? 'matchHeader.win' : 'matchHeader.loss')
       }}</NTag>
     </div>
     <div class="match-navigation">
-      <NRadioGroup v-model:value="view" :aria-label="text.review" size="small">
+      <NRadioGroup v-model:value="view" :aria-label="t('tabs.match')" size="small">
         <NRadioButton value="overview">{{ t('overview') }}</NRadioButton>
         <NRadioButton value="timeline">{{ t('timeline') }}</NRadioButton>
         <NRadioButton value="report">{{ t('fullReport') }}</NRadioButton>
@@ -195,7 +195,6 @@ import ReviewMoments from './ReviewMoments.vue'
 import ReviewOverview from './ReviewOverview.vue'
 import ReviewReportPanel from './ReviewReportPanel.vue'
 import ReviewTimeline from './ReviewTimeline.vue'
-import { REVIEW_POSITION_LABELS } from './review-display'
 import { reviewValueTone } from './review-insights'
 import { reviewViewText as text } from './review-view-text'
 import { findReviewFrameIndex, reviewSigned, reviewTime } from './review-view-utils'
@@ -328,6 +327,27 @@ onMounted(() => void applyFocus())
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+.match-navigation :deep(.n-radio-group) {
+  display: flex;
+  flex-wrap: wrap;
+  height: auto;
+  min-width: 0;
+  row-gap: 6px;
+}
+.match-navigation :deep(.n-radio-button) {
+  flex: auto;
+  text-align: center;
+}
+@media (max-width: 680px) {
+  .match-navigation :deep(.n-radio-group) {
+    width: 100%;
+  }
+  .match-navigation :deep(.n-radio-button) {
+    flex-basis: 28%;
+    font-size: 12px;
+    padding-inline: 6px;
+  }
 }
 .match-heading {
   padding-bottom: 18px;

@@ -1,138 +1,131 @@
-import {
+import type {
   LcuGameSummary,
-  LcuGameTimeline,
   LcuOrSgpGameDetails,
-  LcuOrSgpGameSummary,
-  SgpGameDetails,
-  SgpGameSummary
+  LcuOrSgpGameSummary
 } from '@shared/data-adapter/wrapper'
-import { MatchHistoryQueryParams } from '@shared/http-api-axios-helper/sgp/match-history-query'
+import type { MatchHistoryQueryParams } from '@shared/http-api-axios-helper/sgp/match-history-query'
 import { isAbortError } from '@shared/utils/queue-keeper'
-import { compareStructural, computed, runInAction } from 'mobx'
+import { isAxiosError } from 'axios'
+import { compareStructural, runInAction } from 'mobx'
 import LRUMap from 'quick-lru'
 
 import {
   ONGOING_GAME_LOADING_PRIORITY,
   ONGOING_GAME_MAIN_NAMESPACE,
-  type OngoingGameMainContext
+  type OngoingGameMainContext,
+  ongoingPlayerScope,
+  ongoingRoster
 } from './context'
 import { gameIdsWorthDetails } from './game-details-selection'
+import type { OngoingHistoryPages } from './history-pages'
+
+type Source = 'sgp' | 'lcu'
+type HistoryQuery = { source: Source; params: MatchHistoryQueryParams }
+type HistoryRequest = HistoryQuery & { summaries: Set<number>; controller: AbortController }
+type SharedSummary = { readers: Set<HistoryRequest>; result: Promise<LcuGameSummary | undefined> }
+
+function matchesQuery(query: HistoryQuery, source: Source, params: MatchHistoryQueryParams) {
+  return (
+    query.source === source &&
+    query.params.startIndex === params.startIndex &&
+    query.params.count === params.count &&
+    (source === 'lcu' ||
+      (query.params.tag === params.tag &&
+        query.params.tagsQueryType === params.tagsQueryType &&
+        query.params.__sgpServerId === params.__sgpServerId))
+  )
+}
+
+/** LCU history often contains only the requested participant. Compare shared facts
+ * by participant ID so an older full game cannot hide a corrected result. */
+function matchesLcuPage(full: LcuGameSummary['data'], page: LcuGameSummary['data']) {
+  for (const key of ['gameCreation', 'gameDuration', 'queueId', 'endOfGameResult'] as const) {
+    if (page[key] !== undefined && page[key] !== full[key]) return false
+  }
+  if (!Array.isArray(page.participants)) return true
+  return page.participants.every((player) => {
+    const peer = full.participants?.find((p) => p?.participantId === player?.participantId)
+    if (!peer || !player || peer.championId !== player.championId || peer.teamId !== player.teamId)
+      return false
+    if (!player.stats) return true
+    if (!peer.stats) return false
+    // The list and the full response do not always have the same optional fields.
+    for (const key of Object.keys(player.stats) as Array<keyof typeof player.stats>) {
+      if (Object.hasOwn(peer.stats, key) && !compareStructural(player.stats[key], peer.stats[key]))
+        return false
+    }
+    return true
+  })
+}
 
 export class OngoingGameMatchHistoryLoader {
-  private readonly _gameSummaryLruMap = new LRUMap<string, LcuOrSgpGameSummary>({
-    maxSize: 256
-  })
+  private readonly _gameSummaryLruMap = new LRUMap<string, LcuOrSgpGameSummary>({ maxSize: 256 })
+  private readonly _gameDetailsLruMap = new LRUMap<string, LcuOrSgpGameDetails>({ maxSize: 256 })
+  private readonly _requests = new Map<string, HistoryRequest>()
+  private readonly _summaries = new Map<number, SharedSummary>()
+  private readonly _details = new Map<number, { source: Source }>()
+  private readonly _retryTimers = new Map<number, ReturnType<typeof setTimeout>>()
 
-  private readonly _gameDetailsLruMap = new LRUMap<string, LcuOrSgpGameDetails>({
-    maxSize: 256
-  })
-
-  constructor(private readonly _context: OngoingGameMainContext) {}
+  constructor(
+    private readonly _context: OngoingGameMainContext,
+    private readonly _pages: OngoingHistoryPages
+  ) {}
 
   watch() {
-    const { leagueClient, logger, mobxUtils, settings, sgp, state } = this._context
-    const currentQueueTagInfo = computed(() => {
-      if (state.draft) {
-        if (state.draft.queueId === 0 || state.draft.queueId === -1) {
-          return null
-        }
-
-        return {
-          queueId: state.draft.queueId,
-          from: 'draft'
-        }
-      }
-
-      if (leagueClient.data.lobby.lobby) {
-        return {
-          queueId: leagueClient.data.lobby.lobby.gameConfig.queueId,
-          from: 'lobby'
-        }
-      }
-
-      if (leagueClient.data.gameflow.session) {
-        if (
-          leagueClient.data.gameflow.session.gameData.queue.id === 0 ||
-          leagueClient.data.gameflow.session.gameData.queue.id === -1
-        ) {
-          return null
-        }
-
-        return {
-          queueId: leagueClient.data.gameflow.session.gameData.queue.id,
-          from: 'gameflow-session'
-        }
-      }
-
-      return null
-    })
-
+    const { mobxUtils, settings, sgp, state } = this._context
+    // [lolps] Use the same live stage as the cards. A lobby can persist through another draft.
+    // Set the initial filter before requesting anything, and keep a manual filter across a phase change.
     mobxUtils.reaction(
       () => ({
-        teams: state.teams,
-        apiShouldUse: state.apiShouldUse,
-        sgpTokenReady: sgp.state.isTokenReady,
-        count: settings.matchHistoryLoadCount,
-        params: state.matchHistoryTagParams
+        queueId:
+          ongoingPlayerScope(this._context) === null
+            ? undefined
+            : state.queryStage.gameInfo?.queueId,
+        preference: settings.matchHistoryTagPreference
       }),
-      ({ count, params, apiShouldUse, sgpTokenReady }) => {
-        if (apiShouldUse === 'sgp' && !sgpTokenReady) {
-          return
-        }
-
-        const puuids = Object.values(state.teams).flat()
-
-        this.updateMatchHistories(
-          puuids,
-          { startIndex: 0, count, ...params },
-          apiShouldUse as 'sgp' | 'lcu'
-        )
-      },
-      { delay: 300, equals: compareStructural, fireImmediately: true }
-    )
-
-    mobxUtils.reaction(
-      () => ({
-        currentQueueTagInfo: currentQueueTagInfo.get(),
-        matchHistoryTagPreference: settings.matchHistoryTagPreference
-      }),
-      ({ currentQueueTagInfo, matchHistoryTagPreference }) => {
-        logger.info('Setting match history tag params', {
-          currentQueueTagInfo,
-          matchHistoryTagPreference
-        })
-
-        if (!currentQueueTagInfo) {
-          state.setMatchHistoryTagParams({ tag: undefined })
-          return
-        }
-
+      ({ queueId, preference }) =>
         state.setMatchHistoryTagParams({
-          tag:
-            currentQueueTagInfo && matchHistoryTagPreference === 'current'
-              ? `q_${currentQueueTagInfo.queueId}`
-              : undefined
-        })
-      },
+          tag: preference === 'current' && queueId && queueId > 0 ? `q_${queueId}` : undefined
+        }),
       { fireImmediately: true, equals: compareStructural }
     )
 
     mobxUtils.reaction(
-      () =>
-        ({
-          apiSource: state.apiShouldUse,
-          gameIds: gameIdsWorthDetails(
-            Object.values(state.matchHistory),
-            settings.gameDetailsLoadCount
-          )
-        }) as const,
-      ({ apiSource, gameIds }) => {
-        const whitelistGameIds = new Set<number>(gameIds)
+      () => ({
+        ...ongoingRoster(this._context),
+        source: state.apiShouldUse,
+        ready: state.apiShouldUse === 'lcu' || sgp.state.isTokenReady,
+        count: settings.matchHistoryLoadCount,
+        params: state.matchHistoryTagParams
+      }),
+      ({ players, phase, starting, count, params, source }, previous) => {
+        if (starting) return
+        const finished = previous?.phase === 'in-game' && phase !== 'in-game'
+        this.updateMatchHistories(players, { startIndex: 0, count, ...params }, source, finished)
+      },
+      { equals: compareStructural, fireImmediately: true }
+    )
 
+    mobxUtils.reaction(
+      () => ({
+        apiSource: state.apiShouldUse,
+        ready: state.apiShouldUse === 'lcu' || sgp.state.isTokenReady,
+        gameIds: gameIdsWorthDetails(
+          Object.values(state.matchHistory).filter((row) => row.source === state.apiShouldUse),
+          settings.gameDetailsLoadCount
+        )
+      }),
+      ({ apiSource, gameIds, ready }) => {
+        const wanted = new Set(gameIds)
+        for (const [id, { source }] of this._details) {
+          if (!ready || source !== apiSource || !wanted.has(id)) {
+            this._details.delete(id)
+            this._context.queueKeeper.cancelById(`${source}-game-details:${id}`)
+          }
+        }
         for (const m of Object.values(state.gameDetails)) {
-          if (!whitelistGameIds.has(m.gameId)) {
+          if (!wanted.has(m.gameId) || m.source !== apiSource) {
             delete state.gameDetails[m.gameId]
-            this._context.queueKeeper.cancelByTags([m.gameId.toString(), 'game-details'], 'and')
             this._context.ipc.sendEvent(
               ONGOING_GAME_MAIN_NAMESPACE,
               'game-details-removed',
@@ -140,426 +133,402 @@ export class OngoingGameMatchHistoryLoader {
             )
           }
         }
-
-        this.loadGameDetails(gameIds, { apiSource })
+        if (ready) void this.loadGameDetails([...wanted], { apiSource })
       },
       { delay: 300, equals: compareStructural, fireImmediately: true }
     )
+
+    mobxUtils.reaction(
+      () => ({
+        source: state.apiShouldUse,
+        ready: state.apiShouldUse === 'lcu' || sgp.state.isTokenReady,
+        games: this._encounters().map((row) => row.gameId)
+      }),
+      ({ source, ready, games }, previous) => {
+        const wanted = new Set(games)
+        const sameSource = previous?.source === source
+        for (const id of previous?.games ?? []) {
+          if (!sameSource || !ready || !wanted.has(id))
+            this._context.queueKeeper.cancelById(
+              `${previous?.source}-additional-game-summary:${id}`
+            )
+        }
+        for (const [id, timer] of this._retryTimers) {
+          if (!sameSource || !ready || !wanted.has(id)) {
+            clearTimeout(timer)
+            this._retryTimers.delete(id)
+          }
+        }
+        if (ready) {
+          const existing = new Set(sameSource && previous?.ready ? previous.games : [])
+          void this.loadAdditionalGame(
+            [...wanted].filter((id) => !existing.has(id)),
+            { apiSource: source }
+          )
+        }
+      },
+      { equals: compareStructural, fireImmediately: true }
+    )
+  }
+
+  reset() {
+    for (const timer of this._retryTimers.values()) clearTimeout(timer)
+    this._retryTimers.clear()
+    for (const request of this._requests.values()) request.controller.abort()
+    this._requests.clear()
+    this._summaries.clear()
+    this._details.clear()
+    this._context.queueKeeper.cancelByTags([
+      'game-summary',
+      'game-details',
+      'additional-game-summary'
+    ])
+    this._gameDetailsLruMap.clear()
+    this._gameSummaryLruMap.clear()
   }
 
   updateMatchHistories(
     puuids: string[],
     params: MatchHistoryQueryParams,
-    apiSource: 'sgp' | 'lcu',
+    apiSource: Source,
     force = false
   ) {
-    const { ipc, queueKeeper, state } = this._context
-
-    for (const puuid of Object.keys(state.matchHistory)) {
-      if (!puuids.includes(puuid)) {
-        delete state.matchHistory[puuid]
-        delete state.matchHistoryLoadingState[puuid]
-
-        ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'match-history-removed', puuid)
-      }
+    const { state, ipc } = this._context
+    const wanted = new Set(puuids)
+    const previous = new Set([
+      ...Object.keys(state.matchHistory),
+      ...Object.keys(state.matchHistoryLoadingState),
+      ...this._requests.keys()
+    ])
+    for (const puuid of previous) {
+      if (wanted.has(puuid)) continue
+      this._cancelHistory(puuid)
+      delete state.matchHistory[puuid]
+      const loading = { ...state.matchHistoryLoadingState }
+      delete loading[puuid]
+      state.matchHistoryLoadingState = loading
+      ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'match-history-removed', puuid)
     }
 
-    for (const puuid of puuids) {
-      queueKeeper.cancelByTags([puuid, 'match-history'], 'and')
-      this.loadMatchHistory(puuid, { params, force, apiSource })
+    for (const puuid of wanted) {
+      void this.loadMatchHistory(puuid, { params, force, apiSource })
     }
   }
 
-  async loadGameDetails(
-    gameIds: number[],
-    options: {
-      force?: boolean
-      apiSource: 'sgp' | 'lcu'
-      priority?: number
-    } = { apiSource: 'lcu' }
-  ) {
-    const { force, apiSource, priority } = options
-    const { ipc, leagueClient, logger, queueKeeper, sgp, state } = this._context
-
-    const loadGameDetails = async (gameId: number) => {
-      const current = state.gameDetails[gameId]
-
-      if (current && !force && current.source === apiSource) {
-        logger.debug('Game timeline query condition not changed, skip', gameId)
-        return
-      }
-
-      if (apiSource === 'sgp') {
-        const cached = this._gameDetailsLruMap.get(`sgp:${gameId}`)
-
-        if (cached) {
-          logger.info('Game details hit cache', 'sgp', gameId)
-          runInAction(() => (state.gameDetails[gameId] = cached))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'game-details-loaded', gameId, cached)
-          return
-        }
-
-        if (queueKeeper.hasTask(`sgp-game-details:${gameId}`)) {
-          logger.debug('Game details already in queue', 'sgp', gameId)
-          return
-        }
-
-        try {
-          const { data } = await queueKeeper.add(
-            'match-history',
-            `sgp-game-details:${gameId}`,
-            () => sgp.api.matchHistoryQuery.getGameDetailsByGameId(gameId),
-            {
-              priority: priority ?? ONGOING_GAME_LOADING_PRIORITY.GAME_DETAILS,
-              tags: [gameId.toString(), 'game-details', 'sgp']
-            }
-          )
-
-          logger.info('Game details loaded: SGP', gameId)
-
-          const toBeLoaded = { data, source: 'sgp', gameId } satisfies SgpGameDetails
-
-          this._gameDetailsLruMap.set(`sgp:${gameId}`, toBeLoaded)
-          runInAction(() => (state.gameDetails[gameId] = toBeLoaded))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'game-details-loaded', gameId, toBeLoaded)
-        } catch (error) {
-          if (isAbortError(error)) {
-            logger.info('Game details loading aborted', gameId)
-            return
-          }
-
-          logger.warn('Error loading game details', error, gameId)
-        }
-      } else {
-        const cached = this._gameDetailsLruMap.get(`lcu:${gameId}`)
-        if (cached) {
-          logger.info('Game details hit cache', 'lcu', gameId)
-          runInAction(() => (state.gameDetails[gameId] = cached))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'game-details-loaded', gameId, cached)
-          return
-        }
-
-        if (queueKeeper.hasTask(`lcu-game-details:${gameId}`)) {
-          logger.debug('Game details already in queue', 'lcu', gameId)
-          return
-        }
-
-        try {
-          const { data } = await queueKeeper.add(
-            'misc',
-            `lcu-game-details:${gameId}`,
-            () => leagueClient.api.matchHistory.getTimeline(gameId),
-            {
-              priority: priority ?? ONGOING_GAME_LOADING_PRIORITY.GAME_DETAILS,
-              tags: [gameId.toString(), 'game-details', 'lcu']
-            }
-          )
-
-          logger.info('Game details loaded: LCU', gameId)
-
-          const toBeLoaded = { data, source: 'lcu', gameId } satisfies LcuGameTimeline
-
-          this._gameDetailsLruMap.set(`lcu:${gameId}`, toBeLoaded)
-          runInAction(() => (state.gameDetails[gameId] = toBeLoaded))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'game-details-loaded', gameId, toBeLoaded)
-        } catch (error) {
-          if (isAbortError(error)) {
-            logger.info('Game details loading aborted', gameId)
-            return
-          }
-
-          logger.warn('Error loading game details', error, gameId)
-        }
-      }
+  private _cancelHistory(puuid: string) {
+    const request = this._requests.get(puuid)
+    if (!request) return
+    this._requests.delete(puuid)
+    const { queueKeeper } = this._context
+    request.controller.abort()
+    // A second card may be waiting for the exact same LCU summary.
+    for (const gameId of request.summaries) {
+      const pending = this._summaries.get(gameId)
+      if (!pending?.readers.delete(request) || pending.readers.size) continue
+      this._summaries.delete(gameId)
+      queueKeeper.cancelById(`lcu-game-summary:${gameId}`)
     }
-
-    await Promise.allSettled(gameIds.map((g) => loadGameDetails(g)))
-  }
-
-  async loadAdditionalGame(
-    gameIds: number[],
-    options: {
-      force?: boolean
-      apiSource: 'sgp' | 'lcu'
-    } = { apiSource: 'lcu' }
-  ) {
-    const { force, apiSource } = options
-    const { ipc, leagueClient, logger, queueKeeper, sgp, state } = this._context
-
-    const loadGame = async (gameId: number) => {
-      const current = state.additionalGame[gameId]
-
-      if (current && !force && current.source === apiSource) {
-        logger.debug('Additional game query condition not changed, skip', gameId)
-        return
-      }
-
-      if (apiSource === 'sgp') {
-        const cached = this._gameSummaryLruMap.get(`sgp:${gameId}`)
-
-        if (cached) {
-          logger.info('Game details hit cache', 'sgp', gameId)
-          runInAction(() => (state.additionalGame[gameId] = cached))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'additional-game-loaded', gameId, cached)
-          return
-        }
-
-        if (queueKeeper.hasTask(`sgp-additional-game-summary:${gameId}`)) {
-          logger.debug('Additional game already in queue', 'sgp', gameId)
-          return
-        }
-
-        try {
-          logger.debug('Load additional game: SGP API', gameId)
-
-          const { data } = await queueKeeper.add(
-            'misc',
-            `sgp-additional-game-summary:${gameId}`,
-            () => sgp.api.matchHistoryQuery.getGameSummaryByGameId(gameId),
-            {
-              priority: Infinity,
-              tags: [gameId.toString(), 'additional-game-summary', 'sgp']
-            }
-          )
-
-          logger.info('Additional game loaded: SGP', gameId)
-
-          const toBeLoaded = { data, source: 'sgp', gameId } satisfies SgpGameSummary
-
-          this._gameSummaryLruMap.set(`sgp:${gameId}`, toBeLoaded)
-          runInAction(() => (state.additionalGame[gameId] = toBeLoaded))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'additional-game-loaded', gameId, toBeLoaded)
-        } catch (error) {
-          if (isAbortError(error)) {
-            logger.info('Additional game loading aborted', gameId)
-            return
-          }
-
-          logger.warn('Error loading additional game', error, gameId)
-        }
-      } else {
-        const cached = this._gameSummaryLruMap.get(`lcu:${gameId}`)
-
-        if (cached) {
-          logger.info('Additional game hit cache', 'lcu', gameId)
-          runInAction(() => (state.additionalGame[gameId] = cached))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'additional-game-loaded', gameId, cached)
-          return
-        }
-
-        if (queueKeeper.hasTask(`lcu-additional-game-summary:${gameId}`)) {
-          logger.debug('Additional game already in queue', 'lcu', gameId)
-          return
-        }
-
-        try {
-          logger.debug('Load additional game: LCU API', gameId)
-
-          const { data } = await queueKeeper.add(
-            'misc',
-            `lcu-additional-game-summary:${gameId}`,
-            () => leagueClient.api.matchHistory.getGame(gameId),
-            {
-              priority: Infinity,
-              tags: [gameId.toString(), 'additional-game-summary', 'lcu']
-            }
-          )
-
-          logger.info('Additional game loaded: LCU', gameId)
-
-          const toBeLoaded = { data, source: 'lcu', gameId } satisfies LcuGameSummary
-
-          this._gameSummaryLruMap.set(`lcu:${gameId}`, toBeLoaded)
-          runInAction(() => (state.additionalGame[gameId] = toBeLoaded))
-          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'additional-game-loaded', gameId, toBeLoaded)
-        } catch (error) {
-          if (isAbortError(error)) {
-            logger.info('Additional game loading aborted', gameId)
-            return
-          }
-
-          logger.warn('Error loading additional game', error, gameId)
-        }
-      }
-    }
-
-    await Promise.allSettled(gameIds.map((g) => loadGame(g)))
   }
 
   async loadMatchHistory(
     puuid: string,
-    options: {
-      params: MatchHistoryQueryParams
-      force?: boolean
-      apiSource: 'sgp' | 'lcu'
-    } = { params: { startIndex: 0, count: 20 }, apiSource: 'lcu' }
+    options: { params: MatchHistoryQueryParams; force?: boolean; apiSource: Source } = {
+      params: { startIndex: 0, count: 20 },
+      apiSource: 'lcu'
+    }
   ) {
     const { params, force, apiSource } = options
-    const { ipc, leagueClient, logger, queueKeeper, sgp, state } = this._context
-
+    const { ipc, logger, sgp, state } = this._context
     const current = state.matchHistory[puuid]
+    const pending = this._requests.get(puuid)
+    const ready = apiSource === 'lcu' || sgp.state.isTokenReady
+    if (pending && ready && !force && matchesQuery(pending, apiSource, params)) return
+    this._cancelHistory(puuid)
 
-    if (current && !force) {
-      const sameSgpQuery = () =>
-        apiSource === 'sgp' &&
-        current.source === 'sgp' &&
-        current.params.tag === params.tag &&
-        current.params.tagsQueryType === params.tagsQueryType &&
-        current.params.startIndex === params.startIndex &&
-        current.params.count === params.count
-
-      const sameLcuQuery = () =>
-        apiSource === 'lcu' &&
-        current.source === 'lcu' &&
-        current.params.startIndex === params.startIndex &&
-        current.params.count === params.count
-
-      if (sameSgpQuery()) {
-        logger.debug('Player match history query condition not changed, skip (SGP)', puuid)
-        return
-      }
-
-      if (sameLcuQuery()) {
-        logger.debug('Player match history query condition not changed, skip (LCU)', puuid)
-        return
-      }
+    if (current && !matchesQuery(current, apiSource, params)) {
+      delete state.matchHistory[puuid]
+      ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'match-history-removed', puuid)
+    } else if (
+      current &&
+      !force &&
+      !pending &&
+      state.matchHistoryLoadingState[puuid] === 'loaded'
+    ) {
+      return
     }
 
-    if (apiSource === 'sgp') {
-      try {
-        if (queueKeeper.hasTask(`sgp-match-history:${puuid}`)) {
-          logger.debug('Player match history already in queue', 'sgp', puuid)
-          return
-        }
+    if (!ready) {
+      state.setMatchHistoryLoadingState(puuid, 'error')
+      return
+    }
 
-        state.setMatchHistoryLoadingState(puuid, 'loading')
-
-        const { data } = await queueKeeper.add(
-          'match-history',
-          `sgp-match-history:${puuid}`,
-          () => sgp.api.matchHistoryQuery.getMatchHistorySummaryByPlayerPuuid(puuid, params),
-          {
-            priority: ONGOING_GAME_LOADING_PRIORITY.MATCH_HISTORY,
-            tags: [puuid, 'match-history', 'sgp']
-          }
-        )
-
-        const filtered = data.games.filter((g) => g.json)
-
-        const toBeLoaded = {
-          data: filtered.map(
-            (g) => ({ source: 'sgp', data: g, gameId: g.json.gameId }) satisfies SgpGameSummary
-          ),
-          params,
-          source: 'sgp' as const
-        }
-
-        runInAction(() => (state.matchHistory[puuid] = toBeLoaded))
-        ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'match-history-loaded', puuid, toBeLoaded)
-        state.setMatchHistoryLoadingState(puuid, 'loaded')
-
-        logger.info('Load player match history completed: SGP API', puuid)
-      } catch (error) {
-        if (isAbortError(error)) {
-          logger.info('Player match history loading aborted', puuid)
-          return
-        }
-
-        logger.warn('Error loading player match history', error, puuid)
+    const request: HistoryRequest = {
+      source: apiSource,
+      params,
+      summaries: new Set(),
+      controller: new AbortController()
+    }
+    this._requests.set(puuid, request)
+    state.setMatchHistoryLoadingState(puuid, 'loading')
+    const scope = state.matchHistory
+    const isCurrent = () => this._requests.get(puuid) === request && state.matchHistory === scope
+    // Includes time spent waiting for the queue. A stuck request must not own a slot forever.
+    const timeout = setTimeout(() => {
+      if (!isCurrent()) return
+      this._cancelHistory(puuid)
+      state.setMatchHistoryLoadingState(puuid, 'error')
+    }, 60_000)
+    try {
+      const games = await this._readHistory(puuid, request, force)
+      if (!isCurrent()) return
+      if (apiSource === 'sgp' && !sgp.state.isTokenReady) {
         state.setMatchHistoryLoadingState(puuid, 'error')
+        return
       }
-    } else {
-      try {
-        if (queueKeeper.hasTask(`lcu-match-history:${puuid}`)) {
-          logger.debug('Player match history already in queue', 'lcu', puuid)
-          return
+      const result = { data: games, params, source: apiSource }
+      runInAction(() => {
+        state.matchHistory[puuid] = result
+        state.setMatchHistoryLoadingState(puuid, 'loaded')
+      })
+      ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'match-history-loaded', puuid, result)
+    } catch (error) {
+      if (!isCurrent()) return
+      state.setMatchHistoryLoadingState(puuid, 'error')
+      if (!isAbortError(error)) logger.warn('Error loading player match history', error, puuid)
+    } finally {
+      clearTimeout(timeout)
+      if (this._requests.get(puuid) === request) this._requests.delete(puuid)
+    }
+  }
+
+  private async _readHistory(
+    puuid: string,
+    request: HistoryRequest,
+    force?: boolean
+  ): Promise<LcuOrSgpGameSummary[]> {
+    const rows = await this._pages.read(
+      puuid,
+      request.source,
+      request.params,
+      request.controller.signal,
+      { force }
+    )
+    if (this._requests.get(puuid) !== request) return []
+    if (request.source === 'sgp') return rows
+    return Promise.all(
+      rows.map(async (row) => {
+        if (row.source !== 'lcu') return row
+        const full = await this._completeGame(row, request)
+        return full && matchesLcuPage(full.data, row.data) ? full : row
+      })
+    )
+  }
+
+  private _completeGame(page: LcuGameSummary, request: HistoryRequest) {
+    const { gameId } = page
+    const { queueKeeper, leagueClient, logger } = this._context
+    const key = `lcu:${gameId}`
+    const cached = this._gameSummaryLruMap.get(key)
+    if (cached?.source === 'lcu') {
+      if (matchesLcuPage(cached.data, page.data)) return cached
+      this._gameSummaryLruMap.delete(key)
+    }
+    request.summaries.add(gameId)
+    const pending = this._summaries.get(gameId)
+    if (pending) {
+      pending.readers.add(request)
+      return pending.result
+    }
+    const readers = new Set([request])
+    const result = queueKeeper
+      .add(
+        'misc',
+        `lcu-game-summary:${gameId}`,
+        ({ signal }) => leagueClient.api.matchHistory.getGame(gameId, { signal }),
+        { priority: Infinity, tags: ['game-summary', 'lcu', `part-of:${gameId}`] }
+      )
+      .then(({ data }) => {
+        if (data.gameId !== gameId || this._summaries.get(gameId)?.readers !== readers) return
+        const row: LcuGameSummary = { gameId, source: 'lcu', data }
+        this._gameSummaryLruMap.set(key, row)
+        return row
+      })
+      .catch((error) => {
+        if (!isAbortError(error)) logger.warn('Error loading game summary', error, gameId)
+        return undefined
+      })
+      .finally(() => {
+        if (this._summaries.get(gameId)?.readers === readers) this._summaries.delete(gameId)
+      })
+    this._summaries.set(gameId, { readers, result })
+    return result
+  }
+
+  async loadGameDetails(
+    gameIds: number[],
+    options: { force?: boolean; apiSource: Source; priority?: number } = { apiSource: 'lcu' }
+  ) {
+    const { force, apiSource, priority } = options
+    const { ipc, leagueClient, logger, queueKeeper, sgp, state } = this._context
+    const scope = state.gameDetails
+    await Promise.allSettled(
+      gameIds.map(async (gameId) => {
+        if ((scope[gameId]?.source === apiSource && !force) || this._details.has(gameId)) return
+        const key = `${apiSource}:${gameId}`
+        const request = { source: apiSource }
+        this._details.set(gameId, request)
+        const taskId = `${apiSource}-game-details:${gameId}`
+        const taskOptions = {
+          priority: priority ?? ONGOING_GAME_LOADING_PRIORITY.GAME_DETAILS,
+          tags: [String(gameId), 'game-details', apiSource]
         }
-
-        state.setMatchHistoryLoadingState(puuid, 'loading')
-
-        const { data } = await queueKeeper.add(
-          'match-history',
-          `lcu-match-history:${puuid}`,
-          () =>
-            leagueClient.api.matchHistory.getMatchHistory(
-              puuid,
-              params.startIndex ?? 0,
-              (params.count ?? 20) - 1
-            ),
-          {
-            priority: ONGOING_GAME_LOADING_PRIORITY.MATCH_HISTORY,
-            tags: [puuid, 'match-history', 'lcu']
-          }
-        )
-
-        const detailedGameMap: Record<number, LcuGameSummary> = {}
-        const completeGame = async (gameId: number) => {
-          const cached = this._gameSummaryLruMap.get(`lcu:${gameId}`) as LcuGameSummary | undefined
-
-          if (cached) {
-            detailedGameMap[gameId] = cached
-            return
-          }
-
-          if (queueKeeper.hasTask(`lcu-game-summary:${gameId}`)) {
-            logger.debug('Game summary already in queue', 'lcu', gameId)
-            return
-          }
-
-          try {
-            const { data } = await queueKeeper.add(
-              'misc',
-              `lcu-game-summary:${gameId}`,
-              () => leagueClient.api.matchHistory.getGame(gameId),
-              {
-                priority: Infinity,
-                tags: [puuid, 'game-summary', 'lcu', `part-of:${gameId}`]
-              }
-            )
-
-            this._gameSummaryLruMap.set(`lcu:${gameId}`, {
-              gameId,
-              source: 'lcu',
-              data
-            } satisfies LcuGameSummary)
-
-            detailedGameMap[gameId] = { gameId, source: 'lcu', data }
-          } catch (error) {
-            if (isAbortError(error)) {
-              logger.info('Game summary loading aborted', puuid, gameId)
-              return
+        try {
+          let row = this._gameDetailsLruMap.get(key)
+          if (!row) {
+            if (apiSource === 'sgp') {
+              const { data } = await queueKeeper.add(
+                'match-history',
+                taskId,
+                ({ signal }) =>
+                  sgp.api.matchHistoryQuery.getGameDetailsByGameId(gameId, { signal }),
+                taskOptions
+              )
+              if (data.json?.gameId !== gameId || !sgp.state.isTokenReady) return
+              row = { data, gameId, source: 'sgp' }
+            } else {
+              const { data } = await queueKeeper.add(
+                'misc',
+                taskId,
+                ({ signal }) => leagueClient.api.matchHistory.getTimeline(gameId, { signal }),
+                taskOptions
+              )
+              row = { data, gameId, source: 'lcu' }
             }
-
-            logger.warn('Error loading game summary', error, puuid, gameId)
           }
+          if (
+            this._details.get(gameId) !== request ||
+            scope !== state.gameDetails ||
+            state.apiShouldUse !== apiSource
+          )
+            return
+          this._gameDetailsLruMap.set(key, row)
+          runInAction(() => {
+            scope[gameId] = row
+          })
+          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'game-details-loaded', gameId, row)
+        } catch (error) {
+          if (!isAbortError(error)) logger.warn('Error loading game details', error, gameId)
+        } finally {
+          if (this._details.get(gameId) === request) this._details.delete(gameId)
         }
+      })
+    )
+  }
 
-        await Promise.allSettled(data.games.games.map((g) => completeGame(g.gameId)))
+  private _encounters() {
+    const { leagueClient, state } = this._context
+    const auth = leagueClient.state.auth
+    const self = leagueClient.data.summoner.me?.puuid
+    return Object.values(state.savedInfo).flatMap((info) =>
+      info.encounteredGames.data.filter(
+        (row) =>
+          row.selfPuuid === self &&
+          row.region === auth?.region &&
+          row.rsoPlatformId === auth?.rsoPlatformId
+      )
+    )
+  }
 
-        const games = data.games.games.map(
-          (g) => detailedGameMap[g.gameId] || { gameId: g.gameId, source: 'lcu', data: g }
-        )
-
-        const toBeLoaded = {
-          data: games,
-          params,
-          source: 'lcu' as 'sgp' | 'lcu'
-        }
-
-        runInAction(() => (state.matchHistory[puuid] = toBeLoaded))
-        ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'match-history-loaded', puuid, toBeLoaded)
-        state.setMatchHistoryLoadingState(puuid, 'loaded')
-
-        logger.info('Load player match history completed: LCU API', puuid)
-      } catch (error) {
-        if (isAbortError(error)) {
-          logger.info('Player match history loading aborted', puuid)
-          return
-        }
-
-        logger.warn('Error loading player match history', error, puuid)
-        state.setMatchHistoryLoadingState(puuid, 'error')
+  /** A just-ended match may still be propagating. Retry a recent 404 once, only while needed. */
+  private _retryRecent(gameId: number, apiSource: Source) {
+    const { state } = this._context
+    const scope = state.additionalGame
+    const recent = this._encounters().some(
+      (game) =>
+        game.gameId === gameId &&
+        Date.now() - game.updateAt.getTime() >= 0 &&
+        Date.now() - game.updateAt.getTime() < 120_000
+    )
+    if (!recent || this._retryTimers.has(gameId)) return
+    const timer = setTimeout(() => {
+      this._retryTimers.delete(gameId)
+      if (
+        scope === state.additionalGame &&
+        apiSource === state.apiShouldUse &&
+        this._encounters().some((game) => game.gameId === gameId)
+      ) {
+        void this.loadAdditionalGame([gameId], { apiSource, retry: true })
       }
-    }
+    }, 30_000)
+    this._retryTimers.set(gameId, timer)
+  }
+
+  async loadAdditionalGame(gameIds: number[], options: { apiSource: Source; retry?: boolean }) {
+    const { apiSource, retry } = options
+    const { ipc, leagueClient, logger, queueKeeper, sgp, state } = this._context
+    if (apiSource === 'sgp' && !sgp.state.isTokenReady) return
+    const scope = state.additionalGame
+    await Promise.allSettled(
+      gameIds.map(async (gameId) => {
+        const taskId = `${apiSource}-additional-game-summary:${gameId}`
+        const key = `${apiSource}:${gameId}`
+        if (
+          scope[gameId]?.source === apiSource ||
+          queueKeeper.hasTask(taskId) ||
+          this._retryTimers.has(gameId)
+        )
+          return
+        const taskOptions = {
+          priority: Infinity,
+          tags: [String(gameId), 'additional-game-summary', apiSource]
+        }
+        try {
+          let row = this._gameSummaryLruMap.get(key)
+          if (!row) {
+            if (apiSource === 'sgp') {
+              const { data } = await queueKeeper.add(
+                'misc',
+                taskId,
+                ({ signal }) =>
+                  sgp.api.matchHistoryQuery.getGameSummaryByGameId(gameId, { signal }),
+                taskOptions
+              )
+              if (data.json?.gameId !== gameId || !sgp.state.isTokenReady) return
+              row = { data, gameId, source: 'sgp' }
+            } else {
+              const { data } = await queueKeeper.add(
+                'misc',
+                taskId,
+                ({ signal }) => leagueClient.api.matchHistory.getGame(gameId, { signal }),
+                taskOptions
+              )
+              if (data.gameId !== gameId) return
+              row = { data, gameId, source: 'lcu' }
+            }
+          }
+          if (
+            scope !== state.additionalGame ||
+            state.apiShouldUse !== apiSource ||
+            !this._encounters().some((game) => game.gameId === gameId)
+          )
+            return
+          this._gameSummaryLruMap.set(key, row)
+          runInAction(() => {
+            scope[gameId] = row
+          })
+          ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'additional-game-loaded', gameId, row)
+        } catch (error) {
+          if (
+            isAbortError(error) ||
+            scope !== state.additionalGame ||
+            state.apiShouldUse !== apiSource
+          )
+            return
+          if (!retry && isAxiosError(error) && error.response?.status === 404)
+            this._retryRecent(gameId, apiSource)
+          else logger.warn('Error loading additional game', error, gameId)
+        }
+      })
+    )
   }
 }

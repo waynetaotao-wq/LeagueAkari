@@ -54,6 +54,8 @@ describe('buildReviewCoachSystemPrompt', () => {
       expect(prompt).toContain('不要因为「卷入 我方 1 名」就说他是一个人')
       // the label the baseline section really uses
       expect(prompt).toContain('「最突出的项目」那几条更值得看')
+      expect(prompt).toContain('标明样本少的项目只复述数字')
+      expect(prompt).toContain('全部段位、其他队列、上赛季或不同版本')
       expect(prompt).not.toContain('明显偏离')
       // a better choice is not invented when the document cannot show one
       expect(prompt).toContain('资料不足以判断更好的选择时照实说，并说清还缺什么')
@@ -96,7 +98,7 @@ describe('buildReviewCoachSystemPrompt', () => {
       expect(prompt).toContain('逐项判断时依次看四件事，越靠前分量越重')
       expect(prompt).toContain('这一局里它实际做了什么')
       expect(prompt).toContain('它起作用的条件这一局存不存在')
-      expect(prompt).toContain('「同段位统计」只说明相关，不说明因果')
+      expect(prompt).toContain('「排位参考统计」只说明相关，不说明因果')
       // the same choice is right in one game and wrong in another: it turns on whether the
       // lane can be killed, and an in-between matchup is a bet that has to be named
       expect(prompt).toContain('先回答一个问题：这个对位在对线期杀不杀得掉')

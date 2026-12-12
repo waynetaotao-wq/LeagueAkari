@@ -16,10 +16,10 @@
           {{ t('title') }}
           <div class="studio-subtitle">{{ t('subtitle') }}</div>
         </div>
-        <NRadioGroup v-model:value="activeTab" size="small" aria-label="复盘工作区">
-          <NRadioButton value="match">单局复盘</NRadioButton>
-          <NRadioButton value="matchups">对位档案</NRadioButton>
-          <NRadioButton value="conversion">领先兑现</NRadioButton>
+        <NRadioGroup v-model:value="activeTab" size="small" :aria-label="t('tabs.area')">
+          <NRadioButton value="match">{{ t('tabs.match') }}</NRadioButton>
+          <NRadioButton value="matchups">{{ t('tabs.matchups') }}</NRadioButton>
+          <NRadioButton value="conversion">{{ t('tabs.conversion') }}</NRadioButton>
           <NRadioButton value="deaths">{{ t('tabs.deaths') }}</NRadioButton>
           <NRadioButton value="gap">{{ t('tabs.gap') }}</NRadioButton>
           <NRadioButton v-if="isSelf" value="rank">{{ t('tabs.rank') }}</NRadioButton>
@@ -178,67 +178,76 @@
       </div>
 
       <div
-        v-if="activeTab !== 'rank' && (busy || canceled || progress.failed)"
+        v-if="activeTab !== 'rank' && (batchBusy || remaining || historyInterrupted)"
         class="load-progress"
         role="status"
         aria-live="polite"
       >
         <div class="progress-heading">
-          <span>{{ progressTitle }}</span
-          ><NButton v-if="busy" size="tiny" secondary @click="stopLoading">取消读取</NButton
-          ><NButton
-            v-else-if="canceled && lastOperation === 'timelines'"
+          <span>{{ progressTitle }}</span>
+          <NButton v-if="batchBusy" size="tiny" secondary @click="cancelBatch()">{{
+            t('loading.cancelBatch')
+          }}</NButton>
+          <NButton
+            v-else-if="remaining"
             size="tiny"
             secondary
             :disabled="!availability.ready"
             @click="resumeBatch"
-            >继续未完成对局</NButton
+            >{{ t('loading.resume', { games: remaining }) }}</NButton
+          >
+          <NButton
+            v-else-if="historyInterrupted && !batchError"
+            size="tiny"
+            secondary
+            :disabled="!availability.ready"
+            @click="readHistory"
+            >{{ t('loading.retryHistory') }}</NButton
           >
         </div>
         <NProgress
-          v-if="busy"
+          v-if="batchBusy"
           type="line"
           :percentage="progressPercentage"
           :show-indicator="false"
         />
-        <div class="studio-muted">{{ progressDetail }}</div>
-        <div v-if="progress.truncated" class="studio-muted">
-          本次仅覆盖已读取或所选数量的对局，不是该玩家的全部历史。
+        <div v-if="batchBusy" class="studio-muted">{{ progressDetail }}</div>
+        <div v-if="progress.truncated && batchBusy" class="studio-muted">
+          {{ t('loading.partial') }}
         </div>
       </div>
-      <NAlert v-if="error && activeTab !== 'rank'" type="warning" :show-icon="false"
-        ><div class="error-content">
-          <span>{{ error }}</span
-          ><NButton
-            v-if="activeTab === 'match' && selectedGameId"
+      <NAlert v-if="batchError && activeTab !== 'rank'" type="warning" :show-icon="false">
+        <div class="error-content">
+          <span>{{ batchError }}</span>
+          <NButton
+            v-if="!remaining"
             size="tiny"
             secondary
-            :disabled="busy || !availability.ready"
-            @click="openMatch(selectedGameId, true)"
-            >重试此局</NButton
-          ><NButton
-            v-else
-            size="tiny"
-            secondary
-            :disabled="busy || !availability.ready"
+            :disabled="batchBusy || !availability.ready"
             @click="readHistory"
-            >重试读取摘要</NButton
+            >{{ t('loading.retryHistory') }}</NButton
           >
-        </div></NAlert
-      >
+        </div>
+      </NAlert>
+      <NAlert v-if="singleError && activeTab === 'match'" type="warning" :show-icon="false">
+        <div class="error-content">
+          <span>{{ singleError }}</span>
+          <NButton
+            v-if="selectedGameId"
+            size="tiny"
+            secondary
+            :disabled="singleBusy || !availability.ready"
+            @click="openMatch(selectedGameId, true)"
+            >{{ t('loading.retrySingle') }}</NButton
+          >
+        </div>
+      </NAlert>
       <NCollapse v-if="failures.length && activeTab !== 'rank'"
         ><NCollapseItem :title="`${failures.length} 场未能分析 · 已从统计排除`" name="failures"
           ><div class="failure-list">
             <div v-for="failure in failures" :key="failure.gameId" class="studio-muted">
               对局 {{ failure.gameId }} · {{ failure.reason }}
             </div>
-            <NButton
-              size="small"
-              secondary
-              :disabled="busy || !availability.ready"
-              @click="resumeBatch"
-              >重试未完成对局</NButton
-            >
           </div></NCollapseItem
         ></NCollapse
       >
@@ -258,9 +267,9 @@
                 :options="matchOptions"
                 filterable
                 size="small"
-                :disabled="busy || !availability.ready"
-                placeholder="选择一场对局，展开地图与关键片段"
-                aria-label="选择复盘对局"
+                :disabled="!availability.ready"
+                :placeholder="t('matchHeader.selector')"
+                :aria-label="t('matchHeader.selector')"
                 @update:value="openMatch($event)"
               /><NButton
                 size="small"
@@ -274,12 +283,21 @@
                 secondary
                 :disabled="busy || !availability.ready"
                 @click="openMatch(selectedMatch.meta.gameId, true)"
-                >重新读取</NButton
+                >{{ t('matchHeader.reload') }}</NButton
               >
             </div>
-            <div v-if="progress.phase === 'single'" class="single-loading">
+            <NAlert
+              v-if="!singleBusy && selectedMatch?.digest?.itemsKnown === false"
+              type="info"
+              :show-icon="false"
+              >{{ t('loading.missingItems') }}</NAlert
+            >
+            <div v-if="singleBusy" class="single-loading">
               <NSpin size="medium" /><strong>{{ t('preparing') }}</strong
               ><span class="studio-muted">{{ t('preparingHint') }}</span>
+              <NButton size="small" secondary @click="cancelSingle">{{
+                t('loading.cancelSingle')
+              }}</NButton>
             </div>
             <ReviewMatchView
               v-else-if="selectedMatch"
@@ -297,7 +315,7 @@
                 :key="game.gameId"
                 block
                 class="recent-game"
-                :disabled="busy || !availability.ready"
+                :disabled="!availability.ready"
                 @click="openMatch(game.gameId)"
               >
                 <div class="recent-game-content">
@@ -305,7 +323,7 @@
                   <div class="recent-game-copy">
                     <NText strong
                       >{{ resources.champions.name(game.championId) }} ·
-                      {{ REVIEW_POSITION_LABELS[game.position] }}</NText
+                      {{ t(`role.${game.position}`) }}</NText
                     ><NText depth="3" class="text-xs"
                       >{{ reviewDate(game.gameCreation) }} ·
                       {{ resources.queues.name(game.queueId) }} · {{ game.patch }}</NText
@@ -416,6 +434,7 @@
 <script setup lang="ts">
 import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resource'
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
+import { useSgpStore } from '@renderer-shared/shards/sgp/store'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { useTranslation } from 'i18next-vue'
 import {
@@ -443,7 +462,7 @@ import ReviewOutcomeGap from './ReviewOutcomeGap.vue'
 import ReviewRankLog from './ReviewRankLog.vue'
 import { MAX_REVIEW_ARCHIVE_GAMES } from './archive'
 import { matchesReviewCandidate, type ReviewCandidate } from './data-loader'
-import { REVIEW_POSITION_LABELS, reviewDate } from './review-display'
+import { reviewDate } from './review-display'
 import { getReviewBroadenOffer, getReviewDefaultContext } from './review-selection'
 import { filterReviewMatches } from './statistics'
 import type { ReviewFilter, ReviewPosition } from './types'
@@ -473,14 +492,21 @@ const {
   archiveError,
   progress,
   failures,
-  error,
+  batchError,
+  singleError,
   busy,
+  singleBusy,
+  batchBusy,
+  interruption,
+  historyInterrupted,
+  remaining,
   scanHistory,
   analyze,
   loadMatch,
   retryFailed,
   retryArchive,
-  cancel
+  cancelSingle,
+  cancelBatch
 } = useReviewData({
   puuid: () => props.puuid,
   sgpServerId: () => props.sgpServerId,
@@ -493,7 +519,13 @@ watch(activeTab, (tab) => visitedTabs.value.add(tab))
 const isAnalysisTab = computed(() => activeTab.value !== 'match' && activeTab.value !== 'rank')
 /** 上分日志只记录登录账号本人，查看别人时不出现。 */
 const leagueClient = useLeagueClientStore()
-const isSelf = computed(() => !!props.puuid && props.puuid === leagueClient.summoner.me?.puuid)
+const sgpStore = useSgpStore()
+const isSelf = computed(
+  () =>
+    !!props.puuid &&
+    props.puuid === leagueClient.summoner.me?.puuid &&
+    props.sgpServerId === sgpStore.availability.sgpServerId
+)
 watch(isSelf, (self) => {
   if (!self && activeTab.value === 'rank') activeTab.value = 'match'
 })
@@ -509,9 +541,7 @@ const patch = ref<string | null>(null)
 const limit = ref<20 | 40 | 60>(20)
 const sampleSource = ref<'session' | 'archive'>('archive')
 const selectedGameId = ref<number | null>(props.initialGameId ?? null)
-const canceled = ref(false)
 const filtersTouched = ref(false)
-const lastOperation = ref<'history' | 'timelines' | 'single'>('history')
 let initialRequestKey = ''
 const limitOptions = [20, 40, 60].map((value) => ({ label: `最近 ${value} 场`, value }))
 const filter = computed<ReviewFilter>(() => ({
@@ -540,7 +570,7 @@ const heroMetadata = computed(() =>
 )
 const positionOptions = computed(() =>
   [...new Set(heroMetadata.value.map((meta) => meta.position))].map((value) => ({
-    label: REVIEW_POSITION_LABELS[value],
+    label: t(`role.${value}`),
     value
   }))
 )
@@ -644,12 +674,12 @@ const selectableGames = computed(() => {
 const matchOptions = computed(() =>
   selectableGames.value.map((meta) => ({
     value: meta.gameId,
-    label: `${reviewDate(meta.gameCreation)} · ${resources.champions.name(meta.championId)} / ${REVIEW_POSITION_LABELS[meta.position]} · ${meta.win ? '胜' : '负'} · ${meta.gameId}`
+    label: `${reviewDate(meta.gameCreation)} · ${resources.champions.name(meta.championId)} / ${t(`role.${meta.position}`)} · ${t(meta.win ? 'matchHeader.win' : 'matchHeader.loss')} · ${meta.gameId}`
   }))
 )
 const contextTitle = computed(() =>
   championId.value
-    ? `${resources.champions.name(championId.value)} · ${REVIEW_POSITION_LABELS[position.value]}${opponentChampionId.value ? ` · 对 ${resources.champions.name(opponentChampionId.value)}` : ''} · ${patch.value || '全部版本'} · ${queueId.value ? resources.queues.name(queueId.value) : '全部队列'}`
+    ? `${resources.champions.name(championId.value)} · ${t(`role.${position.value}`)}${opponentChampionId.value ? ` · 对 ${resources.champions.name(opponentChampionId.value)}` : ''} · ${patch.value || '全部版本'} · ${queueId.value ? resources.queues.name(queueId.value) : '全部队列'}`
     : '选择英雄和位置，建立可回溯的训练档案'
 )
 const sampleDescription = computed(() => {
@@ -680,21 +710,24 @@ const progressPercentage = computed(() =>
       )
     : 0
 )
-const progressTitle = computed(() =>
-  canceled.value
-    ? '已取消，已取得的结果仍可查看'
-    : progress.value.phase === 'history'
-      ? '正在读取历史摘要'
-      : progress.value.phase === 'timelines'
-        ? '正在分析时间线'
-        : progress.value.phase === 'single'
-          ? '正在读取单局复盘'
-          : '读取结果'
-)
+const progressTitle = computed(() => {
+  if (batchBusy.value)
+    return t(progress.value.phase === 'history' ? 'loading.history' : 'loading.timelines')
+  if (remaining.value) return t(`loading.${interruption.value ?? 'incomplete'}`)
+  return t('loading.historyInterrupted')
+})
 const progressDetail = computed(() =>
-  (progress.value.phase === 'idle' ? lastOperation.value : progress.value.phase) === 'history'
-    ? `已扫描 ${progress.value.scanned} 场摘要，${candidates.value.length} 场符合基础条件，排除 ${progress.value.skipped} 场。`
-    : `已扫描 ${progress.value.scanned} 场摘要；本轮尝试 ${progress.value.attempted} / ${progress.value.target} 场时间线，成功 ${progress.value.succeeded} 场，失败 ${progress.value.failed} 场。`
+  progress.value.phase === 'history'
+    ? t('loading.historyProgress', {
+        scanned: progress.value.scanned,
+        skipped: progress.value.skipped
+      })
+    : t('loading.batchProgress', {
+        attempted: progress.value.attempted,
+        target: progress.value.target,
+        succeeded: progress.value.succeeded,
+        failed: progress.value.failed
+      })
 )
 
 watch(
@@ -757,8 +790,6 @@ watch(
     selectedGameId.value = props.initialGameId ?? null
     matchFocus.value = null
     filtersTouched.value = false
-    lastOperation.value = 'history'
-    canceled.value = false
     initialRequestKey = ''
   }
 )
@@ -783,14 +814,10 @@ watch(
 )
 
 async function readHistory() {
-  canceled.value = false
   expandedControls.value = ['history']
-  lastOperation.value = 'history'
   await scanHistory()
 }
 async function analyzeHistory() {
-  canceled.value = false
-  lastOperation.value = 'timelines'
   sampleSource.value = 'session'
   if (activeTab.value === 'match') activeTab.value = 'matchups'
   expandedControls.value = []
@@ -819,18 +846,10 @@ async function openMatch(gameId: number, refresh = false, focusTimestamp?: numbe
     focusTimestamp === undefined ? null : { gameId, timestamp: focusTimestamp, token: ++focusToken }
   selectedGameId.value = gameId
   activeTab.value = 'match'
-  canceled.value = false
-  lastOperation.value = 'single'
   await loadMatch(gameId, refresh)
 }
 const openDeath = (gameId: number, timestamp: number) => openMatch(gameId, false, timestamp)
-function stopLoading() {
-  canceled.value = true
-  cancel()
-}
 async function resumeBatch() {
-  canceled.value = false
-  lastOperation.value = 'timelines'
   await retryFailed()
 }
 </script>
@@ -985,18 +1004,30 @@ async function resumeBatch() {
   flex-wrap: wrap;
   padding: 6px 20px 6px 4px;
 }
-/*
- * 页签增多后，极窄窗口里让页签组自身横向滚动，不撑出弹窗。
- * 按钮的描边和文字行框会比页签组高出 1px：只开横向滚动会连带出现一截竖向滚动条，
- * 所以纵向固定不滚动，并用 1px 内边距（外边距抵消）容纳描边，避免被裁掉。
- */
 .studio-header :deep(.n-radio-group) {
+  display: flex;
+  flex-wrap: wrap;
   max-width: 100%;
-  margin: -1px;
-  padding: 1px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: thin;
+  height: auto;
+  row-gap: 6px;
+}
+.studio-header :deep(.n-radio-button) {
+  flex: auto;
+  text-align: center;
+}
+@media (max-width: 880px) {
+  .studio-header {
+    gap: 10px;
+    padding-right: 6px;
+  }
+  .studio-header :deep(.n-radio-group) {
+    width: 100%;
+  }
+  .studio-header :deep(.n-radio-button) {
+    padding-inline: 6px;
+    font-size: 12px;
+    flex-basis: 28%;
+  }
 }
 .studio-views {
   min-width: 0;
@@ -1037,6 +1068,12 @@ async function resumeBatch() {
   padding: 90px 16px;
 }
 @media (max-width: 720px) {
+  .match-selector {
+    flex-wrap: wrap;
+  }
+  .match-selector :deep(.n-select) {
+    flex-basis: 100%;
+  }
   .filter-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

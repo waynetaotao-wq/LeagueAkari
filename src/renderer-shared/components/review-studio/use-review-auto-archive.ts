@@ -116,6 +116,9 @@ export function useReviewAutoArchive() {
     const target = { ...identity.value }
     const key = identityKey.value
     const isCatchUp = caughtUpKey !== key
+    const maxGames = isCatchUp
+      ? REVIEW_AUTO_ARCHIVE_CATCH_UP_MAX_GAMES
+      : REVIEW_AUTO_ARCHIVE_MAX_GAMES
     let skippedGames = skipped.get(key)
     if (!skippedGames) skipped.set(key, (skippedGames = new Set()))
     let failedGames = failures.get(key)
@@ -137,13 +140,12 @@ export function useReviewAutoArchive() {
         historyCount: isCatchUp
           ? REVIEW_AUTO_ARCHIVE_CATCH_UP_HISTORY_COUNT
           : REVIEW_AUTO_ARCHIVE_HISTORY_COUNT,
-        maxGames: isCatchUp
-          ? REVIEW_AUTO_ARCHIVE_CATCH_UP_MAX_GAMES
-          : REVIEW_AUTO_ARCHIVE_MAX_GAMES,
+        maxGames,
         skipped: skippedGames,
         failures: failedGames
       })
-      caughtUpKey = key
+      // Preserve the full catch-up window until we have really examined its tail.
+      if (!result.blocked && !result.remaining && !result.failed) caughtUpKey = key
       if (result.archived || result.failed) {
         logger.info(
           NAMESPACE,
@@ -151,7 +153,8 @@ export function useReviewAutoArchive() {
         )
       }
       // 还有没读完的就接着读，直到补齐。
-      if (result.remaining > 0 && result.archived > 0) isQueued = true
+      if (!result.blocked && result.remaining > 0 && result.archived + result.failed === maxGames)
+        isQueued = true
     } catch (error) {
       if (!isReviewAbort(error)) {
         logger.warn(NAMESPACE, `Auto archive did not finish: ${(error as Error)?.message ?? error}`)

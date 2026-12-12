@@ -15,7 +15,13 @@ import {
   watch
 } from 'vue'
 
-import { type ReviewArchiveScope, readReviewArchive, writeReviewArchive } from './archive'
+import {
+  MAX_REVIEW_ARCHIVE_GAMES,
+  type ReviewArchiveScope,
+  readReviewArchive,
+  retainReviewItems,
+  writeReviewArchive
+} from './archive'
 import {
   type ReviewCandidate,
   type ReviewIdentity,
@@ -28,6 +34,7 @@ import {
 } from './data-loader'
 import { isReviewCoreItem } from './match-facts'
 import { classifyReviewItem } from './match-report'
+import { takeReviewCard } from './review-card'
 import type { ReviewFilter, ReviewMatch } from './types'
 
 function initialProgress(): ReviewLoadProgress {
@@ -56,6 +63,8 @@ export function useReviewData(options: {
   const targetServer = computed(() => toValue(options.sgpServerId) || sgps.availability.sgpServerId)
   const sgpStatus = useSgpApiStatus(targetServer)
   const identity = computed<ReviewIdentity>(() => ({
+    ownerPuuid: lcs.summoner.me?.puuid,
+    ownerServerId: sgps.availability.sgpServerId,
     puuid: toValue(options.puuid),
     sgpServerId: targetServer.value
   }))
@@ -73,7 +82,7 @@ export function useReviewData(options: {
     }
   })
   const availability = computed(() => {
-    if (!identity.value.puuid || !identity.value.sgpServerId)
+    if (!identity.value.ownerPuuid || !identity.value.puuid || !identity.value.sgpServerId)
       return { ready: false, kind: 'identity' as const, reason: '请先连接客户端并选择研究对象' }
     const targetConfig = sgps.leagueServers.servers[identity.value.sgpServerId]
     if (!sgpStatus.value.canUse || !targetConfig?.matchHistory)
@@ -137,43 +146,100 @@ export function useReviewData(options: {
   const archiveError = ref('')
   const progress = ref(initialProgress())
   const failures = shallowRef<ReviewLoadFailure[]>([])
-  const error = ref('')
-  const busy = computed(() => progress.value.phase !== 'idle')
+  const batchError = ref('')
+  const singleError = ref('')
+  const error = computed(() => singleError.value || batchError.value)
+  const singleBusy = ref(false)
+  const batchBusy = computed(() => progress.value.phase !== 'idle')
+  const busy = computed(() => singleBusy.value || batchBusy.value)
   let summaries = new Map<number, SgpGameSummaryLol>()
   const historyReady = ref(false)
   let historyScanned = 0
   let historySkipped = 0
   let historyTruncated = false
-  let sequence = 0
   let archiveSequence = 0
-  let controller: AbortController | null = null
-  let lastRequested: number[] = []
+  let batch: AbortController | null = null
+  let single: AbortController | null = null
+  const lastRequested = shallowRef<number[]>([])
+  const unfinished = computed(() => {
+    const completed = new Set(matches.value.map((match) => match.meta.gameId))
+    return lastRequested.value.filter((id) => !completed.has(id))
+  })
+  const remaining = computed(() => unfinished.value.length)
+  type Interrupted = 'token' | 'closed' | 'cancelled' | 'unavailable'
+  const interruption = ref<Interrupted | null>(null)
+  const historyInterrupted = ref(false)
+  let completedBatch: Map<number, ReviewMatch> | null = null
 
-  function cancel() {
-    sequence++
-    controller?.abort()
-    controller = null
-    if (progress.value.phase === 'history') progress.value.truncated = true
+  function cancelBatch(reason: Interrupted = 'cancelled') {
+    if (!batch) return
+    if (progress.value.phase === 'history') {
+      progress.value.truncated = true
+      historyInterrupted.value = true
+    } else if (remaining.value) interruption.value = reason
+    batch.abort()
+    batch = null
     progress.value.phase = 'idle'
   }
 
-  function begin(phase: ReviewLoadProgress['phase']) {
-    cancel()
+  function cancelSingle() {
+    single?.abort()
+    single = null
+    singleBusy.value = false
+  }
+
+  function cancel(reason: Interrupted = 'cancelled') {
+    cancelBatch(reason)
+    cancelSingle()
+  }
+
+  function begin(phase: 'history' | 'timelines' | 'single') {
+    const foreground = phase === 'single'
+    if (foreground) cancelSingle()
+    else cancelBatch()
     if (!toValue(options.active)) return null
+    const message = foreground ? singleError : batchError
     if (!availability.value.ready) {
-      error.value = availability.value.reason
+      message.value = availability.value.reason
       return null
     }
     const target = { ...identity.value }
-    const activeSequence = sequence
-    controller = new AbortController()
-    error.value = ''
-    progress.value = { ...initialProgress(), phase }
+    const scope = archiveScope.value
+    const controller = new AbortController()
+    message.value = ''
+    if (foreground) {
+      single = controller
+      singleBusy.value = true
+    } else {
+      batch = controller
+      historyInterrupted.value = false
+      progress.value = { ...initialProgress(), phase }
+    }
     return {
       target,
-      archiveScope: archiveScope.value ? { ...archiveScope.value } : null,
+      archiveScope: scope ? { ...scope } : null,
       signal: controller.signal,
-      current: () => sequence === activeSequence && !controller?.signal.aborted
+      current: () =>
+        !controller.signal.aborted &&
+        (foreground ? single : batch) === controller &&
+        identity.value.ownerPuuid === target.ownerPuuid &&
+        identity.value.ownerServerId === target.ownerServerId &&
+        identity.value.puuid === target.puuid &&
+        identity.value.sgpServerId === target.sgpServerId &&
+        scope?.ownerPuuid === archiveScope.value?.ownerPuuid &&
+        scope?.ownerServerId === archiveScope.value?.ownerServerId &&
+        toValue(options.active) &&
+        availability.value.ready,
+      finish: () => {
+        if (foreground && controller === single) {
+          singleBusy.value = false
+          single = null
+        }
+        if (!foreground && controller === batch) {
+          progress.value.phase = 'idle'
+          batch = null
+        }
+      }
     }
   }
 
@@ -184,25 +250,41 @@ export function useReviewData(options: {
       .filter((candidate): candidate is ReviewCandidate => candidate !== null)
       .sort((a, b) => b.gameCreation - a.gameCreation || b.gameId - a.gameId)
   }
+  // Writes are serialized by archive.ts. A later successful write of another game
+  // must not hide a disk error or lose the earlier game when the user presses Retry.
+  const unsaved = new Map<number, ReviewMatch>()
+  function syncArchiveStatus() {
+    archiveStatus.value = unsaved.size ? 'error' : 'saved'
+    archiveError.value = unsaved.size ? `还有 ${unsaved.size} 场未能保存到本机，请重试保存` : ''
+  }
 
   async function persistMatches(values: ReviewMatch[], scope = archiveScope.value) {
     if (!scope || values.length === 0) return
     const isCurrentScope = () => JSON.stringify(scope) === JSON.stringify(archiveScope.value)
     const currentSequence = isCurrentScope() ? ++archiveSequence : -1
-    if (isCurrentScope()) {
-      archiveStatus.value = 'saving'
-      archiveError.value = ''
-    }
+    if (isCurrentScope()) archiveStatus.value = 'saving'
     try {
       const saved = await writeReviewArchive(settings, scope, values)
-      if (!isCurrentScope() || currentSequence !== archiveSequence) return
+      if (!isCurrentScope() || currentSequence < 0) return
+      for (const match of values) unsaved.delete(match.meta.gameId)
+      if (currentSequence !== archiveSequence) return
       archivedMatches.value = saved.map((record) => record.match)
-      archiveStatus.value = 'saved'
     } catch {
-      if (!isCurrentScope() || currentSequence !== archiveSequence) return
-      archiveStatus.value = 'error'
-      archiveError.value = '长期档案保存失败，当前结果仍保留在页面，请重试保存'
+      if (!isCurrentScope() || currentSequence < 0) return
+      for (const match of values) {
+        // Keep only the data used by the archive, never hold whole timelines on a disk error.
+        unsaved.set(match.meta.gameId, {
+          ...match,
+          frames: [],
+          participants: [],
+          moments: [],
+          report: undefined
+        })
+        if (unsaved.size > MAX_REVIEW_ARCHIVE_GAMES) unsaved.delete(unsaved.keys().next().value!)
+      }
+      if (currentSequence !== archiveSequence) return
     }
+    syncArchiveStatus()
   }
 
   /**
@@ -211,18 +293,21 @@ export function useReviewData(options: {
   async function loadArchive(keepShown = false) {
     const scope = archiveScope.value
     const currentSequence = ++archiveSequence
-    if (!keepShown) archivedMatches.value = []
+    if (!keepShown) {
+      archivedMatches.value = []
+      unsaved.clear()
+      archiveError.value = ''
+    }
     if (!scope) {
       archiveStatus.value = 'idle'
       return
     }
     if (!keepShown) archiveStatus.value = 'loading'
-    archiveError.value = ''
     try {
       const stored = await readReviewArchive(settings, scope)
       if (currentSequence !== archiveSequence) return
       archivedMatches.value = stored.map((record) => record.match)
-      archiveStatus.value = 'saved'
+      syncArchiveStatus()
     } catch {
       if (currentSequence !== archiveSequence) return
       archiveStatus.value = 'error'
@@ -233,17 +318,30 @@ export function useReviewData(options: {
   async function scanInto(run: NonNullable<ReturnType<typeof begin>>) {
     progress.value.phase = 'history'
     progress.value.target = 500
+    const refreshing = historyReady.value
     const result = await loader.scanHistory(run.target, run.signal, (scanned, skipped, partial) => {
       if (!run.current()) return
+      progress.value.scanned = scanned
+      progress.value.skipped = skipped
+      // Keep the previous complete list until the replacement is ready.
+      if (refreshing) return
       historyReady.value = true
       historyScanned = scanned
       historySkipped = skipped
       historyTruncated = true
-      progress.value.scanned = scanned
-      progress.value.skipped = skipped
       updateSummaries(partial)
     })
     if (!run.current()) return false
+    if (result.failure) {
+      const blocked = result.failure.kind === 'access' || result.failure.kind === 'rateLimited'
+      const message = refreshing
+        ? '已保留上次列表。'
+        : result.scanned
+          ? '已取得的部分仍可分析。'
+          : '请重试。'
+      batchError.value = `历史读取未完成：${result.failure.reason}。${message}`
+      if (refreshing || !result.scanned || blocked) return false
+    }
     updateSummaries(result.summaries)
     historyReady.value = true
     progress.value.scanned = result.scanned
@@ -252,8 +350,6 @@ export function useReviewData(options: {
     historyTruncated = result.truncated
     historyScanned = result.scanned
     historySkipped = result.skipped
-    if (result.failure)
-      error.value = `历史读取未完成：${result.failure.reason}。已取得的部分仍可分析。`
     return true
   }
 
@@ -263,10 +359,27 @@ export function useReviewData(options: {
     try {
       await scanInto(run)
     } catch (cause) {
-      if (run.current() && !isReviewAbort(cause)) error.value = '战绩读取失败，请重试'
+      if (run.current() && !isReviewAbort(cause)) batchError.value = '战绩读取失败，请重试'
     } finally {
-      if (run.current()) progress.value.phase = 'idle'
+      run.finish()
     }
+  }
+
+  function upsertMatch(match: ReviewMatch) {
+    const id = match.meta.gameId
+    failures.value = failures.value.filter((failure) => failure.gameId !== id)
+    matches.value = [...matches.value.filter((m) => m.meta.gameId !== id), match].sort(
+      (a, b) => b.meta.gameCreation - a.meta.gameCreation || b.meta.gameId - a.meta.gameId
+    )
+  }
+
+  function withPriorItems(value: ReviewMatch) {
+    const previous = archivedMatches.value.find((game) => game.meta.gameId === value.meta.gameId)
+    const retained = retainReviewItems(value, previous)
+    // Even if a prior timing was restored, the live report may still lack item names.
+    return retained !== value && retained.digest
+      ? { ...retained, digest: { ...retained.digest, itemsKnown: false } }
+      : retained
   }
 
   async function runBatch(
@@ -274,6 +387,7 @@ export function useReviewData(options: {
     ids: number[],
     previous: ReviewMatch[] = []
   ) {
+    interruption.value = null
     progress.value = {
       ...progress.value,
       phase: 'timelines',
@@ -284,33 +398,46 @@ export function useReviewData(options: {
     }
     failures.value = []
     matches.value = previous
-    const succeeded = new Map(previous.map((match) => [match.meta.gameId, match]))
-    try {
-      await Promise.all(
-        ids.map(async (gameId) => {
-          const result = await loader.loadMatch(
-            run.target,
-            gameId,
-            run.signal,
-            summaries.get(gameId)
-          )
-          if (!run.current()) return
+    const additions = new Map<number, ReviewMatch>()
+    completedBatch = additions
+    let next = 0
+    // Do not enqueue sixty downloads before a foreground request can get a slot.
+    async function worker() {
+      while (run.current() && next < ids.length) {
+        const gameId = ids[next++]
+        // A foreground read may already have completed a queued game.
+        if (matches.value.some((match) => match.meta.gameId === gameId)) {
           progress.value.attempted++
-          if (result.ok) {
-            succeeded.set(gameId, result.match)
-            progress.value.succeeded++
-            matches.value = [...succeeded.values()].sort(
-              (a, b) => b.meta.gameCreation - a.meta.gameCreation || b.meta.gameId - a.meta.gameId
-            )
-          } else {
-            progress.value.failed++
-            failures.value = [...failures.value, result.failure]
+          progress.value.succeeded++
+          continue
+        }
+        const result = await loader.loadMatch(run.target, gameId, run.signal, summaries.get(gameId))
+        if (!run.current()) return
+        progress.value.attempted++
+        if (result.ok) {
+          const match = withPriorItems(result.match)
+          if (!matches.value.some((m) => m.meta.gameId === gameId)) {
+            additions.set(gameId, match)
+            upsertMatch(match)
           }
-        })
-      )
+          progress.value.succeeded++
+        } else {
+          progress.value.failed++
+          failures.value = [...failures.value, result.failure]
+          if (result.failure.kind === 'access' || result.failure.kind === 'rateLimited') {
+            batchError.value = result.failure.reason
+            cancelBatch('unavailable')
+            return
+          }
+        }
+      }
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(3, ids.length) }, worker))
     } finally {
-      // Preserve completed games when the user changes accounts or starts another batch.
-      await persistMatches([...succeeded.values()], run.archiveScope)
+      if (completedBatch === additions) completedBatch = null
+      // Single reads save themselves. Only write new batch results, even after cancellation.
+      await persistMatches([...additions.values()], run.archiveScope)
     }
   }
 
@@ -324,79 +451,85 @@ export function useReviewData(options: {
         matchesReviewCandidate(candidate, filter)
       )
       const safeLimit = [20, 40, 60].includes(limit) ? limit : 20
-      lastRequested = eligible.slice(0, safeLimit).map((candidate) => candidate.gameId)
+      lastRequested.value = eligible.slice(0, safeLimit).map((candidate) => candidate.gameId)
       progress.value.scanned = historyScanned
       progress.value.skipped = historySkipped
       progress.value.truncated = historyTruncated || eligible.length > safeLimit
-      await runBatch(run, lastRequested)
+      await runBatch(run, lastRequested.value)
     } catch (cause) {
       if (run.current() && !isReviewAbort(cause))
-        error.value = '分析未完成，请重试；已取得的对局仍可查看'
+        batchError.value = '分析未完成，请重试；已取得的对局仍可查看'
     } finally {
-      if (run.current()) progress.value.phase = 'idle'
+      run.finish()
     }
   }
 
-  async function loadMatch(gameId: number, refresh = false) {
-    if (selectedMatch.value?.meta.gameId !== gameId) selectedMatch.value = null
+  async function loadMatch(gameId: number, refresh = false, provided?: SgpGameSummaryLol) {
+    const same = selectedMatch.value?.meta.gameId === gameId
+    if (!same) selectedMatch.value = null
     const run = begin('single')
     if (!run) return null
+    const card = !refresh && !provided ? takeReviewCard(run.target, gameId) : undefined
+    const summary = provided ?? card?.summary ?? summaries.get(gameId)
     if (refresh) summaries.delete(gameId)
-    progress.value.target = 1
+    const known = !!same || archivedMatches.value.some((m) => m.meta.gameId === gameId)
     try {
       const result = await loader.loadMatch(
         run.target,
         gameId,
         run.signal,
-        summaries.get(gameId),
-        refresh
+        summary,
+        refresh,
+        true,
+        known,
+        card?.details
       )
       if (!run.current()) return null
-      progress.value.attempted = 1
-      if (result.ok) {
-        selectedMatch.value = result.match
-        if (refresh)
-          candidates.value = candidates.value.map((candidate) =>
-            candidate.gameId === gameId ? result.match.meta : candidate
-          )
-        matches.value = matches.value.map((match) =>
-          match.meta.gameId === gameId ? result.match : match
-        )
-        progress.value.succeeded = 1
-        await persistMatches([result.match], run.archiveScope)
-        return run.current() ? result.match : null
+      if (!result.ok) {
+        singleError.value = result.failure.reason
+        return null
       }
-      error.value = result.failure.reason
-      progress.value.failed = 1
-      return null
+      const match = withPriorItems(result.match)
+      selectedMatch.value = match
+      if (refresh)
+        candidates.value = candidates.value.map((candidate) =>
+          candidate.gameId === gameId ? match.meta : candidate
+        )
+      if (lastRequested.value.includes(gameId)) upsertMatch(match)
+      // The map is also the data saved after the batch: never re-save a stale copy.
+      completedBatch?.delete(gameId)
+      await persistMatches([match], run.archiveScope)
+      return run.current() ? match : null
     } catch (cause) {
-      if (run.current() && !isReviewAbort(cause)) error.value = '对局读取失败，请重试'
+      if (run.current() && !isReviewAbort(cause)) singleError.value = '对局读取失败，请重试'
       return null
     } finally {
-      if (run.current()) progress.value.phase = 'idle'
+      run.finish()
     }
   }
 
   async function retryFailed() {
-    const completed = new Set(matches.value.map((match) => match.meta.gameId))
-    const ids = lastRequested.filter((id) => !completed.has(id))
-    if (!ids.length) return
+    const ids = unfinished.value
+    if (!ids.length || batchBusy.value) return
     const previous = [...matches.value]
     const run = begin('timelines')
     if (!run) return
+    progress.value.scanned = historyScanned
+    progress.value.skipped = historySkipped
+    progress.value.truncated = historyTruncated
     try {
       await runBatch(run, ids, previous)
     } catch (cause) {
-      if (run.current() && !isReviewAbort(cause)) error.value = '重试未完成，请检查网络后重试'
+      if (run.current() && !isReviewAbort(cause)) batchError.value = '重试未完成，请检查网络后重试'
     } finally {
-      if (run.current()) progress.value.phase = 'idle'
+      run.finish()
     }
   }
 
   async function retryArchive() {
-    const values = [...matches.value, ...(selectedMatch.value ? [selectedMatch.value] : [])]
+    const values = [...unsaved.values()]
     if (values.length) await persistMatches(values)
-    else await loadArchive()
+    else await loadArchive(true)
   }
 
   watch(
@@ -408,12 +541,16 @@ export function useReviewData(options: {
       matches.value = []
       selectedMatch.value = null
       failures.value = []
-      error.value = ''
+      singleError.value = ''
+      batchError.value = ''
+      interruption.value = null
+      historyInterrupted.value = false
+      completedBatch = null
       historyReady.value = false
       historyScanned = 0
       historySkipped = 0
       historyTruncated = false
-      lastRequested = []
+      lastRequested.value = []
       progress.value = initialProgress()
       void loadArchive()
     },
@@ -423,8 +560,7 @@ export function useReviewData(options: {
     () => toValue(options.active),
     (active) => {
       if (!active) {
-        cancel()
-        void persistMatches(matches.value)
+        cancel('closed')
       } else {
         // [lolps] 复盘台在整个运行期只创建一次，档案原来只在换账号时读。再次打开时重读一遍，
         // 关着的这段时间里自动存档的对局才会出现在「本机积累」里。
@@ -435,13 +571,14 @@ export function useReviewData(options: {
   watch(
     () => availability.value.ready,
     (ready) => {
-      if (!ready) cancel()
+      if (!ready) {
+        if (singleBusy.value) singleError.value = availability.value.reason
+        if (progress.value.phase === 'history') batchError.value = availability.value.reason
+        cancel(availability.value.kind === 'token' ? 'token' : 'unavailable')
+      }
     }
   )
-  onScopeDispose(() => {
-    cancel()
-    void persistMatches(matches.value)
-  })
+  onScopeDispose(() => cancel('closed'))
 
   return {
     availability,
@@ -456,6 +593,15 @@ export function useReviewData(options: {
     failures,
     error,
     busy,
+    singleBusy,
+    batchBusy,
+    singleError,
+    batchError,
+    interruption,
+    historyInterrupted,
+    remaining,
+    cancelSingle,
+    cancelBatch,
     scanHistory,
     analyze,
     loadMatch,

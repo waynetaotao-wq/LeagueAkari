@@ -9,28 +9,38 @@ import { runInAction } from 'mobx'
 import {
   ONGOING_GAME_LOADING_PRIORITY,
   ONGOING_GAME_MAIN_NAMESPACE,
-  type OngoingGameMainContext
+  type OngoingGameMainContext,
+  ongoingRoster
 } from './context'
-import type { OngoingGameMatchHistoryLoader } from './match-history-loader'
 
 export class OngoingGamePlayerDataLoader {
-  constructor(
-    private readonly _context: OngoingGameMainContext,
-    private readonly _matchHistory: OngoingGameMatchHistoryLoader
-  ) {}
+  private _players = new Set<string>()
+
+  constructor(private readonly _context: OngoingGameMainContext) {}
 
   watch() {
-    const { mobxUtils, state } = this._context
+    const { mobxUtils } = this._context
 
     mobxUtils.reaction(
-      () => state.teams,
-      (teams) => {
-        const puuids = Object.values(teams).flat()
+      () => ongoingRoster(this._context),
+      ({ players, starting, phase }, previous) => {
+        if (starting) return
+        const current = new Set(players)
+        const puuids = [...current]
+        for (const puuid of this._players) {
+          if (!current.has(puuid)) {
+            for (const tag of ['summoner', 'ranked-stats', 'saved-info', 'champion-mastery']) {
+              this._context.queueKeeper.cancelByTags([puuid, tag], 'and')
+            }
+          }
+        }
+        this._players = current
 
         this.updateSummoners(puuids)
-        this.updateRankedStats(puuids)
-        this.updateSavedInfo(puuids)
-        this.updateChampionMasteries(puuids)
+        const finished = previous?.phase === 'in-game' && phase !== 'in-game'
+        this.updateRankedStats(puuids, finished)
+        this.updateSavedInfo(puuids, finished)
+        this.updateChampionMasteries(puuids, finished)
       },
       { delay: 300, fireImmediately: true }
     )
@@ -49,7 +59,7 @@ export class OngoingGamePlayerDataLoader {
     }
 
     for (const puuid of puuids) {
-      queueKeeper.cancelByTags([puuid, 'summoner'], 'and')
+      if (force) queueKeeper.cancelByTags([puuid, 'summoner'], 'and')
       this.loadSummoner(puuid, { force })
     }
   }
@@ -67,7 +77,7 @@ export class OngoingGamePlayerDataLoader {
     }
 
     for (const puuid of puuids) {
-      queueKeeper.cancelByTags([puuid, 'ranked-stats'], 'and')
+      if (force) queueKeeper.cancelByTags([puuid, 'ranked-stats'], 'and')
       this.loadRankedStats(puuid, { force })
     }
   }
@@ -84,7 +94,7 @@ export class OngoingGamePlayerDataLoader {
     }
 
     for (const puuid of puuids) {
-      queueKeeper.cancelByTags([puuid, 'saved-info'], 'and')
+      if (force) queueKeeper.cancelByTags([puuid, 'saved-info'], 'and')
       this.loadSavedInfo(puuid, { force })
     }
   }
@@ -102,7 +112,7 @@ export class OngoingGamePlayerDataLoader {
     }
 
     for (const puuid of puuids) {
-      queueKeeper.cancelByTags([puuid, 'champion-mastery'], 'and')
+      if (force) queueKeeper.cancelByTags([puuid, 'champion-mastery'], 'and')
       this.loadChampionMastery(puuid, { force })
     }
   }
@@ -156,7 +166,7 @@ export class OngoingGamePlayerDataLoader {
       const { data } = await queueKeeper.add(
         'misc',
         `summoner:${puuid}`,
-        () => leagueClient.api.summoner.getSummonerByPuuid(puuid),
+        ({ signal }) => leagueClient.api.summoner.getSummonerByPuuid(puuid, { signal }),
         {
           priority: ONGOING_GAME_LOADING_PRIORITY.SUMMONER,
           tags
@@ -217,14 +227,6 @@ export class OngoingGamePlayerDataLoader {
         return
       }
 
-      this._matchHistory.loadAdditionalGame(
-        data.encounteredGames.data.map((c) => c.gameId),
-        {
-          force,
-          apiSource: state.apiShouldUse
-        }
-      )
-
       data.tags.forEach((t) => {
         this.loadSummoner(t.selfPuuid, { force })
       })
@@ -261,7 +263,7 @@ export class OngoingGamePlayerDataLoader {
       const { data } = await queueKeeper.add(
         'misc',
         `ranked-stats:${puuid}`,
-        () => leagueClient.api.ranked.getRankedStats(puuid),
+        ({ signal }) => leagueClient.api.ranked.getRankedStats(puuid, { signal }),
         {
           priority: ONGOING_GAME_LOADING_PRIORITY.RANKED_STATS,
           tags: [puuid, 'ranked-stats']
@@ -300,7 +302,8 @@ export class OngoingGamePlayerDataLoader {
       const { data } = await queueKeeper.add(
         'misc',
         `champion-mastery:${puuid}`,
-        () => leagueClient.api.championMastery.getPlayerChampionMastery(puuid),
+        ({ signal }) =>
+          leagueClient.api.championMastery.getPlayerChampionMastery(puuid, { signal }),
         {
           priority: ONGOING_GAME_LOADING_PRIORITY.CHAMPION_MASTERY,
           tags: [puuid, 'champion-mastery']

@@ -1,5 +1,5 @@
 // [lolps] 上分日志的统计：把一条队列的日志整理成曲线、连胜连败、每天净胜点和状态分析。纯计算。
-import type { RankLogEntryDto, RankLogQueueType } from './index'
+import { RANK_LOG_CLOCK_TOLERANCE_MS, type RankLogEntryDto, type RankLogQueueType } from './index'
 
 /** 上一局结束到下一局开始隔了这么久，就算重新坐下来打的另一段。 */
 export const RANK_LOG_SESSION_GAP_MS = 60 * 60_000
@@ -132,18 +132,58 @@ const mean = (values: number[]) =>
   values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null
 
 /**
- * Whether a rank change without a game stands for the game right before it: that game has the
- * same result and never got a change of its own. 读数恰好落在对局结束和段位更新之间时，
- * 变化认不到这一局头上，日志里会留下「对局没有胜点」和「变化没有对局」两行；统计时只算一局。
+ * Deduplicate results for the tally only. Each history row can cover at most one pending
+ * change. Leave every reading in the LP curve, even when several arrive together.
  */
-function isChangeOfPreviousGame(entry: RankLogEntryDto, previous: RankLogEntryDto | undefined) {
-  return (
-    entry.gameId === null &&
-    previous !== undefined &&
-    previous.gameId !== null &&
-    previous.observedAt === null &&
-    previous.win === entry.win
+function countedGames(entries: readonly RankLogEntryDto[]) {
+  const sorted = [...entries].sort(
+    (a, b) =>
+      a.occurredAt - b.occurredAt ||
+      Number(a.gameId === null) - Number(b.gameId === null) ||
+      a.id - b.id
   )
+  const games = sorted.filter(
+    (entry) => entry.kind === 'game' && entry.win !== null && !entry.remake
+  )
+  // A paired game has two dates. Its reading closes a run of changes in observation
+  // order, while its end time bounds the corresponding run of historical games.
+  const events = entries
+    .filter((entry) => entry.kind !== 'game' || entry.observedAt !== null || entry.gameId === null)
+    .sort((a, b) => (a.observedAt ?? a.occurredAt) - (b.observedAt ?? b.occurredAt) || a.id - b.id)
+  const history = games.filter((entry) => entry.gameId !== null && entry.observedAt === null)
+  const covered = new Set<RankLogEntryDto>()
+  const used = new Set<RankLogEntryDto>()
+  let after = -Infinity
+  let pending: RankLogEntryDto[] = []
+  const closeRun = (before: number) => {
+    if (!pending.length) return
+    const eligible = history.filter(
+      (game) => !used.has(game) && game.occurredAt > after && game.occurredAt <= before
+    )
+    for (const change of pending) {
+      const latest = (change.observedAt ?? change.occurredAt) + RANK_LOG_CLOCK_TOLERANCE_MS
+      const i = eligible.findIndex((g) => g.win === change.win && g.occurredAt <= latest)
+      if (i < 0) continue
+      used.add(eligible.splice(i, 1)[0])
+      covered.add(change)
+    }
+    pending = []
+  }
+  for (const entry of events) {
+    if (entry.kind === 'game' && entry.gameId === null) {
+      if (entry.win !== null && !entry.remake) pending.push(entry)
+      continue
+    }
+    // The first reading can fall just after the match but before its rank update.
+    const boundary =
+      entry.kind === 'baseline'
+        ? entry.occurredAt - RANK_LOG_CLOCK_TOLERANCE_MS - 1
+        : entry.occurredAt
+    closeRun(boundary)
+    after = boundary
+  }
+  closeRun(Infinity)
+  return games.filter((entry) => !covered.has(entry))
 }
 
 export function summarizeRankLog(
@@ -173,22 +213,18 @@ export function summarizeRankLog(
       )
     : points
 
-  const games: RankLogGame[] = own
-    .filter((entry) => entry.kind === 'game' && entry.win !== null && entry.remake !== true)
-    .sort((a, b) => a.occurredAt - b.occurredAt || a.id - b.id)
-    .filter((entry, index, sorted) => !isChangeOfPreviousGame(entry, sorted[index - 1]))
-    .map((entry) => ({
-      entry,
-      win: entry.win === true,
-      startedAt:
-        entry.gameCreation ??
-        (entry.gameDuration !== null
-          ? entry.occurredAt - entry.gameDuration * 1000
-          : entry.occurredAt),
-      endedAt: entry.occurredAt,
-      sessionIndex: 1,
-      lossesBefore: 0
-    }))
+  const games: RankLogGame[] = countedGames(own).map((entry) => ({
+    entry,
+    win: entry.win === true,
+    startedAt:
+      entry.gameCreation ??
+      (entry.gameDuration !== null
+        ? entry.occurredAt - entry.gameDuration * 1000
+        : entry.occurredAt),
+    endedAt: entry.occurredAt,
+    sessionIndex: 1,
+    lossesBefore: 0
+  }))
 
   const sessionGames: RankLogGame[][] = []
   for (const game of games) {

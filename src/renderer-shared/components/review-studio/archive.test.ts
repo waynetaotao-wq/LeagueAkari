@@ -240,6 +240,26 @@ describe('review history archive', () => {
     expect(merged.at(-1)?.match.meta.gameId).toBe(21)
   })
 
+  it('makes a reopened studio wait for its unfinished save', async () => {
+    const { adapter } = storage()
+    const save = writeReviewArchive(adapter, scope, [match(3)])
+    const reopen = readReviewArchive(adapter, scope)
+    await save
+    expect((await reopen).map((record) => record.match.meta.gameId)).toEqual([3])
+  })
+
+  it('preserves a full timeline if a later read of the same game is incomplete', () => {
+    const original = match(1)
+    const partial = match(1)
+    partial.quality.timelineCoverage = 0.5
+    partial.quality.eventCoverage = 'partial'
+    const [merged] = mergeReviewArchive(
+      [toReviewArchiveRecord(original, 1)],
+      [toReviewArchiveRecord(partial, 2)]
+    )
+    expect(merged.match.quality).toMatchObject({ timelineCoverage: 1, eventCoverage: 'complete' })
+  })
+
   it('serializes concurrent batches and recovers its queue after a failed write', async () => {
     const { adapter } = storage()
     await Promise.all([

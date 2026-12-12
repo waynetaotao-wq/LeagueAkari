@@ -108,6 +108,8 @@ export function analyzeGames(
   }
 
   const count = prepared.length
+  // [lolps] Missing participants, remakes or excluded queues do not make a zero-win sample.
+  if (count === 0) return null
   const summary = computeAggregatedSummary(prepared)
 
   let detailsCount = 0

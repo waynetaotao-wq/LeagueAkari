@@ -26,11 +26,7 @@
       <span class="min-w-0 flex-1">{{
         error || availability.reason || '打开复盘台查看地图与经济走势。'
       }}</span>
-      <NButton
-        v-if="error && availability.ready"
-        size="tiny"
-        quaternary
-        @click="loadMatch(summary.gameId)"
+      <NButton v-if="error && availability.ready" size="tiny" quaternary @click="readCurrentGame"
         >重试</NButton
       >
     </div>
@@ -73,6 +69,10 @@ const { loadMatch, selectedMatch, busy, error, availability } = useReviewData({
   active,
   persistArchive: false
 })
+function readCurrentGame() {
+  if (props.summary.source === 'sgp' && active.value)
+    void loadMatch(props.summary.gameId, false, props.summary.data)
+}
 const { open, opening, error: openError } = useOpenReviewStudio()
 const openTarget = () =>
   open({
@@ -94,8 +94,8 @@ watch(
       props.puuid,
       props.sgpServerId
     ] as const,
-  ([visible, ready, gameId]) => {
-    if (visible && ready) void loadMatch(gameId)
+  ([visible, ready]) => {
+    if (visible && ready) readCurrentGame()
   },
   { immediate: true }
 )

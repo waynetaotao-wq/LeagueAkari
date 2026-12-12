@@ -1,11 +1,14 @@
 import type { OngoingGameProviderValue } from '@renderer-shared/providers/ongoing-game/types'
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
 import {
+  DRAFT_ROLES,
+  type DraftRole,
   ONGOING_GAME_BLIND_DRAFT_QUEUES,
   ONGOING_GAME_DRAFT_HISTORY_QUEUES,
   ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES,
   ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES,
-  isDraftHistoryGame
+  draftRole,
+  validDraftGames
 } from '@shared/shards/ongoing-game'
 import type {
   Action,
@@ -15,8 +18,7 @@ import type {
 
 import { planBanSequence } from './ban-planner'
 
-export const DRAFT_ROLES = ['top', 'jungle', 'middle', 'bottom', 'utility'] as const
-export type DraftRole = (typeof DRAFT_ROLES)[number]
+export { DRAFT_ROLES, type DraftRole, draftRole }
 export const MAX_CANDIDATES = 10
 const DAY = 86_400_000
 const MISSING_MATCHUP_RISK_EDGE = -0.08
@@ -148,6 +150,8 @@ export interface PlayerHistory {
   games: number
   champions: PoolChampion[]
   roles: Partial<Record<DraftRole, number>>
+  /** Queue-weighted games for inference only. The displayed sample and its roles stay raw. */
+  roleEvidence?: { games: number; roles: Partial<Record<DraftRole, number>> }
   byRole: Partial<Record<DraftRole, PoolChampion[]>>
   unknownRoleGames: number
   /** Valid games per queue, for telling the user what the pool is made of. */
@@ -239,14 +243,6 @@ export interface BanAdvice extends PoolChampion {
   replacementGap: number
   allyCost: number
   compositionScore: number
-}
-
-export function draftRole(value?: string | null): DraftRole | null {
-  const normalized = value?.toLowerCase()
-  if (normalized === 'mid') return 'middle'
-  if (normalized === 'adc' || normalized === 'bot') return 'bottom'
-  if (normalized === 'support') return 'utility'
-  return DRAFT_ROLES.includes(normalized as DraftRole) ? (normalized as DraftRole) : null
 }
 
 function visibleMember(member: ChampSelectTeam) {
@@ -563,82 +559,7 @@ export function readPlayerHistory(
 ): PlayerHistory {
   const evidence: Readonly<Record<number, number>> =
     typeof queues === 'number' ? { [queues]: 1 } : queues
-  const records: Array<{
-    gameId: number
-    created: number
-    championId: number
-    win: boolean
-    role: DraftRole | null
-    queueId: number
-  }> = []
-  for (const entry of history) {
-    const game = entry.source === 'sgp' ? entry.data.json : entry.data
-    if (
-      !game ||
-      !((evidence[game.queueId] ?? 0) > 0) ||
-      !isDraftHistoryGame(game, now) ||
-      entry.gameId !== game.gameId
-    )
-      continue
-
-    let championId: number | undefined
-    let win: boolean | undefined
-    let role: DraftRole | null = null
-    if (entry.source === 'sgp') {
-      const players = entry.data.json.participants?.filter((p) => p.puuid === puuid) ?? []
-      if (players.length !== 1 || players[0].gameEndedInEarlySurrender) continue
-      championId = players[0].championId
-      win = players[0].win
-      role = draftRole(players[0].teamPosition)
-    } else {
-      const identities =
-        entry.data.participantIdentities?.filter((p) => p.player?.puuid === puuid) ?? []
-      if (identities.length !== 1) continue
-      const players =
-        entry.data.participants?.filter((p) => p.participantId === identities[0].participantId) ??
-        []
-      if (players.length !== 1 || players[0].stats?.gameEndedInEarlySurrender) continue
-      championId = players[0].championId
-      win = players[0].stats?.win
-      // LCU summaries do not reliably identify modern team positions.
-    }
-    if (!Number.isInteger(championId) || !championId || championId < 1 || typeof win !== 'boolean')
-      continue
-    records.push({
-      gameId: game.gameId,
-      created: game.gameCreation,
-      championId,
-      win,
-      role,
-      queueId: game.queueId
-    })
-  }
-  const unique = new Map<number, { record: (typeof records)[number]; roles: Set<DraftRole> }>()
-  const conflicting = new Set<number>()
-  for (const record of records) {
-    const previous = unique.get(record.gameId)
-    if (!previous) {
-      unique.set(record.gameId, {
-        record,
-        roles: new Set(record.role ? [record.role] : [])
-      })
-      continue
-    }
-    if (
-      previous.record.created !== record.created ||
-      previous.record.championId !== record.championId ||
-      previous.record.win !== record.win
-    )
-      conflicting.add(record.gameId)
-    if (record.role) previous.roles.add(record.role)
-  }
-  // Resolve repeated evidence before the unique-game limit; input order cannot choose a result.
-  const valid = [...unique.values()]
-    .filter(({ record }) => !conflicting.has(record.gameId))
-    .map(({ record, roles }) => ({
-      ...record,
-      role: roles.size === 1 ? [...roles][0] : null
-    }))
+  const valid = validDraftGames(puuid, history, now, evidence)
   // A queue that counts for less than a full game only fills in for a thin record of the mode
   // itself; with enough of the mode's own games it is left out altogether. The fill-in never
   // takes the place of a game of the mode: however many solo queue games a scan brought along,
@@ -679,12 +600,23 @@ export function readPlayerHistory(
         effectiveGames(b) - effectiveGames(a) || b.games - a.games || a.championId - b.championId
     )
   }
+  const roles: Partial<Record<DraftRole, number>> = Object.fromEntries(
+    DRAFT_ROLES.map((role) => [role, 0])
+  )
+  const roleEvidence = { games: 0, roles: { ...roles } }
+  for (const { role, queueId } of recent) {
+    // Unknown positions still contribute to the denominator.
+    roleEvidence.games += evidence[queueId]
+    if (role) {
+      roles[role]!++
+      roleEvidence.roles[role]! += evidence[queueId]
+    }
+  }
   return {
     games: recent.length,
     champions: pool(recent),
-    roles: Object.fromEntries(
-      DRAFT_ROLES.map((role) => [role, recent.filter((row) => row.role === role).length])
-    ),
+    roles,
+    roleEvidence,
     byRole: Object.fromEntries(
       DRAFT_ROLES.map((role) => [role, pool(recent.filter((row) => row.role === role))])
     ),
@@ -697,12 +629,13 @@ export function readPlayerHistory(
 }
 
 export function inferRole(history?: PlayerHistory): DraftRole | null {
-  const roles = DRAFT_ROLES.map((role) => ({ role, count: history?.roles[role] ?? 0 })).sort(
+  const evidence = history?.roleEvidence ?? history
+  const roles = DRAFT_ROLES.map((role) => ({ role, count: evidence?.roles[role] ?? 0 })).sort(
     (a, b) => b.count - a.count
   )
   return roles[0].count >= 3 &&
     roles[0].count > roles[1].count &&
-    roles[0].count >= (history?.games ?? 0) * 0.5
+    roles[0].count >= (evidence?.games ?? 0) * 0.5
     ? roles[0].role
     : null
 }
@@ -758,12 +691,11 @@ function inferredOpponents(
     .sort((a, b) => a.puuid.localeCompare(b.puuid))
   // Keep invisible slots in every assignment; do not recover their identities or history.
   while (players.length < roles.length) players.push(null)
-  if (
-    !players.some(
-      (player) =>
-        player && roles.some((position) => (histories[player.puuid]?.roles[position] ?? 0) >= 3)
-    )
-  )
+  const evidence = players.map((player) => {
+    const history = player ? histories[player.puuid] : undefined
+    return history?.roleEvidence ?? history
+  })
+  if (!evidence.some((sample) => roles.some((position) => (sample?.roles[position] ?? 0) >= 3)))
     return null
 
   let total = 0
@@ -780,7 +712,7 @@ function inferredOpponents(
       return
     }
     const player = players[index]
-    const history = player ? histories[player.puuid] : undefined
+    const history = evidence[index]
     for (const position of remaining) {
       const affinity = ((history?.roles[position] ?? 0) + 1) / ((history?.games ?? 0) + 5)
       visit(

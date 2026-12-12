@@ -1,9 +1,11 @@
+import type { OpggRankSource } from '@renderer-shared/utils/opgg-population'
 import type {
   ChampionDataDetails,
   ChampionRecommendationPerformance
 } from '@shared/data-adapter/champion-data'
 import type { MatchupBuildResult } from '@shared/types/counter-intel'
 
+import { isEarlierReviewGame } from './baseline'
 import type { ReviewMatch, ReviewPosition } from './types'
 
 // [lolps] 符文、召唤师技能、出装的两种旁证：
@@ -76,6 +78,7 @@ export interface ReviewLoadoutTable {
 export interface ReviewLoadoutStatistics {
   region: string
   tier: string
+  rankSource?: OpggRankSource
   /** The patch the numbers are from; null when the source does not say. */
   patch: string | null
   /** The numbers are from the patch the reviewed game was played on. */
@@ -89,7 +92,7 @@ export interface ReviewLoadoutStatistics {
 }
 
 const positive = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isInteger(value) && value > 0
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 const idList = (value: unknown, length?: number): number[] | null =>
   Array.isArray(value) &&
   value.length > 0 &&
@@ -102,7 +105,7 @@ function sample(games: unknown, wins: unknown, pickRate: unknown): ReviewLoadout
   if (
     !positive(games) ||
     typeof wins !== 'number' ||
-    !Number.isFinite(wins) ||
+    !Number.isSafeInteger(wins) ||
     wins < 0 ||
     wins > games
   )
@@ -127,8 +130,10 @@ const byGames = <T extends ReviewLoadoutSample>(rows: T[], limit: number) =>
 
 /** `16.01` and `16.1` are the same patch. */
 export function normalizeReviewPatch(patch: string | null | undefined): string | null {
-  const match = /^(\d+)\.(\d+)/.exec(typeof patch === 'string' ? patch.trim() : '')
-  return match ? `${Number(match[1])}.${Number(match[2])}` : null
+  const match = /^(\d+)\.(\d+)(?:\.\d+)*$/.exec(typeof patch === 'string' ? patch.trim() : '')
+  return match && positive(Number(match[1])) && Number.isSafeInteger(Number(match[2]))
+    ? `${Number(match[1])}.${Number(match[2])}`
+    : null
 }
 
 /**
@@ -143,7 +148,13 @@ export function selectReviewStatisticsPatch(
   if (!usable.length) return null
   const wanted = normalizeReviewPatch(gamePatch)
   const same = usable.find((patch) => normalizeReviewPatch(patch) === wanted)
-  return same ? { patch: same, samePatch: true } : { patch: usable[0], samePatch: false }
+  if (same) return { patch: same, samePatch: true }
+  const newest = usable.reduce((a, b) => {
+    const [aMajor, aMinor] = normalizeReviewPatch(a)!.split('.').map(Number)
+    const [bMajor, bMinor] = normalizeReviewPatch(b)!.split('.').map(Number)
+    return bMajor > aMajor || (bMajor === aMajor && bMinor > aMinor) ? b : a
+  })
+  return { patch: newest, samePatch: false }
 }
 
 export const REVIEW_STATISTICS_POSITION: Partial<
@@ -163,7 +174,9 @@ export function readReviewChampionStatistics(
 ): Pick<ReviewLoadoutStatistics, 'champion' | 'matchup' | 'general'> | null {
   if (
     details?.metadata?.source !== 'opgg' ||
+    details.metadata.mode !== 'ranked' ||
     details.championId !== expected.championId ||
+    details.summary?.championId !== expected.championId ||
     details.summary?.position !== expected.position
   )
     return null
@@ -179,19 +192,30 @@ export function readReviewChampionStatistics(
       ),
       limit
     )
-  const versus = sections.matchups?.find((row) => row.championId === expected.opponentChampionId)
-  const versusSample = fromPerformance(versus?.performance)
+  const counters = sections.matchups?.filter(
+    (row) => row.championId === expected.opponentChampionId
+  )
+  const versusSample = counters?.length === 1 ? fromPerformance(counters[0].performance) : null
   const performance = details.summary.performance
-  const number = (value: unknown) =>
-    typeof value === 'number' && Number.isFinite(value) ? value : null
+  const rate = (value: unknown) =>
+    typeof value === 'number' && value >= 0 && value <= 1 ? value : null
+  const games =
+    positive(performance?.games) && performance.games >= REVIEW_STATISTICS_MIN_GAMES
+      ? performance.games
+      : null
 
   return {
     champion: {
-      games: number(performance?.games),
-      winRate: number(performance?.winRate),
-      pickRate: number(performance?.pickRate)
+      games,
+      winRate: games === null ? null : rate(performance?.winRate),
+      pickRate: games === null ? null : rate(performance?.pickRate)
     },
-    matchup: versusSample ? { games: versusSample.games, wins: versusSample.wins } : null,
+    matchup:
+      versusSample &&
+      versusSample.games >= REVIEW_STATISTICS_MIN_GAMES &&
+      (!positive(performance?.games) || versusSample.games <= performance.games)
+        ? { games: versusSample.games, wins: versusSample.wins }
+        : null,
     general: {
       runePages: byGames(
         (sections.runePages ?? []).flatMap((page) => {
@@ -248,9 +272,38 @@ export function readReviewMatchupStatistics(
     result.opponentChampionId !== expected.opponentChampionId
   )
     return null
+  const total = sample(result.meta?.play, result.meta?.win, null)
+  if (!total || total.games < REVIEW_STATISTICS_MIN_GAMES) return null
+  const overlay = result.overlay
+  const fits = (games: number, wins: number) =>
+    wins <= total.wins && games - wins <= total.games - total.wins
+  // OP.GG sometimes returns a larger population for just one section. In NA Gold,
+  // for example, one spell pair counted 1,012 games for a 568-game matchup.
+  // Check all the rows before truncating so the less common options count too.
   const rows = (key: string) => {
-    const value = result.overlay![key]
-    return Array.isArray(value) ? (value as Array<Record<string, unknown> | null>) : []
+    const raw = overlay[key]
+    if (!Array.isArray(raw)) return []
+    const section = raw as Array<Record<string, unknown> | null>
+    let games = 0,
+      wins = 0
+    for (const row of section) {
+      const value = sample(row?.play, row?.win, row?.pick_rate)
+      if (!value) continue
+      if (!fits(value.games, value.wins)) return []
+      // Pick rates are rounded to four decimal places. Even after rounding,
+      // a row cannot imply a larger population than the whole matchup.
+      if (
+        value.pickRate !== null &&
+        value.games / total.games > value.pickRate + 0.00005 + Number.EPSILON
+      )
+        return []
+      // A game can include several individual items. All the other categories
+      // are mutually exclusive within a section.
+      if (key === 'last_items') continue
+      games += value.games
+      wins += value.wins
+    }
+    return fits(games, wins) ? section : []
   }
   const options = (key: string, limit: number, length?: number) =>
     byGames(
@@ -401,9 +454,7 @@ export function summarizeReviewLoadoutHistory(
   const games = archive.filter((match) => {
     if (
       !match.digest ||
-      match.meta.puuid !== meta.puuid ||
-      match.meta.sgpServerId !== meta.sgpServerId ||
-      match.meta.position !== meta.position ||
+      !isEarlierReviewGame(meta, match.meta) ||
       match.meta.championId !== meta.championId ||
       seen.has(match.meta.gameId)
     )

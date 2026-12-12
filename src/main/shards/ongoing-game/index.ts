@@ -1,6 +1,5 @@
 import { IAkariShardInitDispose, Shard } from '@shared/akari-shard'
 import { QueueKeeper } from '@shared/utils/queue-keeper'
-import { compareShallow } from 'mobx'
 import { z } from 'zod'
 
 import { AppCommonMain } from '../app-common'
@@ -19,10 +18,12 @@ import { OngoingGameChampSelectHandoffController } from './champ-select-handoff-
 import {
   ONGOING_GAME_LOADING_PRIORITY,
   ONGOING_GAME_MAIN_NAMESPACE,
-  type OngoingGameMainContext
+  type OngoingGameMainContext,
+  ongoingPlayerScope
 } from './context'
 import { OngoingGameDraftHistoryLoader } from './draft-history-loader'
 import { OngoingGameEventAudience, scopeEventsToAudience } from './event-audience'
+import { OngoingHistoryPages } from './history-pages'
 import { OngoingGameIpcHandlers } from './ipc-handlers'
 import { OngoingGameMatchHistoryLoader } from './match-history-loader'
 import { OngoingGamePlayerDataLoader } from './player-data-loader'
@@ -168,9 +169,10 @@ export class OngoingGameMain implements IAkariShardInitDispose {
       featureGating: this._featureGating
     }
 
-    this._matchHistory = new OngoingGameMatchHistoryLoader(this._context)
-    this._draftHistory = new OngoingGameDraftHistoryLoader(this._context)
-    this._playerData = new OngoingGamePlayerDataLoader(this._context, this._matchHistory)
+    const pages = new OngoingHistoryPages(this._context)
+    this._matchHistory = new OngoingGameMatchHistoryLoader(this._context, pages)
+    this._draftHistory = new OngoingGameDraftHistoryLoader(this._context, pages)
+    this._playerData = new OngoingGamePlayerDataLoader(this._context)
     this._analysis = new OngoingGameAnalysisController(this._context)
     this._additionalInfo = new OngoingGameAdditionalInfoController(this._context)
     this._sideEffects = new OngoingGameSideEffectsController(this._context)
@@ -233,14 +235,14 @@ export class OngoingGameMain implements IAkariShardInitDispose {
     await this._champSelectHandoff.init()
 
     this._watchConcurrencyChange()
+    this._watchSession()
     this._ipcHandlers.register()
     this._champSelectHandoff.watch()
     this._analysis.watch()
     this._sideEffects.watch()
-    this._playerData.watch()
-    this._matchHistory.watch()
     this._draftHistory.watch()
-    this._watchUnavailableState()
+    this._matchHistory.watch()
+    this._playerData.watch()
     this._additionalInfo.watch()
   }
 
@@ -255,19 +257,23 @@ export class OngoingGameMain implements IAkariShardInitDispose {
     )
   }
 
-  private _watchUnavailableState() {
+  private _watchSession() {
     this._mobxUtils.reaction(
-      () => this.state.queryStage.phase === 'unavailable',
-      (isUnavailable) => {
-        if (isUnavailable) {
+      () => ongoingPlayerScope(this._context),
+      (scope, previous) => {
+        if (previous !== null) {
           this._logger.info('Clearing ongoing game state')
+          this._matchHistory.reset()
           this._queueKeeper.cancelAll()
-          this.state.clear()
+          this.state.clear({ keepTagParams: scope !== null })
           this._context.ipc.sendEvent(OngoingGameMain.id, 'clear')
-          return
         }
-      },
-      { equals: compareShallow }
+      }
     )
+  }
+
+  async onDispose() {
+    this._matchHistory.reset()
+    this._queueKeeper.cancelAll()
   }
 }

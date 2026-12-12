@@ -1,4 +1,22 @@
 reviewStudio:
+  loading:
+    history: 正在读取历史摘要
+    timelines: 正在分析时间线
+    cancelBatch: 停止批量读取
+    cancelSingle: 取消本局
+    retrySingle: 重试此局
+    retryHistory: 重新读取摘要
+    resume: '继续剩余 {{games}} 场'
+    historyProgress: '已扫描 {{scanned}} 场，已排除 {{skipped}} 场'
+    batchProgress: '已读取 {{attempted}} / {{target}} 场，成功 {{succeeded}} 场，失败 {{failed}} 场'
+    partial: 只覆盖已读取或选中的对局。
+    historyInterrupted: 摘要读取中断，已有列表仍可使用。
+    closed: 关闭复盘台时已停止批量分析
+    cancelled: 已停止批量分析，已完成的对局仍可查看
+    token: 登录凭据暂时失效，批量分析已停止
+    unavailable: 数据源不可用，批量分析已停止
+    incomplete: 部分对局未能读取
+    missingItems: 这次未能核对全部装备，已有的成装记录会保留。可在物品表和时间线就绪后重新读取。
   title: 对局复盘台
   subtitle: 找到本局重点，带着问题回看
   loadList: 读取历史列表
@@ -80,7 +98,26 @@ reviewStudio:
   range: '范围 {{min}} ～ {{max}}'
   deviation: '样本标准差 {{value}}'
   deviationHint: 标准差描述对局间波动，不是准确率或均值的置信区间。
+  role:
+    TOP: 上单
+    JUNGLE: 打野
+    MIDDLE: 中单
+    BOTTOM: 下路
+    UTILITY: 辅助
+    UNKNOWN: 位置未知
+  matchHeader:
+    selector: 选择一场对局，展开地图与关键片段
+    reload: 重新读取
+    patch: 版本
+    win: 胜利
+    loss: 失败
+    versus: 对位
+    unknown: 未识别对位
   tabs:
+    area: 复盘工作区
+    match: 单局复盘
+    matchups: 对位档案
+    conversion: 领先兑现
     deaths: 死亡地图
     gap: 胜负差异
     rank: 上分日志
@@ -551,13 +588,14 @@ reviewStudio:
     note: 胜点只能在对局结束的当时读出来。装上这个功能之前的对局，以及程序没开时连着打的几局，只有胜负，没有逐局胜点。
   baseline:
     title: 与你平时的对比
-    none: '本机档案里同位置的对局不足 {{count}} 局，暂时没有「平时」可以对比。每局结束后会自动存档，多打几局就会出现。'
-    hint: 「平时」是这些对局的中位数，「平时多数」是中间一半对局所在的范围。
-    note: 这里只说明这一局和平时哪里不一样，不说明原因；样本少的时候，单独一项偏离可能只是偶然。
+    none: '本局之前，同位置的有效样本不足 {{count}} 局，暂时无法对比。'
+    hint: '每项单独计数。少于 {{verdict}} 局只列数字。至少 {{extreme}} 局，且超过九成的历史值都在本局之上或都在本局之下，才标为“明显”。'
+    samples: '{{games}} 局'
+    note: '平时取中位数，平时多数取中间一半的范围。单项差异可能只是偶然。'
     scope:
-      matchup: '对比样本：本机档案里你用 {{champion}} 打 {{position}} 对 {{opponent}} 的另外 {{games}} 局（{{wins}} 胜）。'
-      champion: '对比样本：本机档案里你用 {{champion}} 打 {{position}} 的另外 {{games}} 局（{{wins}} 胜）。'
-      position: '对比样本：本机档案里你打 {{position}} 的另外 {{games}} 局（各种英雄，{{wins}} 胜）。'
+      matchup: '本局之前，你用{{champion}}打{{position}}对阵{{opponent}}，共 {{games}} 局，赢了 {{wins}} 局。'
+      champion: '本局之前，你用{{champion}}打{{position}}，共 {{games}} 局，赢了 {{wins}} 局。'
+      position: '本局之前，你打{{position}}共 {{games}} 局，赢了 {{wins}} 局，包含不同英雄。'
     columns:
       metric: 指标
       game: 本局
@@ -572,6 +610,7 @@ reviewStudio:
       vision: 视野
       teamplay: 团战与资源
     verdicts:
+      limited: 样本少
       typical: 与平时相近
       muchBetter: 明显好于平时
       better: 略好于平时
@@ -628,8 +667,8 @@ reviewStudio:
     start:
       title: 让 AI 教练看这一局
       size: '本局的完整数据，约 {{chars}} 字'
-      baseline: '你平时的水平：有，来自本机档案里的另外 {{games}} 局'
-      noBaseline: '你平时的水平：暂无，本机档案里同位置的对局不足 {{count}} 局'
+      baseline: '本局之前的可比记录共 {{games}} 局'
+      noBaseline: '本局之前同位置的有效记录不足 {{count}} 局'
       form: 近期排位状态：有，来自上分日志
       noForm: 近期排位状态：暂无
       noFormOther: 近期排位状态：只在复盘自己的对局时提供
@@ -637,12 +676,28 @@ reviewStudio:
       loadout: 符文、召唤师技能和出装：有，附客户端里的说明原文和这一局的结算数字
       loadoutKits: 符文、召唤师技能、出装和对面英雄的技能：有，附客户端里的说明原文和这一局的结算数字
       noLoadout: 符文、召唤师技能和出装：只有名字（客户端没连上，取不到说明原文）
-      statistics: '同段位统计：有，OP.GG {{region}} · {{tier}} · 版本 {{patch}}'
-      statisticsLoading: 同段位统计：正在读取…
-      noStatistics: 同段位统计：这次没取到。复盘照常进行，只是不会引用使用率和胜率
+      statistics: 'OP.GG 排位参考 · {{region}} · {{tier}} · {{patch}}'
+      generalBuild: 符文、技能和装备只有英雄通用统计
+      noBuild: 尚无可核对的符文、技能或装备统计
+      matchupBuild: '有单独对位统计的项目为{{sections}}，其余已列数据仅供通用参考'
+      listSeparator: '、'
+      buildSection:
+        runePages: 符文
+        spells: 召唤师技能
+        starting: 出门装
+        boots: 鞋
+        core: 前三件成装
+        late: 单件装备
+      rankSource:
+        solo: 当前单双排
+        flex: 当前灵活排位
+        previous: 上赛季结束段位
+      otherPatch: '本局为 {{patch}}，跨版本参考'
+      statisticsLoading: 正在核对区服、段位和补丁…
+      noStatistics: 未取得可核对的排位统计，复盘会跳过使用率和胜率
       history: '你以往的带法：有，来自本机档案里这个英雄的另外 {{games}} 局'
       noHistory: 你以往的带法：暂无，本机档案里没有这个英雄这个位置的其它对局
-      waitStatistics: 正在读取同段位统计和英雄技能说明，读完就可以开始，最多等十几秒。
+      waitStatistics: 正在读取排位参考和英雄技能说明。超时缺失的部分会跳过。
       privacy: 发送的内容不含任何玩家的名字或账号，只用英雄和位置指代。
       focusPlaceholder: 想重点了解什么？可以不填。例如：中期为什么崩了
       action: 开始复盘

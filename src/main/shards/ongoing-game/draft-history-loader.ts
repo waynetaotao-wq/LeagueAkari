@@ -6,12 +6,13 @@ import {
   ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES,
   type OngoingGameDraftHistory,
   type OngoingGameDraftQueueId,
-  isDraftHistoryGame
+  validDraftGames
 } from '@shared/shards/ongoing-game'
 import { isAbortError } from '@shared/utils/queue-keeper'
 import { compareStructural, runInAction } from 'mobx'
 
 import { ONGOING_GAME_MAIN_NAMESPACE, type OngoingGameMainContext } from './context'
+import type { OngoingHistoryPages } from './history-pages'
 
 type DraftHistoryContext = {
   key: string
@@ -26,10 +27,12 @@ type DraftHistoryContext = {
 /** A mode-specific scouting sample, independent of the match-card filter and load count. */
 export class OngoingGameDraftHistoryLoader {
   private _key: string | null = null
-  private _requests = new Map<string, symbol>()
-  private _sequence = 0
+  private _requests = new Map<string, AbortController>()
 
-  constructor(private readonly _context: OngoingGameMainContext) {}
+  constructor(
+    private readonly _context: OngoingGameMainContext,
+    private readonly _pages: OngoingHistoryPages
+  ) {}
 
   watch() {
     this._context.mobxUtils.reaction(
@@ -111,10 +114,10 @@ export class OngoingGameDraftHistoryLoader {
 
   update(retry = false) {
     const context = this._getContext()
-    const { state, queueKeeper, ipc } = this._context
+    const { state, ipc } = this._context
     if (context?.key !== this._key) {
+      for (const request of this._requests.values()) request.abort()
       this._requests.clear()
-      queueKeeper.cancelByTags('draft-history')
       this._key = context?.key ?? null
       runInAction(() => {
         state.draftMatchHistory = {}
@@ -130,8 +133,7 @@ export class OngoingGameDraftHistoryLoader {
     ])
     for (const puuid of previous) {
       if (context.players.includes(puuid)) continue
-      this._requests.delete(puuid)
-      queueKeeper.cancelByTags(['draft-history', puuid], 'and')
+      this._cancel(puuid)
       runInAction(() => {
         delete state.draftMatchHistory[puuid]
         state.draftMatchHistoryLoadingState = Object.fromEntries(
@@ -141,16 +143,20 @@ export class OngoingGameDraftHistoryLoader {
       ipc.sendEvent(ONGOING_GAME_MAIN_NAMESPACE, 'draft-match-history-removed', puuid)
     }
     for (const puuid of context.players) {
+      if (state.draftMatchHistoryLoadingState[puuid] === 'loaded') continue
       if (!context.ready) {
-        this._requests.delete(puuid)
-        queueKeeper.cancelByTags(['draft-history', puuid], 'and')
+        this._cancel(puuid)
         this._setStatus(puuid, 'waiting')
       } else if (!this._requests.has(puuid)) {
-        const status = state.draftMatchHistoryLoadingState[puuid]
-        if (status === 'loaded' || (status === 'error' && !retry)) continue
+        if (state.draftMatchHistoryLoadingState[puuid] === 'error' && !retry) continue
         void this._load(puuid, context)
       }
     }
+  }
+
+  private _cancel(puuid: string) {
+    this._requests.get(puuid)?.abort()
+    this._requests.delete(puuid)
   }
 
   private _setStatus(puuid: string, status: 'waiting' | 'loading' | 'loaded' | 'error') {
@@ -163,7 +169,7 @@ export class OngoingGameDraftHistoryLoader {
   }
 
   private async _load(puuid: string, context: DraftHistoryContext) {
-    const token = Symbol()
+    const token = new AbortController()
     this._requests.set(puuid, token)
     const isCurrent = () => {
       const live = this._getContext()
@@ -174,10 +180,10 @@ export class OngoingGameDraftHistoryLoader {
         live.players.includes(puuid)
       )
     }
-    const { state, leagueClient, sgp, queueKeeper, logger, ipc } = this._context
-    // Completed pages are stable within this draft. Retry from the failed LCU page so a second
-    // failure cannot replace a larger, already visible sample with only the first page.
-    const previous = context.source === 'lcu' ? state.draftMatchHistory[puuid] : undefined
+    const { state, logger, ipc } = this._context
+    // Completed pages are stable within this draft. Resume LCU by offset, SGP by queue.
+    // Even an empty first page is a valid response: only its supplement needs a retry.
+    const previous = state.draftMatchHistory[puuid]
     const data: LcuOrSgpGameSummary[] = [...(previous?.data ?? [])]
     const seen = new Set(data.map((row) => row.gameId))
     // [lolps] Which queues are evidence in this mode (the mode itself first), see the shared table.
@@ -189,62 +195,37 @@ export class OngoingGameDraftHistoryLoader {
     // to the pool; in a team mode solo queue is added below only when the mode itself is thin.
     const sgpRequests = [
       { queueId: context.queueId as number, count: 50 },
-      ...(context.blind ? otherQueues.map((queueId) => ({ queueId, count: 50 })) : [])
+      ...(context.blind || previous
+        ? otherQueues.map((queueId) => ({
+            queueId,
+            count: context.blind ? 50 : ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES
+          }))
+        : [])
     ]
     let scanLimit =
       context.source === 'sgp' ? sgpRequests.reduce((sum, request) => sum + request.count, 0) : 200
     let scannedCount = previous?.scannedCount ?? 0
-    const deadline = AbortSignal.timeout(30_000)
     this._setStatus(puuid, 'loading')
     const timeout = setTimeout(() => {
       if (!isCurrent()) return
-      this._requests.delete(puuid)
-      queueKeeper.cancelByTags(['draft-history', puuid], 'and')
+      this._cancel(puuid)
       this._setStatus(puuid, 'error')
     }, 30_000)
     try {
-      for (let start = scannedCount, step = 0; start < scanLimit; start += 20, step++) {
+      const firstStep = context.source === 'sgp' && previous ? 1 : 0
+      for (let start = scannedCount, step = firstStep; start < scanLimit; start += 20, step++) {
         if (!isCurrent()) return
         const sgpRequest = context.source === 'sgp' ? sgpRequests[step] : undefined
         if (context.source === 'sgp' && !sgpRequest) break
         const pageSize = sgpRequest?.count ?? 20
-        const rows = await queueKeeper.add(
-          'match-history',
-          `draft-history:${++this._sequence}`,
-          async ({ signal }) => {
-            const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline
-            combinedSignal.throwIfAborted()
-            if (sgpRequest) {
-              const response = await sgp.api.matchHistoryQuery.getMatchHistorySummaryByPlayerPuuid(
-                puuid,
-                {
-                  startIndex: 0,
-                  count: sgpRequest.count,
-                  tag: `q_${sgpRequest.queueId}`,
-                  signal: combinedSignal
-                }
-              )
-              return response.data.games
-                .filter((game) => game.json)
-                .map((game) => ({
-                  source: 'sgp' as const,
-                  gameId: game.json.gameId,
-                  data: game
-                }))
-            }
-            const response = await leagueClient.api.matchHistory.getMatchHistory(
-              puuid,
-              start,
-              start + pageSize - 1,
-              { signal: combinedSignal }
-            )
-            return response.data.games.games.map((game) => ({
-              source: 'lcu' as const,
-              gameId: game.gameId,
-              data: game
-            }))
-          },
-          { priority: 26, tags: ['draft-history', puuid] }
+        const rows = await this._pages.read(
+          puuid,
+          context.source,
+          sgpRequest
+            ? { startIndex: 0, count: sgpRequest.count, tag: `q_${sgpRequest.queueId}` }
+            : { startIndex: start, count: pageSize },
+          token.signal,
+          { draft: true }
         )
         if (!isCurrent()) return
         scannedCount += rows.length
@@ -264,11 +245,9 @@ export class OngoingGameDraftHistoryLoader {
         // that can count (old games and remakes cannot), their recent solo queue games are read
         // as well; they count for less (see the shared queue table).
         if (sgpRequest && !context.blind && step === 0) {
-          const now = Date.now()
-          const usable = rows.filter((row) => {
-            const game = row.source === 'sgp' ? row.data.json : row.data
-            return game.queueId === context.queueId && isDraftHistoryGame(game, now)
-          }).length
+          // Only the requested mode is in data at this step. Duplicates, missing players,
+          // remakes and conflicting results cannot fill the threshold for this player.
+          const usable = validDraftGames(puuid, data, Date.now(), evidence).length
           if (usable < ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES)
             for (const queueId of otherQueues) {
               sgpRequests.push({ queueId, count: ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES })

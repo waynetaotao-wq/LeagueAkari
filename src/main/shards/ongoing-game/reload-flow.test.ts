@@ -61,7 +61,7 @@ describe('ongoing-game player reload flow', () => {
     const matchHistory = {
       loadMatchHistory: vi.fn()
     }
-    const playerData = new OngoingGamePlayerDataLoader(context as any, matchHistory as any)
+    const playerData = new OngoingGamePlayerDataLoader(context as any)
     const loadSummoner = vi.spyOn(playerData, 'loadSummoner').mockResolvedValue(undefined)
     const loadRankedStats = vi.spyOn(playerData, 'loadRankedStats').mockResolvedValue(undefined)
     const loadSavedInfo = vi.spyOn(playerData, 'loadSavedInfo').mockResolvedValue(undefined)

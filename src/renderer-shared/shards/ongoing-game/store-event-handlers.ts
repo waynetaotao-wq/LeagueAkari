@@ -10,10 +10,9 @@ import {
 import { useOngoingGameStore } from './store'
 
 export class OngoingGameStoreEventHandlers {
-  // Events can arrive after getAll takes its snapshot but before its IPC reply is applied.
-  // Preserve the latest mutation per player; a clear also invalidates the whole snapshot.
-  private _initialDraftUpdates: Map<string, OngoingGameDraftHistory | null> | null = new Map()
-  private _initialDraftCleared = false
+  // [lolps] Replay events received while getAll() was in flight over its initial snapshot.
+  // Removals and a clear must take precedence over an older snapshot in a new window.
+  private _initialEvents: Array<() => void> | null = []
 
   constructor(private readonly context: OngoingGameRendererContext) {}
 
@@ -21,29 +20,26 @@ export class OngoingGameStoreEventHandlers {
     const store = useOngoingGameStore()
     const { ipc } = this.context
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'draft-match-history-clear', () => {
-      if (this._initialDraftUpdates) {
-        this._initialDraftCleared = true
-        this._initialDraftUpdates.clear()
-      }
+    const listen = (event: string, apply: (...args: any[]) => void) => {
+      ipc.onEvent(MAIN_SHARD_NAMESPACE, event, (...args) => {
+        if (this._initialEvents) this._initialEvents.push(() => apply(...args))
+        else apply(...args)
+      })
+    }
+
+    listen('draft-match-history-clear', () => {
       store.draftMatchHistory = {}
     })
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'draft-match-history-removed', (puuid: string) => {
-      this._initialDraftUpdates?.set(puuid, null)
+    listen('draft-match-history-removed', (puuid: string) => {
       const next = { ...store.draftMatchHistory }
       delete next[puuid]
       store.draftMatchHistory = next
     })
-    ipc.onEvent(
-      MAIN_SHARD_NAMESPACE,
-      'draft-match-history-loaded',
-      (puuid: string, data: OngoingGameDraftHistory) => {
-        this._initialDraftUpdates?.set(puuid, data)
-        store.draftMatchHistory = { ...store.draftMatchHistory, [puuid]: markRaw(data) }
-      }
-    )
+    listen('draft-match-history-loaded', (puuid: string, data: OngoingGameDraftHistory) => {
+      store.draftMatchHistory = { ...store.draftMatchHistory, [puuid]: markRaw(data) }
+    })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'clear', () => {
+    listen('clear', () => {
       store.summoner = {}
       store.matchHistory = {}
       store.rankedStats = {}
@@ -53,7 +49,7 @@ export class OngoingGameStoreEventHandlers {
       store.gameDetails = {}
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'clear-player', (puuid: string) => {
+    listen('clear-player', (puuid: string) => {
       delete store.summoner[puuid]
       delete store.matchHistory[puuid]
       delete store.rankedStats[puuid]
@@ -61,58 +57,58 @@ export class OngoingGameStoreEventHandlers {
       delete store.savedInfo[puuid]
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'summoner-removed', (puuid: string) => {
+    listen('summoner-removed', (puuid: string) => {
       delete store.summoner[puuid]
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'ranked-stats-removed', (puuid: string) => {
+    listen('ranked-stats-removed', (puuid: string) => {
       delete store.rankedStats[puuid]
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'champion-mastery-removed', (puuid: string) => {
+    listen('champion-mastery-removed', (puuid: string) => {
       delete store.championMastery[puuid]
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'match-history-removed', (puuid: string) => {
+    listen('match-history-removed', (puuid: string) => {
       delete store.matchHistory[puuid]
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'saved-info-removed', (puuid: string) => {
+    listen('saved-info-removed', (puuid: string) => {
       delete store.savedInfo[puuid]
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'match-history-loaded', (puuid: string, data) => {
+    listen('match-history-loaded', (puuid: string, data) => {
       store.matchHistory[puuid] = markRaw(data)
 
       const games = data.data as LcuOrSgpGameSummary[]
       games.forEach((game) => (store.cachedGames[game.gameId] = markRaw(game)))
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'additional-game-loaded', (gameId: number, data) => {
+    listen('additional-game-loaded', (gameId: number, data) => {
       store.cachedGames[gameId] = markRaw(data)
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'game-details-loaded', (gameId: number, data) => {
+    listen('game-details-loaded', (gameId: number, data) => {
       store.gameDetails[gameId] = markRaw(data)
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'game-details-removed', (gameId: number) => {
+    listen('game-details-removed', (gameId: number) => {
       delete store.gameDetails[gameId]
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'summoner-loaded', (puuid: string, data) => {
+    listen('summoner-loaded', (puuid: string, data) => {
       store.summoner[puuid] = markRaw(data)
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'ranked-stats-loaded', (puuid: string, data) => {
+    listen('ranked-stats-loaded', (puuid: string, data) => {
       store.rankedStats[puuid] = markRaw(data)
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'champion-mastery-loaded', (puuid: string, data) => {
+    listen('champion-mastery-loaded', (puuid: string, data) => {
       store.championMastery[puuid] = markRaw(data)
     })
 
-    ipc.onEvent(MAIN_SHARD_NAMESPACE, 'saved-info-loaded', (puuid: string, data) => {
+    listen('saved-info-loaded', (puuid: string, data) => {
       store.savedInfo[puuid] = markRaw(data)
     })
   }
@@ -130,16 +126,7 @@ export class OngoingGameStoreEventHandlers {
     } = data
 
     store.championMastery = this._toShallowedMarkRaw(championMastery)
-    const draftHistory: Record<string, OngoingGameDraftHistory> = this._initialDraftCleared
-      ? {}
-      : this._toShallowedMarkRaw(data.draftMatchHistory)
-    for (const [puuid, history] of this._initialDraftUpdates ?? []) {
-      if (history === null) delete draftHistory[puuid]
-      else draftHistory[puuid] = markRaw(history)
-    }
-    store.draftMatchHistory = draftHistory
-    this._initialDraftUpdates = null
-    this._initialDraftCleared = false
+    store.draftMatchHistory = this._toShallowedMarkRaw(data.draftMatchHistory)
     store.matchHistory = this._toShallowedMarkRaw(matchHistory)
     store.rankedStats = this._toShallowedMarkRaw(rankedStats)
     store.savedInfo = this._toShallowedMarkRaw(savedInfo)
@@ -157,6 +144,9 @@ export class OngoingGameStoreEventHandlers {
     Object.values(additionalGames).forEach((entry) => {
       store.cachedGames[entry.gameId] = markRaw(entry)
     })
+    const events = this._initialEvents
+    this._initialEvents = null
+    for (const apply of events ?? []) apply()
   }
 
   private _toShallowedMarkRaw<T extends object>(obj: T) {

@@ -7,7 +7,8 @@ import {
   assertReviewNotAborted,
   createReviewDataLoader,
   getReviewCandidate,
-  isReviewAbort
+  isReviewAbort,
+  sharedReviewPool
 } from './data-loader'
 import type { ReviewStorageAdapter } from './notes'
 import type { ReviewMatch } from './types'
@@ -30,6 +31,8 @@ export interface ReviewAutoArchiveResult {
   failed: number
   /** Games still waiting because the per-run limit was reached. */
   remaining: number
+  /** Retry only on a later trigger, after access or service recovers. */
+  blocked?: boolean
 }
 
 /**
@@ -79,15 +82,20 @@ export async function runReviewAutoArchive(options: {
   const stored = await readReviewArchive(storage, scope)
   // 旧版本留下的存档没有单局数字：只要服务器上还有这一局，就重新读一次补齐。
   const archivedIds = new Set(
-    stored.filter((record) => record.match.digest).map((record) => record.match.meta.gameId)
+    stored
+      .filter(({ match }) => match.digest && match.digest.itemsKnown !== false)
+      .map(({ match }) => match.meta.gameId)
   )
-  const history = await api.history(identity, 0, options.historyCount, signal)
+  const history = await sharedReviewPool.run(signal, (active) =>
+    api.history(identity, 0, options.historyCount, active)
+  )
   assertReviewNotAborted(signal)
   if (!Array.isArray(history)) throw new Error('Invalid history response')
 
   const pending = planReviewAutoArchive(history, identity.puuid, archivedIds, skipped)
   const matches: ReviewMatch[] = []
   let failed = 0
+  let blocked = false
   try {
     for (const summary of pending.slice(0, Math.max(0, options.maxGames))) {
       const gameId = summary.json.gameId
@@ -98,6 +106,10 @@ export async function runReviewAutoArchive(options: {
         continue
       }
       failed++
+      if (result.failure.kind === 'access' || result.failure.kind === 'rateLimited') {
+        blocked = true
+        break
+      }
       if (result.failure.kind === 'network') {
         // 网络问题下一次再试。可同一局连着几次都没读出来，多半是这一局本身读不了：
         // 不再让它排在最前面挡住后面的对局。
@@ -116,7 +128,9 @@ export async function runReviewAutoArchive(options: {
       const saved = await writeReviewArchive(storage, scope, matches)
       // 存下去以后单局数字没能留住的对局，下一次还会被当成没存过：本次启动里不再重复下载。
       const kept = new Set(
-        saved.filter((record) => record.match.digest).map((record) => record.match.meta.gameId)
+        saved
+          .filter(({ match }) => match.digest && match.digest.itemsKnown !== false)
+          .map(({ match }) => match.meta.gameId)
       )
       for (const match of matches) {
         if (!kept.has(match.meta.gameId)) skipped.add(match.meta.gameId)
@@ -125,6 +139,7 @@ export async function runReviewAutoArchive(options: {
   }
   assertReviewNotAborted(signal)
   return {
+    ...(blocked ? { blocked: true } : {}),
     scanned: history.length,
     archived: matches.length,
     failed,

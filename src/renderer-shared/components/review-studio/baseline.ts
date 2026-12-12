@@ -4,8 +4,10 @@ import type { ReviewDigest, ReviewMatch } from './types'
 // [lolps] 个人基线：拿本机档案里同一个人的其它对局当「平时」，看这一局的各项数字落在平时的什么位置。
 // 只描述位置，不解释原因；样本来自本机档案，不是完整战绩。
 
-/** 少于这个局数不给基线：三五局说明不了「平时」。 */
+/** Minimum for showing descriptive numbers. Verdicts require more observations per metric. */
 export const REVIEW_BASELINE_MIN_GAMES = 5
+export const REVIEW_BASELINE_VERDICT_GAMES = 10
+export const REVIEW_BASELINE_EXTREME_GAMES = 20
 /** 只取最近这么多局，免得很久以前的水平拖着基线。 */
 export const REVIEW_BASELINE_MAX_GAMES = 60
 
@@ -183,6 +185,19 @@ export function buildReviewBaseline(
   }
 }
 
+/** Exclude later matches, including when looking back through an old archive. */
+export function isEarlierReviewGame(meta: ReviewMatch['meta'], other: ReviewMatch['meta']) {
+  return (
+    meta.gameId !== other.gameId &&
+    meta.puuid === other.puuid &&
+    meta.sgpServerId === other.sgpServerId &&
+    meta.position === other.position &&
+    Number.isFinite(meta.gameCreation) &&
+    other.gameCreation > 0 &&
+    other.gameCreation < meta.gameCreation
+  )
+}
+
 /**
  * The baseline for one game: the same player's other archived games, as close to this game as
  * the archive allows. Tries the same matchup first, then the same champion in the same role,
@@ -198,13 +213,7 @@ export function selectReviewBaseline(
   const seen = new Set<number>([meta.gameId])
   const pool = [...archive]
     .filter((match) => {
-      if (
-        !match.digest ||
-        match.meta.puuid !== meta.puuid ||
-        match.meta.sgpServerId !== meta.sgpServerId ||
-        match.meta.position !== meta.position ||
-        seen.has(match.meta.gameId)
-      )
+      if (!match.digest || !isEarlierReviewGame(meta, match.meta) || seen.has(match.meta.gameId))
         return false
       seen.add(match.meta.gameId)
       return true
@@ -242,7 +251,7 @@ export interface ReviewBaselineRow {
   /** Where the value sits against the middle half of the baseline games. */
   band: 'below' | 'typical' | 'above'
   /**
-   * The value is beyond at least nine in ten of the baseline games. Half of all values fall
+   * The value is strictly beyond more than nine in ten of the baseline games. Half of all values fall
    * outside the middle half by definition, so `band` alone is a lean, not a finding.
    */
   extreme: boolean
@@ -253,14 +262,12 @@ export interface ReviewBaselineRow {
    */
   deviation: number
   /** `band` read through the metric's direction; neutral when the metric has none. */
-  verdict: 'better' | 'worse' | 'typical' | 'neutral'
+  verdict: 'better' | 'worse' | 'typical' | 'neutral' | 'limited'
 }
 
 /** Share of baseline games a value has to be beyond, on either side, to count as extreme. */
 export const REVIEW_BASELINE_EXTREME_SHARE = 0.9
-// [lolps] 0.1 和 1 - 0.9 在浮点数里差着一点点：不留余量的话，恰好落在一成的那一头不算「明显」，
-// 恰好落在九成的那一头却算。
-const EXTREME_SHARE_TOLERANCE = 1e-9
+// Ties contribute half to the displayed percentile but cannot count as better or worse.
 
 /**
  * This game's numbers against the baseline. A metric appears only when the game has the value
@@ -299,19 +306,22 @@ export function compareToReviewBaseline(
       percentile,
       band,
       extreme:
+        metric.samples >= REVIEW_BASELINE_EXTREME_GAMES &&
         band !== 'typical' &&
-        (percentile >= REVIEW_BASELINE_EXTREME_SHARE - EXTREME_SHARE_TOLERANCE ||
-          percentile <= 1 - REVIEW_BASELINE_EXTREME_SHARE + EXTREME_SHARE_TOLERANCE),
+        Math.max(below, metric.samples - below - equal) / metric.samples >
+          REVIEW_BASELINE_EXTREME_SHARE,
       deviation:
         (value - metric.median) / (metric.q3 - metric.q1 || Math.max(Math.abs(metric.median), 1)),
       verdict:
-        band === 'typical'
-          ? 'typical'
-          : better === null
-            ? 'neutral'
-            : (band === 'above') === (better === 'higher')
-              ? 'better'
-              : 'worse'
+        metric.samples < REVIEW_BASELINE_VERDICT_GAMES
+          ? 'limited'
+          : band === 'typical'
+            ? 'typical'
+            : better === null
+              ? 'neutral'
+              : (band === 'above') === (better === 'higher')
+                ? 'better'
+                : 'worse'
     })
   }
   return rows
