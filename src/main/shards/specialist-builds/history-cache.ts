@@ -11,6 +11,7 @@ const schema = z.object({
   catalogue: catalogueSchema.nullable().catch(null),
   games: z.array(gameSchema).max(MAX_GAMES),
   checked: z.array(z.int().positive()).max(20),
+  conflicts: z.array(z.int().positive()).max(MAX_GAMES).optional(),
   checkedAt: z.int().positive(),
   nextPage: z.int().min(1).max(10)
 })

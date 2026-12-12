@@ -91,6 +91,35 @@ describe('createLatestWinsAsyncQueue', () => {
     expect(events).toEqual(['latest'])
   })
 
+  it('serializes an independent specialist import without letting statistics refreshes drop it', async () => {
+    const queue = createLatestWinsAsyncQueue()
+    const gate = createDeferred()
+    const started = createDeferred()
+    const calls: string[] = []
+    const first = queue.enqueue(async () => {
+      started.resolve()
+      await gate.promise
+      calls.push('stats')
+    })
+    await started.promise
+    const incoming = queue.runExclusive(async () => {
+      calls.push('specialist')
+      return 'verified'
+    })
+    queue.invalidate()
+    const newer = queue.enqueue(() => {
+      calls.push('newer')
+    })
+    expect(calls).toEqual([])
+    gate.resolve()
+    await expect(Promise.all([first, incoming, newer])).resolves.toEqual([
+      'completed',
+      'verified',
+      'completed'
+    ])
+    expect(calls).toEqual(['stats', 'specialist', 'newer'])
+  })
+
   it('invalidates work that has not started yet', async () => {
     const queue = createLatestWinsAsyncQueue()
     const firstStarted = createDeferred()

@@ -1,6 +1,6 @@
 <template>
   <div
-    class="box-border size-full overflow-hidden rounded-lg bg-neutral-100 px-2 py-4 dark:bg-neutral-800"
+    class="box-border max-h-[calc(100vh-48px)] w-full overflow-y-auto rounded-lg bg-neutral-100 px-2 py-4 dark:bg-neutral-800"
   >
     <SettingsSection no-bg>
       <template #header>
@@ -54,6 +54,19 @@
           </div>
         </NRadioGroup>
       </SettingsRow>
+      <!-- [lolps] 同一组选项也放在劫的实战卡上。 -->
+      <SettingsRow
+        :label="t('opgg.specialist.auto.title')"
+        :label-description="t('opgg.specialist.auto.description')"
+        control-full-line
+      >
+        <div class="flex flex-wrap gap-x-3 gap-y-1">
+          <ImportControls />
+          <NCheckbox size="small" v-model:checked="os.frontendSettings.zed99UseFlashPreference">
+            {{ t('opgg.specialist.auto.preferFlash') }}
+          </NCheckbox>
+        </div>
+      </SettingsRow>
       <SettingsRow
         :label="t('opgg.view.settings.autoApplyRunes.label')"
         :label-description="t('opgg.view.settings.autoApplyRunes.description')"
@@ -86,10 +99,11 @@ import { WindowManagerRenderer } from '@renderer-shared/shards/window-manager'
 import { useOpggWindowStore } from '@renderer-shared/shards/window-manager/store'
 import { Close } from '@vicons/ionicons5'
 import { useTranslation } from 'i18next-vue'
-import { NIcon, NRadio, NRadioGroup, NSelect, NSwitch } from 'naive-ui'
+import { NCheckbox, NIcon, NRadio, NRadioGroup, NSelect, NSwitch } from 'naive-ui'
 import { computed } from 'vue'
 
 import { useOpgg } from '../context'
+import ImportControls from './specialist-builds/ImportControls.vue'
 
 const { t } = useTranslation()
 
@@ -109,7 +123,7 @@ const sourceOptions = computed(() =>
   }))
 )
 
-const emits = defineEmits<{
+defineEmits<{
   close: []
 }>()
 </script>

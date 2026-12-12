@@ -48,7 +48,7 @@ import {
   watch
 } from 'vue'
 
-import { createLatestWinsAsyncQueue } from './auto-loadout-queue'
+import { type LatestWinsAsyncQueue, createLatestWinsAsyncQueue } from './auto-loadout-queue'
 import {
   toOpggChampionDetailsViewModel,
   toOpggChampionOverviewViewModel,
@@ -165,6 +165,8 @@ export type OpggContext = {
 
   refresh: () => Promise<void>
 
+  /** Serializes imports with the usual writes without tying them to statistics requests. */
+  runLoadoutTask: LatestWinsAsyncQueue['runExclusive']
   /** 按当前有效的通用/对位构筑重新同步自动配置。 */
   syncAutomaticLoadout: () => void
   /** 对位请求进行中时暂缓通用构筑写入，避免随后重复通知和选人聊天。 */
@@ -221,7 +223,7 @@ function itemSetContentKey(build: OpggChampionBuildResponse) {
   )
 }
 
-function useHasAutoChampConfig(): AutoChampConfigCheckFn {
+export function useHasAutoChampConfig(): AutoChampConfigCheckFn {
   const acs = useAutoChampConfigStore()
 
   const resolveConfigKeys = (options: AutoChampConfigCheckOptions): string[] => {
@@ -802,10 +804,13 @@ export function provideOpgg() {
     }
 
     const queue = lcs.gameflow.session.gameData.queue
-    // Mayhem assigns/replaces champions through the current team slot. A past
-    // pick action can remain after a reroll or trade and must not pin the old build.
+    // A trade changes the seat but leaves the completed pick action on the old champion.
     const championId =
-      queue.gameMode === 'KIWI' ? self.championId : (selfActionChampionId ?? self.championId)
+      queue.gameMode === 'KIWI'
+        ? self.championId
+        : queue.gameMode === 'CLASSIC' && self.championId > 0
+          ? self.championId
+          : (selfActionChampionId ?? self.championId)
 
     if (!championId) {
       return null
@@ -856,6 +861,20 @@ export function provideOpgg() {
       default:
         return position.value
     }
+  }
+
+  // [lolps] Only reserve the opted-in slots on mid Zed. Never change recommendations,
+  // personal presets, item sets, or the user's ordinary auto-apply preferences.
+  const reservedByZed99 = (kind: 'autoZed99Runes' | 'autoZed99Spells') => {
+    const active = activeSession.value
+    return (
+      ogs.frontendSettings[kind] === true &&
+      championDataStore.availability.sources.opgg.enabled &&
+      active?.championId === 238 &&
+      active.gameMode === 'CLASSIC' &&
+      resolveLoadoutLane(active) === 'middle' &&
+      lcs.gameflow.session?.gameData.queue.mapId === 11
+    )
   }
 
   const enqueueAutomaticLoadout = (
@@ -914,6 +933,11 @@ export function provideOpgg() {
       const matchupKey = matchup ? `${matchup.opponentChampionId}:${matchup.source}` : ''
 
       const writes: Promise<unknown>[] = []
+      const canWrite = (kind: 'autoZed99Runes' | 'autoZed99Spells') =>
+        !reservedByZed99(kind) &&
+        String(lcs.gameflow.phase) === 'ChampSelect' &&
+        activeSession.value === active &&
+        resolveLoadoutLane(active) === expected.lane
       const summonerSpells = build.data.summoner_spells
       const runes = build.data.runes
 
@@ -921,14 +945,17 @@ export function provideOpgg() {
         !isMayhem &&
         !active.hasAutoSpellsConfig &&
         summonerSpells?.[0] &&
-        ogs.frontendSettings.autoApplySpells
+        ogs.frontendSettings.autoApplySpells &&
+        !reservedByZed99('autoZed99Spells')
       ) {
         const key = [active.championId, summonerSpells[0].ids.join(','), flashPosition.value].join(
           '|'
         )
         if (written.spells !== key) {
           writes.push(
-            setSummonerSpells(summonerSpells[0].ids, flashPosition.value).then((ok) => {
+            setSummonerSpells(summonerSpells[0].ids, flashPosition.value, () =>
+              canWrite('autoZed99Spells')
+            ).then((ok) => {
               if (ok === true) written.spells = key
             })
           )
@@ -939,7 +966,8 @@ export function provideOpgg() {
         !isMayhem &&
         !active.hasAutoRunesConfig &&
         runes?.[0] &&
-        ogs.frontendSettings.autoApplyRunes
+        ogs.frontendSettings.autoApplyRunes &&
+        !reservedByZed99('autoZed99Runes')
       ) {
         const key = [
           active.championId,
@@ -953,11 +981,15 @@ export function provideOpgg() {
         ].join('|')
         if (written.runes !== key) {
           writes.push(
-            setRunes(runes[0], {
-              championId: active.championId,
-              position: position0,
-              matchup
-            }).then((ok) => {
+            setRunes(
+              runes[0],
+              {
+                championId: active.championId,
+                position: position0,
+                matchup
+              },
+              () => canWrite('autoZed99Runes')
+            ).then((ok) => {
               if (ok === true) written.runes = key
             })
           )
@@ -1212,6 +1244,7 @@ export function provideOpgg() {
     changeChampion,
     refresh,
 
+    runLoadoutTask: autoLoadoutQueue.runExclusive,
     syncAutomaticLoadout,
     setMatchupLoadoutPending,
     setAutomaticLoadoutLane,

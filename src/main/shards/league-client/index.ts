@@ -1,4 +1,5 @@
 import { NATIVE_SUPPORT, adjustLeagueClientWindowSize, getPidsByName } from '@main/native'
+import { AKARI_NO_RETRY_HEADER } from '@shared/akari-protocol/namespace'
 import { AKARI_PROXY_REQUEST_ID_HEADER } from '@shared/akari-protocol/proxy-request-cancellation'
 import { IAkariShardInitDispose, Shard } from '@shared/akari-shard'
 import { SUBSCRIBED_LCU_ENDPOINTS } from '@shared/constants/subscribed-lcu-endpoints'
@@ -178,6 +179,8 @@ export class LeagueClientMain implements IAkariShardInitDispose {
         reqHeaders[key] = value
       })
       delete reqHeaders[AKARI_PROXY_REQUEST_ID_HEADER]
+      const noRetry = reqHeaders[AKARI_NO_RETRY_HEADER] === '1'
+      delete reqHeaders[AKARI_NO_RETRY_HEADER]
 
       try {
         const config: AxiosRequestConfig = {
@@ -187,7 +190,9 @@ export class LeagueClientMain implements IAkariShardInitDispose {
           validateStatus: () => true,
           responseType: 'stream',
           headers: reqHeaders,
-          signal: context.signal
+          signal: context.signal,
+          // [lolps] A second attempt after an uncertain write can cross a champion swap.
+          ...(noRetry ? { 'axios-retry': { retries: 0 } } : {})
         }
 
         const res = await this.request(config)

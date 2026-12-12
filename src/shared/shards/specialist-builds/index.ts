@@ -32,6 +32,8 @@ export interface SpecialistGame {
 
 export interface SpecialistCatalogue {
   patch: string
+  /** Published minor releases, newest first. Includes season transitions. */
+  recentPatches?: string[]
   updatedAt: number
   champions: Record<number, string>
   items: Record<number, string>
@@ -51,4 +53,11 @@ export interface SpecialistHistory {
   deeplol: boolean
   unavailable: boolean
   partial: boolean
+  /** Provider disagreement for these specific games. Display only until resolved. */
+  conflicts?: number[]
+}
+
+export type SpecialistHistoryUpdate = Omit<SpecialistHistory, 'catalogue' | 'games'> & {
+  revision: number
+  snapshot?: Pick<SpecialistHistory, 'catalogue' | 'games'>
 }

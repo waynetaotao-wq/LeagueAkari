@@ -1,4 +1,4 @@
-import type { SpecialistHistory } from '@shared/shards/specialist-builds'
+import type { SpecialistHistory, SpecialistHistoryUpdate } from '@shared/shards/specialist-builds'
 
 import { loadCatalogue, verifyRuneRows } from './catalogue-loader'
 import { DeeplolLoader } from './deeplol-loader'
@@ -32,6 +32,8 @@ const empty: SpecialistHistory = {
 export class SpecialistHistoryController {
   private _state = { ...empty }
   private _checked: number[] = []
+  private _revision = 0
+  private _snapshot: SpecialistHistoryUpdate['snapshot']
   private _nextPage = 1
   private _ready: Promise<void> | null = null
   private _timer: ReturnType<typeof setTimeout> | null = null
@@ -81,6 +83,27 @@ export class SpecialistHistoryController {
     }
   }
 
+  // IPC status changes usually have no new games. Compare immutable rows so that
+  // a correction or an expired game still invalidates the snapshot at equal length.
+  async readUpdate(refresh: boolean, revision: unknown): Promise<SpecialistHistoryUpdate> {
+    const { games, catalogue, ...status } = await this.read(refresh)
+    const previous = this._snapshot
+    if (
+      !previous ||
+      catalogue !== previous.catalogue ||
+      games.length !== previous.games.length ||
+      games.some((row, i) => row !== previous.games[i])
+    ) {
+      this._snapshot = { games, catalogue }
+      this._revision++
+    }
+    return {
+      ...status,
+      revision: this._revision,
+      ...(revision === this._revision ? {} : { snapshot: this._snapshot })
+    }
+  }
+
   private _enabled() {
     return !this._abort.signal.aborted && this._deps.enabled()
   }
@@ -94,7 +117,14 @@ export class SpecialistHistoryController {
     // A newer snapshot can invalidate an old cross-source match. Restore only missing games.
     const games =
       persisted && bundled ? mergeGames(persisted.games, bundled.games, now, true) : data.games
-    this._state = { ...empty, games, catalogue: data.catalogue, checkedAt: data.checkedAt }
+    this._state = {
+      ...empty,
+      games,
+      catalogue: data.catalogue,
+      checkedAt: data.checkedAt,
+      partial: !!data.conflicts?.length,
+      conflicts: data.conflicts
+    }
     this._checked = data.checked
     this._nextPage = data.nextPage
     this._recheckRunes()
@@ -130,6 +160,7 @@ export class SpecialistHistoryController {
         checked: this._checked,
         checkedAt: this._state.checkedAt,
         games: this._state.games,
+        conflicts: this._state.conflicts,
         nextPage: this._nextPage
       })
     } catch {
@@ -151,11 +182,17 @@ export class SpecialistHistoryController {
     const catalogue = loadCatalogue(fetch, signal, this._state.catalogue).catch(
       () => this._state.catalogue
     )
-    const latest = await loadLatest(sources, this._state.games, this._checked, Date.now())
+    const latest = await loadLatest(
+      sources,
+      this._state.games,
+      this._checked,
+      Date.now(),
+      this._state.conflicts
+    )
     if (!this._enabled()) return
     const { opgg, deeplol, partial, games } = latest
     this._schedule(opgg || deeplol, latest.limited, started)
-    this._state = { ...this._state, opgg, deeplol, partial, games }
+    this._state = { ...this._state, opgg, deeplol, partial, games, conflicts: latest.conflicts }
     if (!opgg && !deeplol) {
       this._state.catalogue = await catalogue
       return

@@ -15,6 +15,10 @@ const names = z.record(key, name)
 const version = z.string().regex(/^\d{1,2}\.\d{1,2}\.\d{1,3}$/)
 export const catalogueSchema = z.object({
   patch: version,
+  recentPatches: z
+    .array(z.string().regex(/^\d{1,2}\.\d{1,2}$/))
+    .max(5)
+    .optional(),
   updatedAt: z.int().positive(),
   champions: names,
   items: names,
@@ -41,7 +45,8 @@ export async function loadCatalogue(
   old: SpecialistCatalogue | null
 ): Promise<SpecialistCatalogue> {
   const now = Date.now()
-  if (old && old.updatedAt <= now && now - old.updatedAt < 12 * 3600000) return old
+  if (old?.recentPatches?.length && old.updatedAt <= now && now - old.updatedAt < 12 * 3600000)
+    return old
   async function read(path: string): Promise<unknown> {
     const { body } = await request(
       fetch,
@@ -54,7 +59,14 @@ export async function loadCatalogue(
   }
   const versions = await read('api/versions.json')
   const patch = version.parse(Array.isArray(versions) ? versions[0] : null)
-  if (old?.patch === patch) return { ...old, updatedAt: now }
+  const recentPatches = [
+    ...new Set(
+      (Array.isArray(versions) ? versions : [])
+        .filter((v): v is string => typeof v === 'string' && version.safeParse(v).success)
+        .map((v) => v.split('.').slice(0, 2).join('.'))
+    )
+  ].slice(0, 5)
+  if (old?.patch === patch) return { ...old, recentPatches, updatedAt: now }
   const [champions, items, perks, spells] = await Promise.all(
     ['champion', 'item', 'runesReforged', 'summoner'].map((type) =>
       read(`cdn/${patch}/data/zh_CN/${type}.json`)
@@ -62,6 +74,7 @@ export async function loadCatalogue(
   )
   const result: SpecialistCatalogue = {
     patch,
+    recentPatches,
     updatedAt: now,
     champions: {},
     items: {},

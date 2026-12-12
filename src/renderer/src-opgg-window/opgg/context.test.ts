@@ -108,7 +108,14 @@ async function mount() {
   mocks.store.mockReturnValue(store)
   mocks.ogStore.mockReturnValue({
     savedPreferences: { flashPosition: 'auto' },
-    frontendSettings: {}
+    frontendSettings: {
+      autoApplyItems: false,
+      autoApplyRunes: false,
+      autoApplySpells: false,
+      autoZed99Runes: false,
+      autoZed99Spells: false,
+      zed99UseFlashPreference: false
+    }
   })
   const lcs = reactive({
     champSelect: { session: null as any, disabledChampionIds: new Set<number>() },

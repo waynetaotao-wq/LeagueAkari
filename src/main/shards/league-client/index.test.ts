@@ -1,9 +1,14 @@
 import 'reflect-metadata'
 
+import { AKARI_NO_RETRY_HEADER } from '@shared/akari-protocol/namespace'
+import { AKARI_PROXY_REQUEST_ID_HEADER } from '@shared/akari-protocol/proxy-request-cancellation'
 import type { UxCommandLine } from '@shared/shards/league-client-ux'
+import axios, { AxiosError } from 'axios'
+import axiosRetry from 'axios-retry'
 import { reaction } from 'mobx'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import type { AkariProtocolDomainHandler } from '../akari-protocol/context'
 import { LogMessageFormatter } from '../logger-factory/log-message-formatter'
 import { LeagueClientMain } from './index'
 
@@ -36,7 +41,16 @@ vi.mock('ws', async () => {
   return { default: RefusingWebSocket }
 })
 
-vi.mock('../akari-protocol', () => ({ AkariProtocolMain: class {} }))
+vi.mock('../akari-protocol', () => ({
+  AkariProtocolMain: class {
+    static convertWebStreamToNodeStream(body: ReadableStream) {
+      return body
+    }
+    static shouldNotHaveBody(status: number) {
+      return status === 204
+    }
+  }
+}))
 vi.mock('../ipc', () => ({ AkariIpcMain: class {} }))
 vi.mock('../league-client-ux', () => ({
   LeagueClientUxMain: class {
@@ -86,6 +100,7 @@ function createLeagueClient(lastConnectedClient: UxCommandLine | null) {
     _saveToStorage: vi.fn(async () => {}),
     _removeFromStorage: vi.fn(async () => {})
   }
+  const registerDomain = vi.fn<(name: string, handler: AkariProtocolDomainHandler) => void>()
   const leagueClient = new LeagueClientMain(
     { sendEvent: vi.fn(), onCall: vi.fn() } as any,
     { create: () => logger } as any,
@@ -99,7 +114,7 @@ function createLeagueClient(lastConnectedClient: UxCommandLine | null) {
       }
     } as any,
     { state: { launchedClients: [] }, setPollInterval: vi.fn(), update: vi.fn() } as any,
-    { registerDomain: vi.fn(), unregisterDomain: vi.fn() } as any
+    { registerDomain, unregisterDomain: vi.fn() } as any
   )
   cleanups.push(() => leagueClient.onDispose())
 
@@ -112,13 +127,53 @@ function createLeagueClient(lastConnectedClient: UxCommandLine | null) {
       .join('\n')
   }
 
-  return { leagueClient, logger, writtenLog }
+  return { leagueClient, logger, writtenLog, registerDomain }
 }
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) {
     await cleanup()
   }
+})
+
+describe('LeagueClientMain proxy', () => {
+  it('never retries an uncertain Zed99 page write and strips internal headers without disabling normal read retries', async () => {
+    const { leagueClient, registerDomain } = createLeagueClient(null)
+    const handle = registerDomain.mock.calls.find(([name]) => name === 'league-client')![1]
+    const seen: string[] = []
+    const http = axios.create({
+      adapter: async (config) => {
+        seen.push(config.method!)
+        expect(config.headers.has(AKARI_NO_RETRY_HEADER)).toBe(false)
+        expect(config.headers.has(AKARI_PROXY_REQUEST_ID_HEADER)).toBe(false)
+        if (config.method === 'put' || seen.filter((m) => m === 'get').length === 1)
+          throw new AxiosError('Response lost', 'ECONNRESET', config)
+        return { data: '[]', headers: {}, status: 200, statusText: 'OK', config }
+      }
+    })
+    axiosRetry(http, { retries: 2 })
+    vi.spyOn(leagueClient, 'request').mockImplementation((config) => http.request(config))
+    const path = '/lol-perks/v1/currentpage'
+    const url = 'akari://league-client' + path
+    const write = await handle(
+      path,
+      new Request(url, {
+        method: 'PUT',
+        body: '9',
+        headers: {
+          [AKARI_NO_RETRY_HEADER]: '1',
+          [AKARI_PROXY_REQUEST_ID_HEADER]: 'test',
+          'content-type': 'application/json'
+        }
+      }),
+      {}
+    )
+    expect(write.status).toBe(500)
+    expect(await write.text()).toBe('Response lost')
+    const read = await handle(path, new Request(url), {})
+    expect(read.status).toBe(200)
+    expect(seen).toEqual(['put', 'get', 'get'])
+  })
 })
 
 describe('LeagueClientMain connection log', () => {

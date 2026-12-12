@@ -6,7 +6,10 @@ export const useOpggStore = defineStore('shard:opgg-renderer', () => {
   const frontendSettings = shallowReactive({
     autoApplyRunes: false,
     autoApplyItems: false,
-    autoApplySpells: false
+    autoApplySpells: false,
+    autoZed99Runes: false,
+    autoZed99Spells: false,
+    zed99UseFlashPreference: false
   })
 
   const savedPreferences = shallowReactive<{

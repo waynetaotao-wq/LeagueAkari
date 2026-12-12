@@ -32,7 +32,11 @@ export function useLoadout() {
   // 以下三个写入函数都返回是否写入成功；自动配置只把成功的写入记为“已写过”，失败的下次仍会重试。
 
   // 更新召唤师技能，会考虑到闪现位置的偏好
-  const setSummonerSpells = async (ids: number[], flashPosition: 'auto' | 'd' | 'f') => {
+  const setSummonerSpells = async (
+    ids: number[],
+    flashPosition: 'auto' | 'd' | 'f',
+    current: () => boolean = () => true
+  ) => {
     try {
       const selection = (await lc.api.champSelect.getMySelections()).data
 
@@ -59,6 +63,7 @@ export function useLoadout() {
         }
       }
 
+      if (!current()) return false
       await lc.api.champSelect.setSummonerSpells({
         spell1Id: newSpell1Id,
         spell2Id: newSpell2Id
@@ -122,12 +127,14 @@ export function useLoadout() {
       championId: number
       position: string
       matchup?: MatchupLoadoutIdentity | null
-    }
+    },
+    current: () => boolean = () => true
   ) => {
     const { championId, position, matchup } = meta
 
     try {
       const inventory = (await lc.api.perks.getPerkInventory()).data
+      if (!current()) return false
       let newRunePageAdded = false
 
       if (inventory.canAddCustomPage) {
@@ -136,6 +143,7 @@ export function useLoadout() {
           isEditable: true,
           primaryStyleId: runes.primary_page_id.toString()
         })
+        if (!current()) return false
         await lc.api.perks.putPage({
           id: added.id,
           isRecommendationOverride: false,
@@ -149,11 +157,12 @@ export function useLoadout() {
           ],
           subStyleId: runes.secondary_page_id
         })
+        if (!current()) return false
         await lc.api.perks.putCurrentPage(added.id)
         newRunePageAdded = true
       } else {
         const pages = (await lc.api.perks.getPerkPages()).data
-        if (!pages.length) {
+        if (!current() || !pages.length) {
           return false
         }
 
@@ -173,6 +182,7 @@ export function useLoadout() {
           subStyleId: runes.secondary_page_id
         })
 
+        if (!current()) return false
         await lc.api.perks.putCurrentPage(page1.id)
       }
 

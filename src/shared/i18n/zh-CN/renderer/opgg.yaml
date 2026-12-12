@@ -1,5 +1,44 @@
 opgg:
   specialist:
+    auto:
+      shortSpells: 技能
+      title: Zed99 自动导入
+      short: 自动导入
+      runes: 符文
+      spells: 召唤师技能
+      noFlash: 这局无闪现
+      preferFlash: 有闪现时用我的 D/F 偏好
+      description: 窗口可见且锁定中单劫后，按卡片这局导入，接受上一版和无闪现组合。默认照抄技能顺序。勾选项取代通用自动推荐，个人预设优先。仅使用专用符文页，关闭不会撤销已导入的内容。
+      result: '{{name}} {{status}}'
+      preview: 临时查看，暂停导入
+      prediction: 等敌方选完并确认对位，或在对位面板指定
+      lock: 等待双方锁定
+      client: 等待客户端就绪
+      noSample: 无同对位实战，保留当前配置
+      conflict: 两站记录有出入，暂停导入
+      pending: 正在核对
+      resources: 等待本地数据
+      applied: 已导入并核对
+      same: 已一致
+      personal: 沿用个人预设
+      edited: 保留手动修改
+      invalid: 客户端数据不匹配，未导入
+      full: 页数已满
+      choosePage: 指定一页
+      pageOption: '{{name}} · 编号 {{id}}'
+      replaceTitle: 将这张符文页交给 Zed99？
+      replaceMessage: '会覆盖「{{name}}」（编号 {{id}}）的原有符文，改名为 [League Akari] Zed99 并启用对阵{{champion}}的配置。以后自动复用这张页，原有内容无法恢复。'
+      confirm: 覆盖并导入
+      cancel: 取消
+      noRoom: '符文页已满，请腾出一页或将可覆盖的页命名为 [League Akari] Zed99'
+      pageConflict: 专用页重名或受保护
+      unconfirmed: 未确认，请检查客户端
+      failed: 读取失败
+      wrongPatch: 仅导入本版或上一版
+      unknownPatch: 版本未确认，暂停导入
+      changed: 选人有变化，请核对
+      newer: 实战已更新，保留原配置
+      retry: 重新导入
     title: Zed99 中单劫实战
     queue: 韩服中单劫
     wait: 等待敌方锁定英雄

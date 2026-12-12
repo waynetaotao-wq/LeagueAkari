@@ -28,22 +28,28 @@ export function mergeGames(
     }
     const old = rows[i]
     if (onlyMissing || old.opponentId !== game.opponentId || !matches(old, game)) continue
-    // Prefer the verified full record. A fallback or older bundled row must not overwrite it.
-    if (
-      game.source !== 'opgg' &&
-      (old.source === 'opgg' ||
-        (!old.runes && game.runes) ||
-        (!old.purchases && game.purchases) ||
-        (!old.skills && game.skills))
-    ) {
-      rows[i] = {
+    // A fresh detail may correct a secondary rune or a shard without changing
+    // the shared summary. Never let an older bundle or a summary erase details.
+    const source = old.source === game.source ? old.source : 'both'
+    if (game.source !== 'opgg') {
+      const patchChanged = !!game.patch && !!old.patch && old.patch !== game.patch
+      const candidate: SpecialistGame = {
         ...game,
-        runes: game.runes ?? old.runes,
-        purchases: game.purchases ?? old.purchases,
-        skills: game.skills ?? old.skills
+        source,
+        patch: game.patch ?? old.patch,
+        runes: patchChanged ? game.runes : (game.runes ?? old.runes),
+        purchases: patchChanged ? game.purchases : (game.purchases ?? old.purchases),
+        skills: patchChanged ? game.skills : (game.skills ?? old.skills)
       }
-    }
-    if (old.source !== game.source) rows[i] = { ...rows[i], source: 'both' }
+      // Keep stable identities for identical snapshots sent over IPC.
+      if (
+        source !== old.source ||
+        candidate.patch !== old.patch ||
+        JSON.stringify([candidate.runes, candidate.purchases, candidate.skills]) !==
+          JSON.stringify([old.runes, old.purchases, old.skills])
+      )
+        rows[i] = candidate
+    } else if (source !== old.source) rows[i] = { ...old, source }
   }
   return recentGames(rows, now)
 }
@@ -53,7 +59,8 @@ export async function loadLatest(
   sources: HistorySources,
   previous: SpecialistGame[],
   checked: number[],
-  now: number
+  now: number,
+  priorConflicts: readonly number[] = []
 ) {
   const [history, deep] = await Promise.allSettled([
     sources.opgg.history(),
@@ -66,6 +73,8 @@ export async function loadLatest(
       result.status === 'rejected' && result.reason instanceof SourceError && result.reason.limited
   )
   let partial = page?.incomplete ?? false
+  const disputed: number[] = []
+  const reconciled: number[] = []
   const approved: SpecialistGame[] = []
   const replaced = new Set<SpecialistGame>()
   for (const game of page?.games ?? []) {
@@ -78,12 +87,13 @@ export async function loadLatest(
         (existing.opponentId !== game.opponentId || (!verified && !matches(existing, game))))
     ) {
       partial = true
-      if (page) page.checked = page.checked.filter((t) => t !== game.startedAt)
+      disputed.push(game.startedAt)
       continue
     }
     // A corrected result agreed by both feeds supersedes the whole stale record.
     // Never splice its old runes or shop events into a contradictory summary.
     if (existing && verified && !matches(existing, game)) replaced.add(existing)
+    if (verified) reconciled.push(game.startedAt)
     approved.push(game)
   }
   const combined = mergeGames(
@@ -101,8 +111,7 @@ export async function loadLatest(
     } else {
       // A changed, conflicting summary must not keep the "both" label on a previous join.
       partial = true
-      if (page) page.checked = page.checked.filter((t) => t !== row.startedAt)
-      if (row.source !== 'opgg') combined[combined.indexOf(row)] = { ...row, source: 'deeplol' }
+      disputed.push(row.startedAt)
     }
   }
   const fallback: SpecialistGame[] = []
@@ -117,14 +126,31 @@ export async function loadLatest(
     }
   }
   const games = mergeGames(combined, fallback, now)
+  // Losing a provider, closing the window or restarting must not clear a disagreement.
+  const unresolved = [
+    ...priorConflicts.filter((t) => !reconciled.some((start) => Math.abs(start - t) <= 2)),
+    ...disputed
+  ]
+  const conflicts: number[] = []
+  for (const [index, game] of games.entries()) {
+    if (!unresolved.some((t) => Math.abs(game.startedAt - t) <= 2)) continue
+    conflicts.push(game.startedAt)
+    // A matching summary on its own cannot clear a previously disputed detail.
+    if (game.source === 'both') games[index] = { ...game, source: 'deeplol' }
+  }
   return {
     games,
+    conflicts,
     opgg: history.status === 'fulfilled',
     deeplol: !!page,
     limited,
-    checked: page?.checked ?? checked,
+    // Revisit an unresolved match even after an intervening DEEPLOL-only refresh.
+    checked: (page?.checked ?? checked).filter(
+      (t) => !unresolved.some((start) => Math.abs(start - t) <= 2)
+    ),
     partial:
       partial ||
+      conflicts.length > 0 ||
       pending.length !== fallback.length ||
       entries.some((entry) =>
         games.some(

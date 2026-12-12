@@ -11,7 +11,9 @@ import { LANE_ORDER, type LaneName } from '@shared/utils/lane-assignment'
 import { computed, ref, shallowRef, watch } from 'vue'
 
 import { useOpgg } from '../../context'
+import { matchupGames } from './build-view'
 import { selectOpponent, useDraftObservation, zedDraft } from './draft'
+import { useSpecialistImport } from './use-import'
 
 export function useSpecialist() {
   const league = useLeagueClientStore()
@@ -143,7 +145,12 @@ export function useSpecialist() {
   watch(
     visible,
     (shown, _, onCleanup) => {
-      if (!shown) return
+      if (!shown) {
+        // A fresh snapshot may have marked this game as disputed while we were hidden.
+        history.value = null
+        failed.value = false
+        return
+      }
       void check(true)
       // Leave a small margin around the main process's one-minute deduplication window.
       const timer = setInterval(() => void check(true), 61000)
@@ -154,5 +161,26 @@ export function useSpecialist() {
     },
     { immediate: true }
   )
-  return { history, failed, manual, ids, target, visible, key, pendingMid }
+  const matchup = computed(() => matchupGames(history.value?.games ?? [], target.value?.id ?? 0))
+  const { display, reapply } = useSpecialistImport({
+    draft,
+    opponent: target,
+    priors,
+    history,
+    visible,
+    featured: computed(() => matchup.value.featured)
+  })
+  return {
+    history,
+    failed,
+    manual,
+    ids,
+    target,
+    visible,
+    key,
+    pendingMid,
+    matchup,
+    display,
+    reapply
+  }
 }

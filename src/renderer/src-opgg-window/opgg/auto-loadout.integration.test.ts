@@ -308,7 +308,14 @@ function createWorld(options: WorldOptions = {}) {
   mocks.championDataStore.mockReturnValue(championDataStore)
   const opggStore = reactive({
     savedPreferences: { flashPosition: 'auto' },
-    frontendSettings: { autoApplyRunes: true, autoApplySpells: true, autoApplyItems: true }
+    frontendSettings: {
+      autoApplyRunes: true,
+      autoApplySpells: true,
+      autoApplyItems: true,
+      autoZed99Runes: false,
+      autoZed99Spells: false,
+      zed99UseFlashPreference: false
+    }
   })
   mocks.opggStore.mockReturnValue(opggStore)
   const windowStore = reactive({ show: true, status: 'normal' })
@@ -390,7 +397,7 @@ function createWorld(options: WorldOptions = {}) {
     enterRanked(enemies: number[] = [], gameId = 101) {
       rankedGameId = gameId
       lcs.gameflow.session = {
-        gameData: { gameId: 0, queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5' } }
+        gameData: { gameId: 0, queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5', mapId: 11 } }
       }
       lcs.gameflow.phase = 'ChampSelect'
       lcs.champSelect.session = session(enemies, gameId)
@@ -522,6 +529,24 @@ describe('automatic loadout outside Summoner’s Rift', () => {
 })
 
 describe('automatic loadout in one ranked champion select', () => {
+  it('leaves only the enabled mid Zed slots to Zed99 and resumes regular writes after a trade', async () => {
+    const game = open()
+    await settle()
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    game.enterRanked([])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    game.enemiesLocked([89, 22, 86, 41, 64])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 2 })
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+    expect(game.context.championId.value).toBe(OTHER_CHAMPION)
+    expect(game.writes().runes).toBe(1)
+    expect(game.writes().spells).toBe(2)
+  })
+
   it('writes the general build once and the verified matchup once while enemies lock in', async () => {
     const game = open()
     await settle()

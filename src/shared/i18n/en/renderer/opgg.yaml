@@ -1,5 +1,44 @@
 opgg:
   specialist:
+    auto:
+      shortSpells: Spells
+      title: Zed99 auto-import
+      short: Auto-import
+      runes: Runes
+      spells: Spells
+      noFlash: No Flash
+      preferFlash: Use my D/F preference for Flash
+      description: Imports the featured game when this window is visible and you lock mid Zed. Copies spell order by default, including games without Flash. Accepts the previous patch. Replaces standard auto-apply for checked slots. Personal presets take priority. Uses a dedicated rune page. Turning this off does not undo changes.
+      result: '{{name}} {{status}}'
+      preview: Preview only
+      prediction: Waiting for all picks and a clear matchup. You can set the opponent in the matchup panel.
+      lock: Waiting for both locks
+      client: Waiting for the client
+      noSample: No match, keeping your loadout
+      conflict: Sources disagree, import paused
+      pending: Checking…
+      resources: Waiting for local data
+      applied: Imported and verified
+      same: Already matches
+      personal: Personal preset
+      edited: Kept your edits
+      invalid: Incompatible with client data
+      full: No free pages
+      choosePage: Choose page
+      pageOption: '{{name}} · ID {{id}}'
+      replaceTitle: Dedicate this page to Zed99?
+      replaceMessage: 'Replace “{{name}}” (ID {{id}}) with the runes for {{champion}}, rename it to [League Akari] Zed99 and activate it. Future imports will reuse this page. Its original runes cannot be restored.'
+      confirm: Replace and import
+      cancel: Cancel
+      noRoom: 'Free a rune page or name a page you allow the app to replace [League Akari] Zed99'
+      pageConflict: Duplicate or protected page
+      unconfirmed: Unverified, check client
+      failed: Could not read client
+      wrongPatch: Current or previous patch only
+      unknownPatch: Could not verify patch
+      changed: Draft changed, check client
+      newer: New game available, kept your loadout
+      retry: Reimport
     title: Zed99 mid Zed games
     queue: KR mid
     wait: Waiting for an enemy lock-in

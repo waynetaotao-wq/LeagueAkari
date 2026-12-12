@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { verifyRuneRows } from './catalogue-loader'
+import { loadCatalogue, verifyRuneRows } from './catalogue-loader'
 import { DeeplolLoader } from './deeplol-loader'
 import { type HistoryCache, HistoryCacheLoader } from './history-cache'
 import { SpecialistHistoryController } from './history-controller'
@@ -61,6 +61,7 @@ const opOnly: SpecialistGame = {
 const deep: SpecialistGame = { ...game, source: 'deeplol' }
 const catalogue: SpecialistCatalogue = {
   patch: '16.24.1',
+  recentPatches: ['16.24', '16.23'],
   updatedAt: now,
   champions: {},
   items: {},
@@ -116,6 +117,21 @@ describe('verified history and cross-source matching', () => {
     expect(c.champions[13]).toBe('瑞兹')
     expect(c.largeItems).toContain(6699)
     expect(c.boots).toContain(3158)
+  })
+
+  it('upgrades the previous release cache with a deduplicated patch list without downloading all labels again', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    const fetch = vi.fn(
+      async () => new Response(JSON.stringify(['16.24.1', '16.23.2', '16.23.1', '16.22.1']))
+    )
+    const updated = await loadCatalogue(fetch, new AbortController().signal, {
+      ...catalogue,
+      recentPatches: undefined
+    })
+    expect(updated.recentPatches).toEqual(['16.24', '16.23', '16.22'])
+    await loadCatalogue(fetch, new AbortController().signal, updated)
+    expect(fetch).toHaveBeenCalledOnce()
   })
 
   it('checks primary and secondary slot placement against the matching patch', () => {
@@ -177,14 +193,24 @@ describe('verified history and cross-source matching', () => {
       [],
       now
     )
-    expect(result).toMatchObject({ games: [deep], partial: true, checked: [] })
+    expect(result).toMatchObject({
+      games: [deep],
+      partial: true,
+      checked: [],
+      conflicts: [startedAt]
+    })
     vi.useFakeTimers()
     vi.setSystemTime(now)
     const controller = new SpecialistHistoryController({
       version: 'test',
       enabled: () => true,
       cache: {
-        load: async () => ({ ...base, games: result.games, checked: result.checked }),
+        load: async () => ({
+          ...base,
+          games: result.games,
+          checked: result.checked,
+          conflicts: result.conflicts
+        }),
         save: vi.fn()
       },
       notify: vi.fn(),
@@ -194,17 +220,63 @@ describe('verified history and cross-source matching', () => {
     const restored = await controller.read(false)
     expect(restored.games.find((g) => g.startedAt === startedAt)?.source).toBe('deeplol')
     expect(restored.catalogue?.items[6699]).toBeTruthy()
+    expect(restored.conflicts).toEqual([startedAt])
+    expect(restored.partial).toBe(true)
     controller.dispose()
+    const single = await loadLatest(
+      {
+        opgg: {
+          history: async () => {
+            throw new SourceError()
+          },
+          game: vi.fn()
+        },
+        deep: { page: async () => ({ ...page, checked: [startedAt + 1] }) }
+      },
+      result.games,
+      result.checked,
+      now,
+      restored.conflicts
+    )
+    expect(single).toMatchObject({ conflicts: [startedAt], checked: [], partial: true })
+    const summaryOnly = await loadLatest(
+      {
+        opgg: { history: async () => [entry], game: vi.fn() },
+        deep: { page: async () => ({ ...page, games: [] }) }
+      },
+      single.games,
+      single.checked,
+      now,
+      single.conflicts
+    )
+    expect(summaryOnly).toMatchObject({ conflicts: [startedAt], partial: true, games: [deep] })
     const corrected = await loadLatest(
       {
         opgg: { history: async () => [entry], game: vi.fn() },
         deep: { page: async () => ({ ...page, checked: [startedAt] }) }
       },
-      result.games,
-      [],
-      now
+      single.games,
+      single.checked,
+      now,
+      single.conflicts
     )
-    expect(corrected).toMatchObject({ games: [game], partial: false, checked: [startedAt] })
+    expect(corrected).toMatchObject({
+      games: [game],
+      partial: false,
+      checked: [startedAt],
+      conflicts: []
+    })
+  })
+
+  it('refreshes corrected runes even if the score and keystone are unchanged', () => {
+    const changed = { ...deep, runes: { ...deep.runes!, secondary: [9104, 8017] } }
+    const [updated] = mergeGames([game], [changed], now)
+    expect(updated.runes).not.toEqual(game.runes)
+    expect(updated).toEqual({ ...changed, source: 'both' })
+    expect(mergeGames([updated], [deep], now, true)).toEqual([updated])
+    expect(
+      mergeGames([updated], [{ ...deep, patch: '16.23', runes: null }], now)[0].runes
+    ).toBeNull()
   })
 
   it('upgrades a fallback to complete details in stages, and only replaces conflicting scores after both sources agree', async () => {
@@ -276,7 +348,7 @@ describe('cache and lifecycle', () => {
     try {
       const path = join(dir, 'history.json')
       const loader = new HistoryCacheLoader(path)
-      const data: HistoryCache = { ...base, games: [game], catalogue }
+      const data: HistoryCache = { ...base, games: [game], catalogue, conflicts: [startedAt] }
       await loader.save({
         ...data,
         games: [{ ...game, extraPlayer: 'should-not-leak' } as SpecialistGame]
@@ -320,6 +392,42 @@ describe('cache and lifecycle', () => {
       game
     )
     expect(cache.save).toHaveBeenCalledOnce()
+    controller.dispose()
+  })
+
+  it('sends only status for the same snapshot, but invalidates corrected, expired or disabled data', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    let enabled = true
+    const controller = new SpecialistHistoryController({
+      version: 'test',
+      enabled: () => enabled,
+      warn: vi.fn(),
+      notify: vi.fn(),
+      fetch: vi.fn(),
+      cache: { load: async () => ({ ...base, catalogue }), save: vi.fn() }
+    })
+    const first = await controller.readUpdate(false, undefined)
+    expect(first.snapshot?.games.length).toBe(117)
+    expect((await controller.readUpdate(false, first.revision)).snapshot).toBeUndefined()
+    const status = await controller.read(false)
+    vi.spyOn(controller, 'read')
+      .mockResolvedValueOnce({ ...status, refreshing: true })
+      .mockResolvedValueOnce({
+        ...status,
+        games: status.games.map((row, i) => (i === 0 ? { ...row, kills: row.kills + 1 } : row))
+      })
+    const checking = await controller.readUpdate(false, first.revision)
+    expect(checking.refreshing).toBe(true)
+    expect(checking.snapshot).toBeUndefined()
+    const fixed = await controller.readUpdate(false, first.revision)
+    expect(fixed.snapshot?.games[0].kills).toBe(status.games[0].kills + 1)
+    vi.setSystemTime(now + 91 * 86400000)
+    const expired = await controller.readUpdate(false, fixed.revision)
+    expect(expired.snapshot?.games).toEqual([])
+    enabled = false
+    const disabled = await controller.readUpdate(true, expired.revision)
+    expect(disabled).toMatchObject({ unavailable: true, snapshot: { catalogue: null, games: [] } })
     controller.dispose()
   })
 

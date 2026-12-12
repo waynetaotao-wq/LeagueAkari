@@ -34,7 +34,7 @@ export function provideDraftObservation() {
   provide(observation, shallowRef(null))
 }
 
-// One-way, scoped to this window. Neither the counter panel nor its loadouts consume this card's state.
+// One-way observation. Browsing a different matchup never changes the panel target.
 export function publishDraftObservation(value: ComputedRef<DraftObservation>) {
   const holder = inject(observation, null)
   if (!holder) return
@@ -150,6 +150,20 @@ export function zedDraft(
 export type ZedDraft = NonNullable<ReturnType<typeof zedDraft>>
 export type Opponent = { id: number; reason: 'manual' | 'assigned' | 'predicted' | 'preview' }
 
+export function resolvePrediction(draft: ZedDraft, priors: RolePriors | null) {
+  const rates = draft.shared ? draft.shared.priors : priors
+  if (!rates || !draft.eligible.length) return null
+  const inputs = draft.eligible
+    .filter((id) => Object.values(rates[id] ?? {}).some((v) => v && v > 0))
+    .map((championId) => ({ championId, roleRates: rates[championId] }))
+  return resolveScopedMatchupTarget({
+    currentSession: draft.identity,
+    manualTarget: null,
+    enemyChampionIds: draft.eligible,
+    automaticResolution: resolveLaneOpponent(inputs, 'middle')
+  })
+}
+
 export function selectOpponent(
   draft: ZedDraft,
   manual: number,
@@ -159,16 +173,6 @@ export function selectOpponent(
   if (draft.known?.source === 'manual') return { id: draft.known.championId, reason: 'manual' }
   if (draft.assigned) return { id: draft.assigned, reason: 'assigned' }
   if (draft.known) return { id: draft.known.championId, reason: 'predicted' }
-  const rates = draft.shared ? draft.shared.priors : priors
-  if (!rates || !draft.eligible.length) return null
-  const inputs = draft.eligible
-    .filter((id) => Object.values(rates[id] ?? {}).some((v) => v && v > 0))
-    .map((championId) => ({ championId, roleRates: rates[championId] }))
-  const target = resolveScopedMatchupTarget({
-    currentSession: draft.identity,
-    manualTarget: null,
-    enemyChampionIds: draft.eligible,
-    automaticResolution: resolveLaneOpponent(inputs, 'middle')
-  })
+  const target = resolvePrediction(draft, priors)
   return target ? { id: target.championId, reason: 'predicted' } : null
 }

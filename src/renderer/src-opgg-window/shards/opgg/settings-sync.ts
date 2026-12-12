@@ -19,4 +19,11 @@ export async function syncOpggSettings(context: OpggRendererContext) {
     store.frontendSettings,
     'autoApplySpells'
   )
+  await Promise.all(
+    (['autoZed99Runes', 'autoZed99Spells', 'zed99UseFlashPreference'] as const).map(async (key) => {
+      await context.settingUtils.savedPropVue(OPGG_RENDERER_NAMESPACE, store.frontendSettings, key)
+      // Settings can be imported from JSON. Only a real boolean grants write access.
+      store.frontendSettings[key] = store.frontendSettings[key] === true
+    })
+  )
 }
