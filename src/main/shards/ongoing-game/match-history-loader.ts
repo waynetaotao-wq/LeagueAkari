@@ -1,3 +1,4 @@
+import { matchesLcuPage } from '@shared/data-adapter/match-history/lcu-summary'
 import type {
   LcuGameSummary,
   LcuOrSgpGameDetails,
@@ -34,28 +35,6 @@ function matchesQuery(query: HistoryQuery, source: Source, params: MatchHistoryQ
         query.params.tagsQueryType === params.tagsQueryType &&
         query.params.__sgpServerId === params.__sgpServerId))
   )
-}
-
-/** LCU history often contains only the requested participant. Compare shared facts
- * by participant ID so an older full game cannot hide a corrected result. */
-function matchesLcuPage(full: LcuGameSummary['data'], page: LcuGameSummary['data']) {
-  for (const key of ['gameCreation', 'gameDuration', 'queueId', 'endOfGameResult'] as const) {
-    if (page[key] !== undefined && page[key] !== full[key]) return false
-  }
-  if (!Array.isArray(page.participants)) return true
-  return page.participants.every((player) => {
-    const peer = full.participants?.find((p) => p?.participantId === player?.participantId)
-    if (!peer || !player || peer.championId !== player.championId || peer.teamId !== player.teamId)
-      return false
-    if (!player.stats) return true
-    if (!peer.stats) return false
-    // The list and the full response do not always have the same optional fields.
-    for (const key of Object.keys(player.stats) as Array<keyof typeof player.stats>) {
-      if (Object.hasOwn(peer.stats, key) && !compareStructural(player.stats[key], peer.stats[key]))
-        return false
-    }
-    return true
-  })
 }
 
 export class OngoingGameMatchHistoryLoader {

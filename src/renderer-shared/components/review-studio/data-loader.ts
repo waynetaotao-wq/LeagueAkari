@@ -6,6 +6,7 @@ import {
   normalizeReviewPosition,
   parseReviewMatch
 } from './analysis'
+import { forgetHistoryTimeline, historyTimeline, sameReviewSummary } from './history-timelines'
 import type { ReviewCoreItemResolver } from './match-facts'
 import type { ReviewItemKindResolver } from './match-report'
 import type { ReviewFilter, ReviewMatch, ReviewPosition } from './types'
@@ -94,6 +95,7 @@ export async function untilAborted<T>(signal: AbortSignal, task: Promise<T>): Pr
 
 interface ReviewFlight {
   controller: AbortController
+  summary?: SgpGameSummaryLol
   readers: number
   refresh: boolean
   promise: Promise<ReviewMatchResult>
@@ -177,19 +179,31 @@ export class ReviewMatchCache {
     gameId: number,
     signal: AbortSignal,
     refresh: boolean,
-    fetch: (signal: AbortSignal) => Promise<ReviewMatchResult>
+    fetch: (
+      signal: AbortSignal,
+      remember: (summary: SgpGameSummaryLol) => void
+    ) => Promise<ReviewMatchResult>,
+    summary?: SgpGameSummaryLol
   ): Promise<ReviewMatchResult> {
     assertReviewNotAborted(signal)
     const key = this.key(identity, gameId)
     let flight = this.pending.get(key)
     if (refresh) this.delete(identity, gameId)
-    if (!flight || flight.controller.signal.aborted || (refresh && !flight.refresh)) {
+    const changed =
+      !flight?.refresh && summary && flight?.summary && !sameReviewSummary(summary, flight.summary)
+    if (!flight || flight.controller.signal.aborted || (refresh && !flight.refresh) || changed) {
       const controller = new AbortController()
+      let actual = summary
       const current: ReviewFlight = {
         controller,
         readers: 0,
         refresh,
-        promise: fetch(controller.signal)
+        get summary() {
+          return actual
+        },
+        promise: fetch(controller.signal, (value) => {
+          actual = value
+        })
           .then((result) => {
             assertReviewNotAborted(controller.signal)
             if (this.pending.get(key) !== current) throw reviewAbortError()
@@ -199,7 +213,7 @@ export class ReviewMatchCache {
               result.match.quality.eventCoverage === 'complete' &&
               result.match.digest?.itemsKnown !== false
             ) {
-              this.put(identity, gameId, result.match)
+              this.put(identity, gameId, result.match, actual)
             }
             return result
           })
@@ -233,7 +247,10 @@ export class ReviewMatchCache {
     }
   }
 
-  private readonly entries = new Map<string, { expires: number; match: ReviewMatch }>()
+  private readonly entries = new Map<
+    string,
+    { expires: number; match: ReviewMatch; summary?: SgpGameSummaryLol }
+  >()
 
   constructor(
     private readonly capacity = 120,
@@ -251,20 +268,21 @@ export class ReviewMatchCache {
     ])
   }
 
-  get(identity: ReviewIdentity, gameId: number) {
+  get(identity: ReviewIdentity, gameId: number, summary?: SgpGameSummaryLol) {
     const key = this.key(identity, gameId)
     const entry = this.entries.get(key)
     if (!entry) return null
     this.entries.delete(key)
     if (entry.expires <= this.now()) return null
+    if (summary && entry.summary && !sameReviewSummary(summary, entry.summary)) return null
     this.entries.set(key, entry)
     return entry.match
   }
 
-  put(identity: ReviewIdentity, gameId: number, match: ReviewMatch) {
+  put(identity: ReviewIdentity, gameId: number, match: ReviewMatch, summary?: SgpGameSummaryLol) {
     const key = this.key(identity, gameId)
     this.entries.delete(key)
-    this.entries.set(key, { match, expires: this.now() + this.ttlMs })
+    this.entries.set(key, { match, summary, expires: this.now() + this.ttlMs })
     while (this.entries.size > this.capacity) {
       this.entries.delete(this.entries.keys().next().value!)
     }
@@ -414,7 +432,8 @@ export function createReviewDataLoader(
       const failure = validate(summary)
       if (failure) return failure
     }
-    const cached = refresh ? null : cache.get(identity, gameId)
+    if (refresh) forgetHistoryTimeline(identity, gameId)
+    const cached = refresh ? null : cache.get(identity, gameId, summary)
     if (cached) return { ok: true, match: cached }
 
     function validate(value: SgpGameSummaryLol) {
@@ -432,65 +451,92 @@ export function createReviewDataLoader(
       return null
     }
 
-    return cache.read(identity, gameId, signal, refresh, async (shared) => {
-      const paired = new AbortController()
-      const bounded = AbortSignal.any([shared, paired.signal])
-      const timeline = () =>
-        pool.run(bounded, (active) => api.details(identity, gameId, active), foreground)
-      try {
-        const known = refresh && summary && !validate(summary)
-        const fresh = refresh || !summary
-        // Parallel only when we already know this is an eligible game. Validate the fresh
-        // summary again before accepting either response.
-        const summaryRequest = fresh
-          ? pool.run(bounded, (active) => api.summary(identity, gameId, active), foreground)
-          : null
-        const ahead =
-          fresh && (known || knownEligible)
-            ? timeline().then(
-                (details) => ({ details }),
-                (error) => ({ error })
-              )
+    return cache.read(
+      identity,
+      gameId,
+      signal,
+      refresh,
+      async (shared, remember) => {
+        const paired = new AbortController()
+        const bounded = AbortSignal.any([shared, paired.signal])
+        const timeline = () =>
+          pool.run(bounded, (active) => api.details(identity, gameId, active), foreground)
+        try {
+          const known = refresh && summary && !validate(summary)
+          const fresh = refresh || !summary
+          // Parallel only when we already know this is an eligible game. Validate the fresh
+          // summary again before accepting either response.
+          const summaryRequest = fresh
+            ? pool.run(bounded, (active) => api.summary(identity, gameId, active), foreground)
             : null
-        const actualSummary = summaryRequest ? await summaryRequest : summary!
-        if (fresh) {
-          const failure = validate(actualSummary)
-          if (failure) return failure
-        }
-        const parse = (details: SgpGameDetailsLol) =>
-          parseReviewMatch(actualSummary, details, identity.puuid, identity.sgpServerId, {
-            coreItem: api.coreItem,
-            itemKind: api.itemKind
-          })
-        if (!fresh && providedDetails?.json?.gameId === gameId) {
-          const card = parse(providedDetails)
-          if (
-            card.ok &&
-            card.match.quality.timelineCoverage === 1 &&
-            card.match.quality.eventCoverage === 'complete'
-          )
-            return card
-        }
-        const earlier = ahead ? await ahead : null
-        if (earlier && 'error' in earlier) throw earlier.error
-        const details = earlier ? earlier.details : await timeline()
-        if (details?.json?.gameId !== gameId)
-          return {
-            ok: false,
-            failure: { gameId, kind: 'invalid', reason: '服务器返回了不匹配的时间线编号' }
+          const ahead =
+            fresh && (known || knownEligible)
+              ? timeline().then(
+                  (details) => ({ details }),
+                  (error) => ({ error })
+                )
+              : null
+          const actualSummary = summaryRequest ? await summaryRequest : summary!
+          if (fresh) {
+            const failure = validate(actualSummary)
+            if (failure) return failure
           }
-        const parsed = parse(details)
-        assertReviewNotAborted(shared)
-        return parsed.ok
-          ? parsed
-          : { ok: false, failure: { gameId, kind: 'invalid', reason: parsed.reason } }
-      } catch (error) {
-        if (shared.aborted) throw reviewAbortError()
-        return { ok: false, failure: describeReviewFailure(gameId, error) }
-      } finally {
-        paired.abort()
-      }
-    })
+          remember(actualSummary)
+          const parse = (details: SgpGameDetailsLol) =>
+            parseReviewMatch(actualSummary, details, identity.puuid, identity.sgpServerId, {
+              coreItem: api.coreItem,
+              itemKind: api.itemKind
+            })
+          const loan = refresh || ahead ? undefined : historyTimeline(identity, actualSummary)
+          let existing =
+            !fresh && providedDetails?.json?.gameId === gameId ? providedDetails : undefined
+          if (!existing && loan) {
+            const request = loan.details
+            if (request instanceof Promise) {
+              try {
+                const response = await pool.run(
+                  bounded,
+                  (active) => untilAborted(AbortSignal.any([active, loan.signal]), request),
+                  foreground
+                )
+                if (historyTimeline(identity, actualSummary) === loan) existing = response.data
+              } catch (error) {
+                if (!loan.signal.aborted || shared.aborted) throw error
+              }
+            } else existing = request
+          }
+          if (existing) {
+            const card = parse(existing)
+            if (
+              card.ok &&
+              card.match.quality.timelineCoverage === 1 &&
+              card.match.quality.eventCoverage === 'complete'
+            )
+              return card
+            forgetHistoryTimeline(identity, gameId)
+          }
+          const earlier = ahead ? await ahead : null
+          if (earlier && 'error' in earlier) throw earlier.error
+          const details = earlier ? earlier.details : await timeline()
+          if (details?.json?.gameId !== gameId)
+            return {
+              ok: false,
+              failure: { gameId, kind: 'invalid', reason: '服务器返回了不匹配的时间线编号' }
+            }
+          const parsed = parse(details)
+          assertReviewNotAborted(shared)
+          return parsed.ok
+            ? parsed
+            : { ok: false, failure: { gameId, kind: 'invalid', reason: parsed.reason } }
+        } catch (error) {
+          if (shared.aborted) throw reviewAbortError()
+          return { ok: false, failure: describeReviewFailure(gameId, error) }
+        } finally {
+          paired.abort()
+        }
+      },
+      summary
+    )
   }
 
   return { scanHistory, loadMatch }

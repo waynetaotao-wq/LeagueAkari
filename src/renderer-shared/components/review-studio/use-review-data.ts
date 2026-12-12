@@ -401,9 +401,21 @@ export function useReviewData(options: {
     const additions = new Map<number, ReviewMatch>()
     completedBatch = additions
     let next = 0
+    // When all timelines are already in memory, awaits alone only schedule microtasks.
+    // Let the renderer paint progress and handle Stop between short bursts of parsing.
+    let yieldAt = performance.now() + 8
+    let pause: Promise<void> | undefined
     // Do not enqueue sixty downloads before a foreground request can get a slot.
     async function worker() {
       while (run.current() && next < ids.length) {
+        if (pause || performance.now() >= yieldAt) {
+          pause ??= new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() => {
+            yieldAt = performance.now() + 8
+            pause = undefined
+          })
+          await pause
+          continue
+        }
         const gameId = ids[next++]
         // A foreground read may already have completed a queued game.
         if (matches.value.some((match) => match.meta.gameId === gameId)) {

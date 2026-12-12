@@ -176,6 +176,22 @@ describe('review data loading', () => {
     expect(source.details).toHaveBeenCalledTimes(2)
   })
 
+  it('recomputes corrected summaries even when the game, role and champion stay the same', async () => {
+    const source = api()
+    const loader = createReviewDataLoader(source, new ReviewRequestPool(), new ReviewMatchCache())
+    const signal = new AbortController().signal
+    await loader.loadMatch(identity, 1, signal)
+    const game = summary()
+    await loader.loadMatch(identity, 1, signal, game)
+    expect(source.details).toHaveBeenCalledTimes(1)
+    const updated = structuredClone(game)
+    updated.json.participants[2].totalMinionsKilled = 250
+    updated.json.participants[2].neutralMinionsKilled = 10
+    const corrected = await loader.loadMatch(identity, 1, signal, updated)
+    expect(corrected.ok && corrected.match.digest?.metrics.cs).toBe(260)
+    expect(source.details).toHaveBeenCalledTimes(2)
+  })
+
   it('supersedes a shared background read with the explicit refresh', async () => {
     const source = api()
     const old = deferred<SgpGameDetailsLol>()

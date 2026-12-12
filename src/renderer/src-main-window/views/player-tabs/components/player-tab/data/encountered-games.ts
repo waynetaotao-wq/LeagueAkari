@@ -6,7 +6,7 @@ import { useLeagueClientStore } from '@renderer-shared/shards/league-client/stor
 import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { SavedPlayerRenderer } from '@renderer-shared/shards/saved-player'
 import { SgpRenderer } from '@renderer-shared/shards/sgp'
-import { LcuGameSummary, LcuOrSgpGameSummary, SgpGameSummary } from '@shared/data-adapter/wrapper'
+import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
 import { EncounteredGame } from '@shared/shards/saved-player'
 import {
   InjectionKey,
@@ -23,7 +23,7 @@ import {
 } from 'vue'
 import { MaybeRefOrGetter } from 'vue'
 
-import { usePlayerTabsStore } from '@main-window/shards/player-tabs/store'
+import { gameSummaryCacheKey, usePlayerTabsStore } from '@main-window/shards/player-tabs/store'
 
 import { ENCOUNTERED_GAMES_PAGE_SIZE } from '../constants'
 import { type PlayerTabDataSourceDecision, toLoadStatus } from './source-selection'
@@ -108,108 +108,111 @@ export function provideEncounteredGames(props: {
     }
   }
 
-  const loadPageGames = async (gameIds: number[]) => {
-    const status = dataSourceStatus.value
-    logDataSourceStatus(status)
-
-    if (status.type !== 'load') {
-      return
-    }
-
-    const task = async (gameId: number) => {
-      try {
-        if (status.source === 'sgp') {
-          // use SGP API
-          const cached = pts.gameSummaryLruMap.get(`sgp:${gameId}`) as SgpGameSummary | undefined
-
-          if (cached) {
-            gameMap[cached.gameId] = markRaw(cached)
-            return
-          }
-
-          const { data } = await sgp.api.matchHistoryQuery.getGameSummaryByGameId(gameId, {
-            __sgpServerId: sgpServerId.value
-          })
-
-          gameMap[gameId] = markRaw({
-            source: 'sgp',
-            gameId: data.json.gameId,
-            data: data
-          })
-
-          pts.gameSummaryLruMap.set(
-            `sgp:${gameId}`,
-            markRaw({ source: 'sgp', gameId: data.json.gameId, data })
-          )
-        } else {
-          // use LCU API
-          const cached = pts.gameSummaryLruMap.get(`lcu:${gameId}`) as LcuGameSummary | undefined
-
-          if (cached) {
-            gameMap[cached.gameId] = markRaw(cached)
-            return
-          }
-
-          const { data } = await lc.api.matchHistory.getGame(gameId)
-          gameMap[gameId] = markRaw({ source: 'lcu', gameId: data.gameId, data: data })
-
-          pts.gameSummaryLruMap.set(
-            `lcu:${gameId}`,
-            markRaw({ source: 'lcu', gameId: data.gameId, data: data })
-          )
-        }
-      } catch (error) {
-        log.error(componentName, error)
-      }
-    }
-
-    await Promise.all(gameIds.map((gameId) => task(gameId)))
+  let request: AbortController | undefined
+  const resetPage = () => {
+    request?.abort()
+    request = undefined
+    isLoading.value = false
+    pagedGames.value = null
+    for (const id of Object.keys(gameMap)) delete gameMap[Number(id)]
   }
+  const scope = computed(() => {
+    const owner = lcs.summoner.me?.puuid
+    const auth = lcs.auth
+    if (isSelfTab.value || isCrossRegion.value || !owner || !puuid.value || !auth) return null
+    return {
+      selfPuuid: owner,
+      puuid: puuid.value,
+      region: auth.region,
+      rsoPlatformId: auth.rsoPlatformId,
+      server: sgpServerId.value,
+      status: dataSourceStatus.value
+    }
+  })
 
   const loadGames = async (page = 1) => {
-    if (isLoading.value || !lcs.summoner.me || isCrossRegion.value) {
-      return
-    }
-
+    const target = scope.value
+    if (isLoading.value || !target) return
+    const { server, status, ...query } = target
+    request?.abort()
+    request = new AbortController()
+    const { signal } = request
+    const current = () => !signal.aborted && target === scope.value
     isLoading.value = true
-
+    const task = async (gameId: number) => {
+      if (status.type !== 'load' || !current()) return
+      try {
+        const key = gameSummaryCacheKey(
+          status.source,
+          gameId,
+          query.selfPuuid,
+          server,
+          query.region,
+          query.rsoPlatformId
+        )
+        const cached = key ? pts.gameSummaryLruMap.get(key) : undefined
+        if (cached?.source === status.source) {
+          gameMap[gameId] = cached
+          return
+        }
+        let summary: LcuOrSgpGameSummary
+        if (status.source === 'sgp') {
+          const { data } = await sgp.api.matchHistoryQuery.getGameSummaryByGameId(gameId, {
+            __sgpServerId: server,
+            signal
+          })
+          if (data.json?.gameId !== gameId) return
+          summary = { source: 'sgp', gameId, data }
+        } else {
+          const { data } = await lc.api.matchHistory.getGame(gameId, { signal })
+          if (data.gameId !== gameId) return
+          summary = { source: 'lcu', gameId, data }
+        }
+        if (!current()) return
+        gameMap[gameId] = markRaw(summary)
+        if (
+          key &&
+          (summary.source === 'sgp' ||
+            (summary.data.participants?.length > 1 &&
+              summary.data.participantIdentities?.length === summary.data.participants.length))
+        )
+          pts.gameSummaryLruMap.set(key, summary)
+      } catch (error) {
+        if (current()) log.warn(componentName, error)
+      }
+    }
     try {
       const data = await sp.queryEncounteredGames({
-        puuid: puuid.value,
-        selfPuuid: lcs.summoner.me.puuid,
+        ...query,
         pageSize: ENCOUNTERED_GAMES_PAGE_SIZE,
         page
       })
-
+      if (!current()) return
+      for (const id of Object.keys(gameMap)) delete gameMap[Number(id)]
       pagedGames.value = data
-
-      loadPageGames(data.data.map((g) => g.gameId))
+      if (status.type !== 'load') logDataSourceStatus(status)
+      else for (const id of new Set(data.data.map((g) => g.gameId))) void task(id)
+    } catch (error) {
+      if (current()) log.warn(componentName, error)
     } finally {
-      isLoading.value = false
+      if (current()) isLoading.value = false
     }
   }
 
   const deleteGame = async (recordId: number) => {
+    const target = scope.value
+    const list = pagedGames.value
+    if (!target || !list?.data.some((g) => g.id === recordId)) return
     await sp.deleteEncounteredGame(recordId)
-    await loadGames(pagedGames.value?.page ?? 1)
+    if (scope.value === target && pagedGames.value === list)
+      await loadGames(list.data.length === 1 ? Math.max(1, list.page - 1) : list.page)
   }
 
-  // 主要监听器
   watch(
-    [isSelfTab, dataSourceStatus, puuid, isCrossRegion],
-    ([isSelfTab, status, _puuid, isCrossRegion]) => {
-      if (isCrossRegion) {
-        pagedGames.value = null
-        return
-      }
-
-      if (status.type !== 'load') {
-        logDataSourceStatus(status)
-      }
-
-      if (!isSelfTab) {
-        loadGames()
-      }
+    scope,
+    (target, _, onCleanup) => {
+      onCleanup(resetPage)
+      if (target) void loadGames()
     },
     { immediate: true }
   )

@@ -91,13 +91,16 @@ export class SavedPlayerMain implements IAkariShardInitDispose {
       puuid: Equal(query.puuid)
     }
 
+    // Apply the region before pagination so other platforms cannot crowd this page out.
+    if (query.region !== undefined) whereClause.region = Equal(query.region)
+    if (query.rsoPlatformId !== undefined) whereClause.rsoPlatformId = Equal(query.rsoPlatformId)
     if (query.queueType) {
       whereClause.queueType = Equal(query.queueType)
     }
 
     const encounteredGames = await this.storage.dataSource.manager.find(EncounteredGame, {
       where: whereClause,
-      order: { updateAt: query.timeOrder || 'desc' },
+      order: { updateAt: query.timeOrder || 'desc', id: query.timeOrder || 'desc' },
       take: pageSize,
       skip: (page - 1) * pageSize
     })
@@ -159,7 +162,9 @@ export class SavedPlayerMain implements IAkariShardInitDispose {
 
     const savedPlayer = await this.storage.dataSource.manager.findOneBy(SavedPlayer, {
       puuid: Equal(query.puuid),
-      selfPuuid: Equal(query.selfPuuid)
+      selfPuuid: Equal(query.selfPuuid),
+      ...(query.region !== undefined && { region: Equal(query.region) }),
+      ...(query.rsoPlatformId !== undefined && { rsoPlatformId: Equal(query.rsoPlatformId) })
     })
 
     if (!savedPlayer) {
@@ -169,6 +174,8 @@ export class SavedPlayerMain implements IAkariShardInitDispose {
     const encounteredGames = await this.queryEncounteredGames({
       puuid: query.puuid,
       selfPuuid: query.selfPuuid,
+      region: query.region,
+      rsoPlatformId: query.rsoPlatformId,
       queueType: query.queueType
     })
 

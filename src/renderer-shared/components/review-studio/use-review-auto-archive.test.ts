@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick } from 'vue'
 
 import { readReviewArchive } from './archive'
+import { shareHistoryPage } from './history-timelines'
 import { createReviewFixture } from './test-fixtures'
 import { useReviewAutoArchive } from './use-review-auto-archive'
 
@@ -69,6 +70,36 @@ afterEach(() => {
   vi.useRealTimers()
 })
 describe('automatic review catch-up', () => {
+  it('uses only verified timelines of the signed-in player from the open history page', async () => {
+    const { scope, details } = setup(540001, 3)
+    const page = new AbortController()
+    const share = shareHistoryPage(
+      { ownerPuuid: 'player-8', ownerServerId: 'TEST', puuid: 'player-8', sgpServerId: 'TEST' },
+      page.signal
+    )!
+    for (const id of [540001, 540002, 540003]) {
+      const game = createReviewFixture({ gameId: id })
+      if (id === 540002) game.summary.json.gameDuration++
+      if (id === 540003) game.details.json.frames.pop()
+      share(game.summary, Promise.resolve({ data: game.details }))
+    }
+    try {
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(details.mock.calls.map((c) => c[0])).toEqual([540003, 540002])
+      const stored = await readReviewArchive(mock, {
+        ownerPuuid: 'player-8',
+        targetPuuid: 'player-8',
+        ownerServerId: 'TEST',
+        targetServerId: 'TEST'
+      })
+      expect(stored.map((entry) => entry.match.meta.gameId).sort()).toEqual([
+        540001, 540002, 540003
+      ])
+    } finally {
+      page.abort()
+      scope.stop()
+    }
+  })
   it('covers the complete startup window in bounded batches and switches to the recent window afterwards', async () => {
     const { history, details, scope, rank } = setup(510001, 61)
     await vi.advanceTimersByTimeAsync(8000)

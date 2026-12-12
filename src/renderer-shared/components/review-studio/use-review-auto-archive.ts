@@ -42,7 +42,9 @@ export function useReviewAutoArchive() {
   const identity = computed(() => {
     const puuid = leagueClient.summoner.me?.puuid
     const sgpServerId = sgpStore.availability.sgpServerId
-    return puuid && sgpServerId ? { puuid, sgpServerId } : null
+    return puuid && sgpServerId
+      ? { puuid, sgpServerId, ownerPuuid: puuid, ownerServerId: sgpServerId }
+      : null
   })
   const identityKey = computed(() =>
     identity.value ? `${identity.value.sgpServerId}:${identity.value.puuid}` : ''

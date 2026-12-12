@@ -7,6 +7,19 @@ import { computed, ref, shallowReactive } from 'vue'
 
 import { CreateTabOptions, InitParams } from './context'
 
+/** Numeric match IDs are not global. Scope all tab summaries to the viewer and platform. */
+export function gameSummaryCacheKey(
+  source: LcuOrSgpGameSummary['source'],
+  gameId: number,
+  owner: string | undefined,
+  server: string,
+  region?: string,
+  platform?: string
+) {
+  if (!owner || !(server || platform)) return
+  return JSON.stringify([source, owner, server, region, platform, gameId])
+}
+
 /**
  * 这些状态由 tab 自身去主动同步它
  */
@@ -145,6 +158,7 @@ export const usePlayerTabsStore = defineStore('shard:player-tabs-renderer', () =
   }
 
   const closeAllTabs = () => {
+    gameSummaryLruMap.clear()
     tabs.value = []
     currentTabId.value = null
   }

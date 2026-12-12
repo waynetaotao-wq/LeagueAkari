@@ -1,12 +1,19 @@
+import {
+  sameReviewSummary,
+  shareHistoryPage
+} from '@renderer-shared/components/review-studio/history-timelines'
 import { useComponentName } from '@renderer-shared/composables/useComponentName'
 import type { SgpApiStatus } from '@renderer-shared/composables/useSgpApiStatus'
 import { ALL_SGPTAG_VALUE } from '@renderer-shared/composables/useSgpTagOptions'
 import { useInstance } from '@renderer-shared/shards'
 import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
+import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { SgpRenderer } from '@renderer-shared/shards/sgp'
+import { useSgpStore } from '@renderer-shared/shards/sgp/store'
 import { AggregatedAnalysis, analyzeGames } from '@shared/data-adapter/analysis/player'
 import { GameRelationship, analyzeRelationship } from '@shared/data-adapter/analysis/relationship'
+import { matchesLcuPage } from '@shared/data-adapter/match-history/lcu-summary'
 import {
   LcuGameSummary,
   LcuOrSgpGameDetails,
@@ -37,7 +44,7 @@ import {
   MATCH_HISTORY_COLLECTION_MAX_SCAN_COUNT,
   MATCH_HISTORY_MAX_REGULAR_PAGE_SIZE
 } from '@main-window/shards/player-tabs/page-size-options'
-import { usePlayerTabsStore } from '@main-window/shards/player-tabs/store'
+import { gameSummaryCacheKey, usePlayerTabsStore } from '@main-window/shards/player-tabs/store'
 
 import { InitParamsContext } from '../init-params'
 import {
@@ -164,6 +171,8 @@ export function provideMatchHistory(
 
   const sgp = useInstance(SgpRenderer)
   const lc = useInstance(LeagueClientRenderer)
+  const league = useLeagueClientStore()
+  const servers = useSgpStore()
   const pts = usePlayerTabsStore()
   const log = useInstance(LoggerRenderer)
 
@@ -240,11 +249,13 @@ export function provideMatchHistory(
 
   let contextController = new AbortController()
   let backgroundController = new AbortController()
+  let shareTimeline: ReturnType<typeof shareHistoryPage>
   // Keep this tab's queue choice when temporarily switching to a source without queue filtering.
   let rememberedSgpQueue: Pick<MatchHistoryQueryParams, 'tag' | 'tagsQueryType'> | undefined
 
   const stopBackgroundLoads = () => {
     backgroundController.abort()
+    shareTimeline = undefined
     backgroundController = new AbortController()
     if (page.value) page.value.detailsLoading = {}
   }
@@ -253,6 +264,15 @@ export function provideMatchHistory(
     stopBackgroundLoads()
     page.value = nextPage
     if (source === 'sgp') {
+      shareTimeline = shareHistoryPage(
+        {
+          ownerPuuid: league.summoner.me?.puuid,
+          ownerServerId: servers.availability.sgpServerId,
+          puuid: puuid.value,
+          sgpServerId: sgpServerId.value
+        },
+        AbortSignal.any([contextController.signal, backgroundController.signal])
+      )
       rememberedSgpQueue = {
         tag: nextPage.queryParams.tag,
         tagsQueryType: nextPage.queryParams.tagsQueryType
@@ -359,11 +379,13 @@ export function provideMatchHistory(
         let wrappedGame: LcuOrSgpGameDetails
 
         if (game.source === 'sgp') {
-          const { data } = await sgp.api.matchHistoryQuery.getGameDetailsByGameId(game.gameId, {
+          const request = sgp.api.matchHistoryQuery.getGameDetailsByGameId(game.gameId, {
             __sgpServerId: serverId,
             signal
           })
-
+          shareTimeline?.(game.data, request)
+          const { data } = await request
+          if (data?.json?.gameId !== game.gameId) return
           wrappedGame = markRaw({ source: 'sgp', gameId: game.gameId, data })
         } else {
           const { data } = await lc.api.matchHistory.getTimeline(game.gameId, { signal })
@@ -407,9 +429,18 @@ export function provideMatchHistory(
   }
 
   const completeLcuGame = async (g: Game, signal: AbortSignal): Promise<LcuGameSummary> => {
-    const cached = pts.gameSummaryLruMap.get(`lcu:${g.gameId}`) as LcuGameSummary | undefined
-    if (cached) {
-      return cached
+    const key = gameSummaryCacheKey(
+      'lcu',
+      g.gameId,
+      league.summoner.me?.puuid,
+      sgpServerId.value,
+      league.auth?.region,
+      league.auth?.rsoPlatformId
+    )
+    if (key) {
+      const cached = pts.gameSummaryLruMap.get(key)
+      if (cached?.source === 'lcu' && matchesLcuPage(cached.data, g)) return cached
+      if (cached) pts.gameSummaryLruMap.delete(key)
     }
 
     try {
@@ -417,10 +448,20 @@ export function provideMatchHistory(
         () => lc.api.matchHistory.getGame(g.gameId, { signal }),
         { signal }
       )
-      return { source: 'lcu', data: data, gameId: g.gameId }
-    } catch (error) {
-      return { source: 'lcu', data: g, gameId: g.gameId }
+      if (!signal.aborted && matchesLcuPage(data, g)) {
+        const complete = markRaw<LcuGameSummary>({ source: 'lcu', data, gameId: g.gameId })
+        if (
+          key &&
+          data.participants?.length > 1 &&
+          data.participantIdentities?.length === data.participants.length
+        )
+          pts.gameSummaryLruMap.set(key, complete)
+        return complete
+      }
+    } catch {
+      // Keep the list usable, but allow an incomplete game to be retried.
     }
+    return markRaw<LcuGameSummary>({ source: 'lcu', data: g, gameId: g.gameId })
   }
 
   const loadMatchHistory = async (params: MatchHistoryQueryParams = {}) => {
@@ -478,11 +519,17 @@ export function provideMatchHistory(
             (g) => markRaw({ source: 'sgp', gameId: g.json.gameId, data: g }) as LcuOrSgpGameSummary
           )
 
+        const previous = new Map(page.value?.games.map((game) => [game.gameId, game]))
         const prevDetails = games.reduce(
           (acc, g) => {
             const details = page.value?.details[g.gameId]
-
-            if (details && details.source === g.source) {
+            const old = previous.get(g.gameId)
+            if (
+              details?.source === 'sgp' &&
+              old?.source === 'sgp' &&
+              g.source === 'sgp' &&
+              sameReviewSummary(old.data, g.data)
+            ) {
               acc[g.gameId] = markRaw(details)
             }
 
@@ -513,34 +560,23 @@ export function provideMatchHistory(
         )
         if (signal.aborted) return
 
-        const games = data.games.games
-          .filter((g) => !!g && typeof g.gameId === 'number')
-          .map((g) => markRaw({ source: 'lcu', data: g, gameId: g.gameId }) as LcuOrSgpGameSummary)
-
         const completedGames = await Promise.all(
-          games.map(async (g) => {
-            if (g.source !== 'lcu') {
-              return g
-            }
-
-            const complete = await completeLcuGame(g.data, signal)
-            if (!signal.aborted)
-              pts.gameSummaryLruMap.set(`lcu:${complete.gameId}`, markRaw(complete))
-            return markRaw(complete) as LcuOrSgpGameSummary
-          })
+          data.games.games
+            .filter((g) => !!g && typeof g.gameId === 'number')
+            .map((g) => completeLcuGame(g, signal))
         )
         if (signal.aborted) return
 
-        completedGames.forEach((g) => {
-          if (g.source === 'lcu') {
-            pts.gameSummaryLruMap.set(`lcu:${g.gameId}`, markRaw(g))
-          }
-        })
-
+        const previous = new Map(page.value?.games.map((game) => [game.gameId, game]))
         const prevDetails = completedGames.reduce(
           (acc, g) => {
             const details = page.value?.details[g.gameId]
-            if (details && details.source === g.source) {
+            const old = previous.get(g.gameId)
+            if (
+              details?.source === 'lcu' &&
+              old?.source === 'lcu' &&
+              (old.data === g.data || matchesLcuPage(old.data, g.data))
+            ) {
               acc[g.gameId] = markRaw(details)
             }
             return acc
@@ -560,7 +596,7 @@ export function provideMatchHistory(
           decision.source
         )
 
-        loadGameDetails(games)
+        loadGameDetails(completedGames)
       }
 
       if (!crossRegion && page.value) {
@@ -747,10 +783,7 @@ export function provideMatchHistory(
                 return g
               }
 
-              const complete = await completeLcuGame(g.data, signal)
-              if (!signal.aborted)
-                pts.gameSummaryLruMap.set(`lcu:${complete.gameId}`, markRaw(complete))
-              return markRaw(complete) as LcuOrSgpGameSummary
+              return completeLcuGame(g.data, signal)
             })
           )
 
@@ -892,7 +925,11 @@ export function provideMatchHistory(
       () => `${dataSourceDecision.value.type}:${dataSourceDecision.value.source}`,
       puuid,
       sgpServerId,
-      isCrossRegion
+      isCrossRegion,
+      () => league.summoner.me?.puuid,
+      () => servers.availability.sgpServerId,
+      () => league.auth?.region,
+      () => league.auth?.rsoPlatformId
     ],
     (current, previous, onCleanup) => {
       const controller = new AbortController()
@@ -906,7 +943,12 @@ export function provideMatchHistory(
       lcuReplayMetadataQueue.clear()
       gameDetailsQueue.clear()
 
-      if (previous.length && (current[1] !== previous[1] || current[2] !== previous[2])) {
+      if (
+        previous.length &&
+        (current[1] !== previous[1] ||
+          current[2] !== previous[2] ||
+          current.slice(4).some((value, index) => value !== previous[index + 4]))
+      ) {
         page.value = null
         rememberedSgpQueue = undefined
       }
