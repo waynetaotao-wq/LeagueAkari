@@ -1,123 +1,158 @@
 <template>
   <section
     class="specialist mx-2 mb-1 shrink-0 rounded-md px-2 py-1.5 text-xs"
+    :class="{ live: inGame }"
+    :lang="resources.runtime.locale"
     :aria-label="t('opgg.specialist.title')"
   >
-    <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+    <div class="card-heading flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
       <span class="shrink-0 text-[13px] font-bold tracking-wide">Zed99</span>
-      <span class="muted shrink-0">{{ t('opgg.specialist.queue') }}</span>
+      <span v-if="!inGame" class="muted shrink-0">{{ t('opgg.specialist.queue') }}</span>
+      <span v-else-if="target" class="versus muted">{{ t('opgg.specialist.live.versus') }}</span>
       <NDropdown
         v-if="enemyIds.length"
         trigger="click"
         :options="options"
         @select="emit('preview', Number($event))"
       >
-        <NButton size="tiny" quaternary class="min-w-0">
+        <NButton
+          size="tiny"
+          quaternary
+          class="opponent min-w-0"
+          :aria-label="t('opgg.specialist.choose')"
+        >
           <ChampionIcon v-if="target" :champion-id="target.id" class="mr-1 size-4 rounded-full" />
           <span class="truncate">{{ target ? opponent : t('opgg.specialist.choose') }}</span>
           <NIcon class="ml-0.5"><ChevronDown /></NIcon>
         </NButton>
       </NDropdown>
-      <span v-if="target" class="muted shrink-0">{{
-        t('opgg.specialist.reason.' + target.reason)
-      }}</span>
+      <span
+        v-if="target"
+        class="shrink-0"
+        :class="target.reason === 'pending' ? 'caution' : 'muted'"
+        >{{ t('opgg.specialist.reason.' + target.reason) }}</span
+      >
       <span v-else class="muted min-w-0 truncate">{{ waiting }}</span>
-      <span v-if="path.sales.length" class="caution shrink-0">{{
+      <template v-if="inGame && featured">
+        <span class="date-divider divider" />
+        <span class="game-date muted tabular-nums">{{ dateTime(featured.startedAt, false) }}</span>
+        <span v-if="featured.patch" class="patch" :class="{ caution: older }">{{
+          featured.patch
+        }}</span>
+        <span class="record tabular-nums" :class="featured.won ? 'won' : 'lost'">
+          {{ t(featured.won ? 'opgg.specialist.win' : 'opgg.specialist.loss') }}
+          {{ featured.kills }}/{{ featured.deaths }}/{{ featured.assists }}
+        </span>
+        <span v-if="selected" class="pinned accent">{{ t('opgg.specialist.live.pinned') }}</span>
+      </template>
+      <span v-if="!inGame && path.sales.length" class="caution shrink-0">{{
         t('opgg.specialist.changed')
       }}</span>
-      <div class="min-w-0 flex-1" />
-      <NTooltip>
-        <template #trigger>
-          <span class="inline-flex shrink-0 items-center gap-1" role="status" :aria-label="status">
-            <NSpin v-if="loading" :size="12" />
+      <div class="actions ml-auto flex shrink-0 items-center gap-1">
+        <NTooltip>
+          <template #trigger>
             <span
-              v-else
-              class="size-1.5 rounded-full"
-              :class="
-                healthy ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-600 dark:bg-amber-400'
-              "
-            ></span>
-            <span v-if="cached" class="caution">{{ t('opgg.specialist.cache') }}</span>
-          </span>
+              class="inline-flex shrink-0 items-center gap-1"
+              role="status"
+              :aria-label="status"
+            >
+              <NSpin v-if="loading" :size="12" />
+              <span
+                v-else
+                class="size-1.5 rounded-full"
+                :class="
+                  healthy ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-amber-600 dark:bg-amber-400'
+                "
+              ></span>
+              <span v-if="cached" class="caution">{{ t('opgg.specialist.cache') }}</span>
+            </span>
+          </template>
+          {{ status }}
+        </NTooltip>
+        <template v-if="featured">
+          <NButton size="tiny" type="primary" secondary @click="show = true">
+            {{
+              t(inGame ? 'opgg.specialist.live.details' : 'opgg.specialist.details', {
+                count: rows.length
+              })
+            }}
+          </NButton>
+          <NButton
+            size="tiny"
+            quaternary
+            circle
+            :aria-label="t(collapsed ? 'opgg.specialist.expand' : 'opgg.specialist.collapse')"
+            :aria-expanded="!collapsed"
+            @click="collapsed = !collapsed"
+          >
+            <template #icon
+              ><NIcon><ChevronDown v-if="collapsed" /><ChevronUp v-else /></NIcon
+            ></template>
+          </NButton>
         </template>
-        {{ status }}
-      </NTooltip>
-      <template v-if="featured">
-        <NButton size="tiny" type="primary" secondary @click="show = true">
-          {{ t('opgg.specialist.details', { count: rows.length }) }}
-        </NButton>
-        <NButton
-          size="tiny"
-          quaternary
-          circle
-          :aria-label="t(collapsed ? 'opgg.specialist.expand' : 'opgg.specialist.collapse')"
-          :aria-expanded="!collapsed"
-          @click="collapsed = !collapsed"
-        >
-          <template #icon
-            ><NIcon><ChevronDown v-if="collapsed" /><ChevronUp v-else /></NIcon
-          ></template>
-        </NButton>
-      </template>
+      </div>
     </div>
 
-    <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-      <NTooltip>
-        <template #trigger>
-          <span class="muted cursor-help">{{ t('opgg.specialist.auto.short') }}</span>
-        </template>
-        <div class="max-w-72">{{ t('opgg.specialist.auto.description') }}</div>
-      </NTooltip>
-      <ImportControls />
-      <span
-        v-if="featured && !featured.spells.includes(SUMMONER_SPELL_FLASH_ID)"
-        class="caution font-semibold"
-      >
-        {{ t('opgg.specialist.auto.noFlash') }}
-      </span>
-      <span
-        v-if="feedback"
-        class="min-w-0 flex-auto break-words"
-        :class="feedbackClass"
-        role="status"
-        >{{ feedback }}</span
-      >
-      <NDropdown
-        v-if="display.choices?.length"
-        trigger="click"
-        :options="pageOptions"
-        @select="selectPage"
-      >
-        <NButton size="tiny" secondary type="warning">{{
-          t('opgg.specialist.auto.choosePage')
-        }}</NButton>
-      </NDropdown>
-      <NButton v-if="display.retry" size="tiny" quaternary @click="emit('reapply')">
-        {{ t('opgg.specialist.auto.retry') }}
-      </NButton>
+    <slot :opponent="opponent" :featured="featured" />
+    <div v-if="draftReference" class="accent mt-1 flex items-center gap-2">
+      <span>{{ t('opgg.specialist.live.saved', { when: dateTime(draftReference) }) }}</span>
+      <NButton text size="tiny" @click="emit('select', null)">{{
+        t('opgg.specialist.live.cancel')
+      }}</NButton>
     </div>
-    <NModal
-      v-if="choice"
-      :show="true"
-      preset="dialog"
-      type="warning"
-      class="max-w-[92vw]"
-      :title="t('opgg.specialist.auto.replaceTitle')"
-      :content="
-        t('opgg.specialist.auto.replaceMessage', {
-          name: choice.name,
-          id: choice.id,
-          champion: opponent
-        })
-      "
-      :positive-text="t('opgg.specialist.auto.confirm')"
-      :negative-text="t('opgg.specialist.auto.cancel')"
-      @positive-click="confirmPage"
-      @negative-click="choice = null"
-      @update:show="choice = null"
-    />
-    <div v-if="target && !featured" class="muted mt-1 truncate" role="status">
+    <div v-if="target && !featured" class="muted mt-1" role="status">
       {{ emptyMessage }}
+    </div>
+    <div v-else-if="featured && inGame && !collapsed" class="mt-1">
+      <div class="shop-track">
+        <span v-if="opener.length" class="shop-group">
+          <span class="muted mr-0.5">{{ t('opgg.specialist.opening') }}</span>
+          <BuildIcon
+            v-for="(step, i) in opener"
+            :key="i"
+            kind="item"
+            :size="24"
+            :id="step.itemId"
+            :label="name('item', step.itemId)"
+          />
+        </span>
+        <span v-if="early.length" class="shop-group early">
+          <span class="clock">{{ early[0].minute }}′</span>
+          <BuildIcon
+            v-for="(step, i) in early"
+            :key="i"
+            kind="item"
+            :size="23"
+            :id="step.itemId"
+            :label="name('item', step.itemId)"
+          />
+        </span>
+        <span
+          v-for="(step, i) in path.changes"
+          :key="i"
+          class="shop-group"
+          :class="{ sale: step.action === 'sell' }"
+        >
+          <span class="clock">{{ step.minute }}′</span>
+          <span v-if="step.action === 'sell'" class="lost">{{
+            t('opgg.specialist.live.sell')
+          }}</span>
+          <BuildIcon kind="item" :size="25" :id="step.itemId" :label="name('item', step.itemId)" />
+          <span class="item-name">{{ name('item', step.itemId) }}</span>
+        </span>
+        <template v-if="!path.buys.length && featured.finalItems.length">
+          <span class="muted">{{ t('opgg.specialist.final') }}</span>
+          <BuildIcon
+            v-for="(id, i) in featured.finalItems"
+            :key="i"
+            kind="item"
+            :id="id"
+            :label="name('item', id)"
+            :size="23"
+          />
+        </template>
+      </div>
+      <div v-if="liveNote" class="caution mt-1">{{ liveNote }}</div>
     </div>
     <div v-else-if="featured && !collapsed" class="mt-1 flex flex-col gap-1">
       <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1">
@@ -208,6 +243,11 @@
       :catalogue="catalogue"
       :status="status"
       :name="name"
+      :in-game="inGame"
+      :pinned="selected"
+      :draft-reference="draftReference"
+      :conflicts="history?.conflicts"
+      @select="emit('select', $event)"
       @close="show = false"
     />
   </section>
@@ -216,33 +256,37 @@
 <script setup lang="ts">
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
 import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resource'
-import { SUMMONER_SPELL_FLASH_ID } from '@shared/constants/summoner-spells'
 import type { SpecialistHistory } from '@shared/shards/specialist-builds'
 import { ChevronDown, ChevronUp } from '@vicons/ionicons5'
 import { useTranslation } from 'i18next-vue'
-import { NButton, NDropdown, NIcon, NModal, NSpin, NTooltip } from 'naive-ui'
-import { computed, ref, shallowRef, watch } from 'vue'
+import { NButton, NDropdown, NIcon, NSpin, NTooltip } from 'naive-ui'
+import { computed, ref, watch } from 'vue'
 
 import BuildIcon from './BuildIcon.vue'
-import ImportControls from './ImportControls.vue'
 import SpecialistDetails from './SpecialistDetails.vue'
-import { type IconKind, dateTime, labelFor, type matchupGames, milestones } from './build-view'
-import type { Opponent } from './draft'
-import type { PageChoice } from './import-executor'
-import { slots } from './import-rules'
-import type { ImportDisplay } from './use-import'
+import {
+  type IconKind,
+  type SpecialistOpponent,
+  dateTime,
+  earlyComponents,
+  labelFor,
+  type matchupGames,
+  milestones
+} from './build-view'
 
 const props = defineProps<{
   history: SpecialistHistory | null
   failed: boolean
-  target: Opponent | null
+  target: SpecialistOpponent | null
   enemyIds: number[]
   manual: number
   pendingMid: boolean
   matchup: ReturnType<typeof matchupGames>
-  display: ImportDisplay
+  inGame?: boolean
+  selected?: boolean
+  draftReference?: number | null
 }>()
-const emit = defineEmits<{ preview: [id: number]; reapply: [page?: PageChoice] }>()
+const emit = defineEmits<{ preview: [id: number]; select: [startedAt: number | null] }>()
 const { t } = useTranslation()
 const resources = useAkariResourceProvider()
 const collapsed = ref(false)
@@ -255,61 +299,6 @@ const name = (kind: IconKind | 'champion', id: number) =>
 const opponent = computed(() => (props.target ? name('champion', props.target.id) : ''))
 const rows = computed(() => props.matchup.rows)
 const featured = computed(() => props.matchup.featured)
-const choice = shallowRef<PageChoice | null>(null)
-const pageOptions = computed(
-  () =>
-    props.display.choices?.map((page) => ({
-      key: page.id,
-      label: t('opgg.specialist.auto.pageOption', { name: page.name, id: page.id })
-    })) ?? []
-)
-function selectPage(id: number) {
-  choice.value = props.display.choices?.find((page) => page.id === id) ?? null
-}
-function confirmPage() {
-  const page = choice.value
-  if (page && props.display.choices?.includes(page)) emit('reapply', page)
-  choice.value = null
-}
-watch(
-  () => props.display.choices,
-  () => {
-    choice.value = null
-  }
-)
-const feedback = computed(() => {
-  const { reason, report } = props.display
-  if (reason) return t('opgg.specialist.auto.' + reason)
-  const status = (outcome: string) =>
-    t(
-      'opgg.specialist.auto.' +
-        (outcome === 'noRoom' && props.display.choices?.length ? 'full' : outcome)
-    )
-  const outcomes = Object.values(report)
-  if (!outcomes.length) return ''
-  if (outcomes.every((v) => v === outcomes[0])) return status(outcomes[0])
-  if (outcomes.every((v) => v === 'same' || v === 'applied'))
-    return t('opgg.specialist.auto.applied')
-  return slots
-    .filter((slot) => report[slot])
-    .map((slot) =>
-      t('opgg.specialist.auto.result', {
-        name: t('opgg.specialist.auto.' + (slot === 'spells' ? 'shortSpells' : slot)),
-        status: status(report[slot]!)
-      })
-    )
-    .join(' · ')
-})
-const feedbackClass = computed(() => {
-  const values = Object.values(props.display.report)
-  if (values.length && values.every((v) => v === 'same' || v === 'applied')) return 'accent'
-  if (
-    props.display.reason === 'conflict' ||
-    values.some((v) => !['pending', 'resources', 'personal', 'applied', 'same'].includes(v))
-  )
-    return 'caution'
-  return 'muted'
-})
 const options = computed(() => [
   { key: 0, label: t('opgg.specialist.follow') },
   ...props.enemyIds.map((id) => ({
@@ -343,13 +332,15 @@ const status = computed(() => {
   })
 })
 const waiting = computed(() =>
-  t(
-    props.pendingMid
-      ? 'opgg.specialist.pendingMid'
-      : props.enemyIds.length
-        ? 'opgg.specialist.unconfirmed'
-        : 'opgg.specialist.wait'
-  )
+  props.inGame
+    ? t(props.enemyIds.length ? 'opgg.specialist.live.choose' : 'opgg.specialist.live.wait')
+    : t(
+        props.pendingMid
+          ? 'opgg.specialist.pendingMid'
+          : props.enemyIds.length
+            ? 'opgg.specialist.unconfirmed'
+            : 'opgg.specialist.wait'
+      )
 )
 const emptyMessage = computed(() => {
   if (loading.value) return t('opgg.specialist.loading')
@@ -384,12 +375,25 @@ const path = computed(() =>
     (id) => resources.items.display(id)?.totalPrice ?? 0
   )
 )
+const early = computed(() =>
+  earlyComponents(featured.value?.purchases ?? null, path.value.changes[0])
+)
 const older = computed(
   () =>
     !!featured.value?.patch &&
     catalogue.value &&
     !catalogue.value.patch.startsWith(featured.value.patch + '.')
 )
+const liveNote = computed(() => {
+  if (featured.value && props.history?.conflicts?.includes(featured.value.startedAt))
+    return t('opgg.specialist.live.conflict')
+  if (!featured.value?.purchases?.length) return t('opgg.specialist.noOrder')
+  if (!path.value.buys.length) return t('opgg.specialist.live.noMajor')
+  if (!props.selected && featured.value !== rows.value[0]) return t('opgg.specialist.live.previous')
+  if (!featured.value.patch) return t('opgg.specialist.live.patchUnknown')
+  if (older.value) return t('opgg.specialist.live.older')
+  return ''
+})
 const note = computed(() => {
   if (featured.value !== rows.value[0]) return t('opgg.specialist.newerIncomplete')
   if (!featured.value?.runes || !featured.value?.purchases) return t('opgg.specialist.incomplete')
@@ -424,6 +428,113 @@ watch(
   --muted: #b1bdc4;
   --warning: #e9c487;
   --loss: #ff9da2;
+}
+.live {
+  container-type: inline-size;
+}
+.live .card-heading {
+  flex-wrap: nowrap;
+}
+.live .opponent {
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+.live .opponent :deep(.n-button__content) {
+  min-width: 0;
+}
+.live .opponent :deep(.champion-icon-container),
+.live .opponent :deep(.n-icon) {
+  flex-shrink: 0;
+}
+.live .actions {
+  padding-left: 4px;
+}
+.live .sale {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--loss) 8%, transparent);
+}
+.patch {
+  font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  padding: 1px 4px;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.shop-track {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+}
+.shop-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.shop-group + .shop-group::before {
+  content: '›';
+  font-size: 16px;
+  color: var(--muted);
+  margin-right: 4px;
+}
+.clock {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--accent);
+}
+.sale .clock,
+.sale .item-name {
+  color: var(--loss);
+}
+.item-name {
+  margin-left: 2px;
+  font-weight: 500;
+}
+@container (width < 910px) {
+  .live:lang(en) .item-name {
+    display: none;
+  }
+}
+@container (width < 640px) {
+  .record {
+    display: none;
+  }
+  .shop-track {
+    column-gap: 5px;
+  }
+  .card-heading {
+    column-gap: 4px;
+  }
+  .versus,
+  .date-divider {
+    display: none;
+  }
+  .live .pinned {
+    font-size: 11px;
+  }
+  .live .opponent {
+    padding-inline: 3px;
+  }
+  .live .actions {
+    padding-left: 0;
+  }
+  .shop-group + .shop-group::before {
+    margin-right: 1px;
+  }
+}
+@container (width < 575px) {
+  .card-heading:has(.pinned) .game-date,
+  .live:lang(en) .game-date,
+  .live:lang(en) .card-heading:has(.pinned) .patch {
+    display: none;
+  }
+}
+@container (width < 460px) {
+  .game-date,
+  .record,
+  .patch {
+    display: none;
+  }
 }
 .muted {
   color: var(--muted);

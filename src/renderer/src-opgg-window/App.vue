@@ -15,6 +15,7 @@
     </NTabs>
 
     <SpecialistMatchups v-if="isChampSelectAvailable" />
+    <SpecialistInGame v-else :shown="windowShown" />
 
     <KeepAlive>
       <ChampSelectAssistant
@@ -27,8 +28,10 @@
 </template>
 
 <script setup lang="ts">
-import { SetupInAppScope } from '@renderer-shared/shards/setup-in-app-scope/setup-in-app-scope-component'
+import { SpecialistInGame } from '@renderer-shared/components/specialist-builds'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
+import { SetupInAppScope } from '@renderer-shared/shards/setup-in-app-scope/setup-in-app-scope-component'
+import { useOpggWindowStore } from '@renderer-shared/shards/window-manager/store'
 import { useTranslation } from 'i18next-vue'
 import { NTab, NTabs } from 'naive-ui'
 import { computed, ref, watch } from 'vue'
@@ -42,6 +45,8 @@ import { provideDraftObservation } from './opgg/widgets/specialist-builds/draft'
 
 provideOpgg()
 provideDraftObservation()
+const windowStore = useOpggWindowStore()
+const windowShown = computed(() => windowStore.show && windowStore.status !== 'minimized')
 
 const { t } = useTranslation()
 const leagueClientStore = useLeagueClientStore()

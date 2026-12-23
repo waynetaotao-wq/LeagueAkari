@@ -2,15 +2,49 @@ import { Dep, Shard } from '@shared/akari-shard'
 import {
   SPECIALIST_BUILDS_MAIN_NAMESPACE,
   type SpecialistHistory,
-  type SpecialistHistoryUpdate
+  type SpecialistHistoryUpdate,
+  type SpecialistReference
 } from '@shared/shards/specialist-builds'
 
 import { AkariIpcRenderer } from '../ipc'
+import { PiniaMobxUtilsRenderer } from '../pinia-mobx-utils'
+import { useSpecialistMatchStore } from './store'
 
 @Shard(SpecialistBuildsRenderer.id)
 export class SpecialistBuildsRenderer {
   static id = 'specialist-builds-renderer'
-  constructor(@Dep(AkariIpcRenderer) private readonly _ipc: AkariIpcRenderer) {}
+  constructor(
+    @Dep(AkariIpcRenderer) private readonly _ipc: AkariIpcRenderer,
+    @Dep(PiniaMobxUtilsRenderer) private readonly _sync: PiniaMobxUtilsRenderer
+  ) {}
+
+  async onInit() {
+    await this._sync.sync(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'match', useSpecialistMatchStore())
+  }
+
+  rememberDraft(gameId: number, opponent: number, startedAt: number | null) {
+    return this._ipc.call<void>(
+      SPECIALIST_BUILDS_MAIN_NAMESPACE,
+      'rememberDraft',
+      gameId,
+      opponent,
+      startedAt
+    )
+  }
+
+  preview(gameId: number, opponent: number) {
+    return this._ipc.call<void>(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'preview', gameId, opponent)
+  }
+
+  select({ gameId, opponent, startedAt }: SpecialistReference) {
+    return this._ipc.call<void>(
+      SPECIALIST_BUILDS_MAIN_NAMESPACE,
+      'select',
+      gameId,
+      opponent,
+      startedAt
+    )
+  }
 
   private _cache: {
     revision: number

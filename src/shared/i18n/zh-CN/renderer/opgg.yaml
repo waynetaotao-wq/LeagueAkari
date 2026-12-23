@@ -49,6 +49,36 @@ opgg:
       preview: 临时查看
       assigned: 客户端分路
       predicted: 推测
+      pending: 对位待确认
+    live:
+      how: 局内怎么看
+      access: 局内看 Zed99 出装
+      shortcut: 英雄数据窗口快捷键
+      keyFailed: 快捷键设置失败，请换一个组合重试。
+      find: 进游戏后，在这里或主窗口「对局」顶部看出装。点「出装明细」查每分钟的买卖。
+      saveHint: 想跟某一场出装，选人时点「看 N 场」，选好后点「局内看这场」。对位变化会自动切换。
+      heroKey: '按 {{key}} 打开或收起英雄数据窗口。'
+      panelKey: '按住 {{key}} 看对局叠加窗口，松开隐藏。'
+      setup: 点「选择」，按下与游戏操作不冲突的组合键并确认。也可在「设置 → 窗口管理」修改。
+      direct: 推荐无边框或窗口模式。全屏时可按 Alt + Tab 切回来。
+      save: 局内看这场
+      cancel: 取消指定
+      saved: '局内参考 {{when}} 的出装，选人导入不变。'
+      versus: 对阵
+      details: '出装明细 · {{count}} 场'
+      shop: 购买明细
+      loadout: 符文、技能与加点
+      pinned: 已选实战
+      follow: 跟随最新
+      wait: 正在读取本局阵容
+      choose: 中路待确认，可先选对手
+      sell: 卖
+      previous: 较新的战绩待核实，展示较早一场有购买记录的实战。
+      conflict: 两站对这局的记录有出入，仅供参考。
+      patchUnknown: 版本未知，请留意装备变化。
+      noMajor: 未记录到大件或升级鞋，点开明细看散件。
+      older: 历史版本，装备效果可能有变化。
+      failed: 暂时无法同步选择，请重试。
     cache: 缓存
     details: '看 {{count}} 场'
     expand: 展开 Zed99 实战

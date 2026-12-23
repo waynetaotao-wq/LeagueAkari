@@ -1,7 +1,14 @@
+import {
+  compareGames,
+  earlyComponents,
+  groupPurchases,
+  inGameBuild,
+  matchupGames,
+  milestones
+} from '@renderer-shared/components/specialist-builds/build-view'
 import type { SpecialistCatalogue, SpecialistGame } from '@shared/shards/specialist-builds'
 import { describe, expect, it } from 'vitest'
 
-import { compareGames, groupPurchases, matchupGames, milestones } from './build-view'
 import { selectOpponent, zedDraft } from './draft'
 
 const queue = { gameMode: 'CLASSIC', mapId: 11 }
@@ -123,6 +130,25 @@ const game: SpecialistGame = {
 }
 
 describe('matchup card', () => {
+  it('keeps the chosen game through a rounded timestamp correction and never borrows another matchup', () => {
+    const older = { ...game, startedAt: game.startedAt - 5000 }
+    const other = { ...older, opponentId: 105, startedAt: game.startedAt + 6000 }
+    const games = [other, older, game]
+    expect(inGameBuild(games, 13, older.startedAt + 1)).toMatchObject({
+      featured: older,
+      selected: true
+    })
+    expect(inGameBuild(games, 13, other.startedAt)).toMatchObject({
+      featured: game,
+      selected: false
+    })
+    expect(inGameBuild(games, 13, null, [game.startedAt]).featured).toBe(older)
+    expect(inGameBuild(games, 84, null).featured).toBeNull()
+    const summary = { ...game, purchases: null }
+    const timeline = { ...older, runes: null }
+    expect(inGameBuild([summary, timeline], 13, null).featured).toBe(timeline)
+    expect(inGameBuild([summary, timeline], 13, game.startedAt).featured).toBe(summary)
+  })
   it('preserves the latest incomplete row separately and counts only like-for-like samples with known first items', () => {
     const older = { ...game, startedAt: game.startedAt - 5000, patch: '16.23' }
     const other = { ...game, startedAt: game.startedAt + 5000, opponentId: 105 }
@@ -160,7 +186,18 @@ describe('matchup card', () => {
     expect(groupPurchases(game.purchases)[1].entries.map((e) => e.itemId)).toEqual([1036, 1036])
     const path = milestones(game.purchases, catalogue, () => 0)
     expect(path.buys.map((p) => p.itemId)).toEqual([6699, 3158, 6676])
+    expect(earlyComponents(game.purchases, path.changes[0]).map((p) => p.itemId)).toEqual([
+      1036, 1036
+    ])
+    const boots = [1033, 1001, 3158, 2055].map((itemId) => ({
+      itemId,
+      minute: 6,
+      action: 'buy' as const
+    }))
+    const sameMinute = milestones(boots, catalogue, () => 0)
+    expect(earlyComponents(boots, sameMinute.changes[0]).map((p) => p.itemId)).toEqual([1033, 1001])
+    expect(path.changes.slice(-2)).toEqual(game.purchases!.slice(-2))
     expect(path.sales).toEqual([{ minute: 25, itemId: 6699, action: 'sell' }])
-    expect(milestones(null, catalogue, () => 0)).toEqual({ buys: [], sales: [] })
+    expect(milestones(null, catalogue, () => 0)).toEqual({ buys: [], sales: [], changes: [] })
   })
 })

@@ -1,3 +1,4 @@
+import { matchupGames, useSpecialistHistory } from '@renderer-shared/components/specialist-builds'
 import { useInstance } from '@renderer-shared/shards'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { CHAMPION_DATA_MAIN_NAMESPACE } from '@renderer-shared/shards/champion-data/context'
@@ -5,18 +6,21 @@ import { useChampionDataStore } from '@renderer-shared/shards/champion-data/stor
 import { AkariIpcRenderer } from '@renderer-shared/shards/ipc'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { SpecialistBuildsRenderer } from '@renderer-shared/shards/specialist-builds'
-import type { SpecialistHistory } from '@shared/shards/specialist-builds'
 import type { RolePriors } from '@shared/types/counter-intel'
 import { LANE_ORDER, type LaneName } from '@shared/utils/lane-assignment'
+import { useTranslation } from 'i18next-vue'
+import { useMessage } from 'naive-ui'
 import { computed, ref, shallowRef, watch } from 'vue'
 
 import { useOpgg } from '../../context'
-import { matchupGames } from './build-view'
+import { areSameMatchupSession } from '../../matchup-lifecycle'
 import { selectOpponent, useDraftObservation, zedDraft } from './draft'
 import { useSpecialistImport } from './use-import'
 
 export function useSpecialist() {
   const league = useLeagueClientStore()
+  const { t } = useTranslation()
+  const message = useMessage()
   const championData = useInstance(ChampionDataRenderer)
   const dataStore = useChampionDataStore()
   const ipc = useInstance(AkariIpcRenderer)
@@ -39,14 +43,36 @@ export function useSpecialist() {
   const pendingMid = computed(() => draft.value?.pendingMid ?? false)
   const visible = computed(() => !!key.value && windowShown.value)
   const priors = shallowRef<RolePriors | null>(null)
-  const target = computed(() =>
-    draft.value ? selectOpponent(draft.value, manual.value, priors.value) : null
+  const laneTarget = computed(() =>
+    draft.value ? selectOpponent(draft.value, 0, priors.value) : null
   )
+  const target = computed(() =>
+    manual.value && draft.value
+      ? selectOpponent(draft.value, manual.value, priors.value)
+      : laneTarget.value
+  )
+  // Browsing or saving a shop timeline never changes the row used by auto-import.
+  const reference = shallowRef<{ opponent: number; startedAt: number } | null>(null)
+  const pinned = computed(() => {
+    const sample = reference.value
+    if (!sample || manual.value || sample.opponent !== target.value?.id) return null
+    return sample.startedAt
+  })
+  function pin(startedAt: number | null) {
+    if (!target.value || manual.value) return
+    reference.value = startedAt === null ? null : { opponent: target.value.id, startedAt }
+  }
+  watch(laneTarget, (next) => {
+    if (next && reference.value?.opponent !== next.id) reference.value = null
+  })
 
   watch(
-    key,
-    () => {
-      manual.value = 0
+    [() => draft.value?.identity, () => league.summoner.me?.puuid],
+    ([next, player], [previous, oldPlayer]) => {
+      if (oldPlayer !== player || !areSameMatchupSession(previous, next)) {
+        manual.value = 0
+        reference.value = null
+      }
     },
     { flush: 'sync' }
   )
@@ -126,42 +152,57 @@ export function useSpecialist() {
     { immediate: true }
   )
 
-  const history = shallowRef<SpecialistHistory | null>(null)
-  const failed = ref(false)
-  let requestId = 0
-  async function check(refresh: boolean) {
-    if (!visible.value) return
-    const generation = ++requestId
-    try {
-      const data = await builds.getHistory(refresh)
-      if (generation !== requestId || !visible.value) return
-      history.value = data
-      failed.value = false
-    } catch {
-      if (generation === requestId) failed.value = true
-    }
-  }
-  builds.onHistoryUpdated(() => void check(false))
+  // Only remember the normal lane target for the loading screen. Inspecting a different
+  // opponent here must never redirect Bz, change imports or override the actual roster.
   watch(
-    visible,
-    (shown, _, onCleanup) => {
-      if (!shown) {
-        // A fresh snapshot may have marked this game as disputed while we were hidden.
-        history.value = null
-        failed.value = false
-        return
-      }
-      void check(true)
-      // Leave a small margin around the main process's one-minute deduplication window.
-      const timer = setInterval(() => void check(true), 61000)
-      onCleanup(() => {
-        requestId++
-        clearInterval(timer)
+    () => {
+      const current = draft.value
+      const session = league.champSelect.session
+      if (!current?.identity.gameId || !session) return null
+      const sample = reference.value
+      const opponent =
+        laneTarget.value?.id ??
+        (sample && current.eligible.includes(sample.opponent) ? sample.opponent : 0)
+      // Hiding the window releases the draft priors. Never erase the last known candidate
+      // just because those statistics are no longer mounted.
+      if (!visible.value && !opponent) return null
+      const locked = session.actions
+        .flat()
+        .some(
+          (action) =>
+            action.type === 'pick' &&
+            action.actorCellId === session.localPlayerCellId &&
+            action.completed &&
+            !action.isInProgress
+        )
+      if (!locked && session.timer?.phase !== 'FINALIZATION') return null
+      return [
+        current.identity.gameId,
+        opponent,
+        opponent === sample?.opponent ? sample.startedAt : null
+      ] as const
+    },
+    (next, previous) => {
+      if (!next || next.every((value, i) => value === previous?.[i])) return
+      void builds.rememberDraft(...next).catch(() => {
+        if (next[2] && next[2] === reference.value?.startedAt && visible.value) {
+          reference.value = null
+          message.warning(t('opgg.specialist.live.failed'))
+        }
       })
     },
     { immediate: true }
   )
+
+  const { history, failed } = useSpecialistHistory(visible)
   const matchup = computed(() => matchupGames(history.value?.games ?? [], target.value?.id ?? 0))
+  watch(matchup, ({ rows }) => {
+    const sample = pinned.value
+    if (!sample || !history.value) return
+    const row = rows.find((game) => Math.abs(game.startedAt - sample) <= 2)
+    if (!row?.purchases?.length || history.value.conflicts?.includes(row.startedAt))
+      reference.value = null
+  })
   const { display, reapply } = useSpecialistImport({
     draft,
     opponent: target,
@@ -179,6 +220,8 @@ export function useSpecialist() {
     visible,
     key,
     pendingMid,
+    pin,
+    pinned,
     matchup,
     display,
     reapply

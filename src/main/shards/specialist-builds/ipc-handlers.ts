@@ -2,11 +2,22 @@ import { SPECIALIST_BUILDS_MAIN_NAMESPACE } from '@shared/shards/specialist-buil
 
 import type { AkariIpcMain } from '../ipc'
 import type { SpecialistHistoryController } from './history-controller'
+import type { SpecialistMatchController } from './match-controller'
 
 export function registerSpecialistBuildsIpc(
   ipc: AkariIpcMain,
-  history: SpecialistHistoryController
+  history: SpecialistHistoryController,
+  match: SpecialistMatchController
 ) {
+  ipc.onCall(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'rememberDraft', (_, gameId, opponent, startedAt) =>
+    match.rememberDraft(gameId, opponent, startedAt)
+  )
+  ipc.onCall(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'preview', (_, gameId, opponent) =>
+    match.preview(gameId, opponent)
+  )
+  ipc.onCall(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'select', (_, gameId, opponent, startedAt) =>
+    match.select(gameId, opponent, startedAt)
+  )
   ipc.onCall(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'getHistory', (_event, refresh: unknown) =>
     history.read(refresh === true)
   )

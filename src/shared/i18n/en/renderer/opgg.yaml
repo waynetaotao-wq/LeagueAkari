@@ -49,6 +49,37 @@ opgg:
       preview: Preview
       assigned: Assigned
       predicted: Predicted
+      pending: Pending
+    live:
+      how: In-game access
+      access: Zed99 builds in game
+      shortcut: Champion Data shortcut
+      keyFailed: Could not set the shortcut. Try another combination.
+      find: Builds stay here and at the top of Ongoing Game. Open build details for each purchase and sale.
+      heroKey: 'Press {{key}} to toggle the Champion Data window.'
+      panelKey: 'Hold {{key}} for the game overlay. Release to hide it.'
+      setup: Choose a key combination that does not conflict with your game controls. You can also change it in Settings → Multi-Window.
+      direct: Use borderless or windowed mode, or Alt + Tab back to League Akari in full screen.
+      saveHint: Pick a game in the match list and press “Pin for game”. The pin clears if your matchup changes.
+      save: Pin for game
+      cancel: Unpin
+      saved: 'Pinned {{when}} for the game. Imports stay unchanged.'
+      versus: vs
+      details_one: Build details
+      details_other: 'Builds · {{count}} games'
+      shop: Purchases
+      loadout: Runes, spells & skills
+      pinned: Selected
+      follow: Follow latest
+      wait: Waiting for the roster
+      choose: Mid unconfirmed. Choose an opponent.
+      sell: Sold
+      previous: A newer game needs verification. Showing an earlier game with purchases.
+      conflict: Sources disagree on this game. Treat it as a reference only.
+      patchUnknown: Patch unknown. Items may have changed.
+      noMajor: No major items or upgraded boots recorded. Open details for components.
+      older: Different patch. Item effects may have changed.
+      failed: Unable to sync the selection. Try again.
     cache: Cached
     details_one: View game
     details_other: 'View {{count}} games'

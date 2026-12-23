@@ -12,6 +12,7 @@ import { PiniaMobxUtilsRenderer } from '@renderer-shared/shards/pinia-mobx-utils
 import { SettingUtilsRenderer } from '@renderer-shared/shards/setting-utils'
 import { SetupInAppScopeRenderer } from '@renderer-shared/shards/setup-in-app-scope'
 import { SgpRenderer } from '@renderer-shared/shards/sgp'
+import { SpecialistBuildsRenderer } from '@renderer-shared/shards/specialist-builds'
 import { WindowManagerRenderer } from '@renderer-shared/shards/window-manager'
 
 const manager = createManager()
@@ -29,6 +30,7 @@ manager.use(PiniaMobxUtilsRenderer)
 manager.use(SettingUtilsRenderer)
 manager.use(SetupInAppScopeRenderer) // 并非使用, 仅满足 LeagueClientRenderer 的依赖需求
 manager.use(SgpRenderer)
+manager.use(SpecialistBuildsRenderer)
 manager.use(WindowManagerRenderer)
 
 export { manager }

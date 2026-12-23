@@ -35,6 +35,7 @@ import { SelfUpdateRenderer } from '@renderer-shared/shards/self-update'
 import { SettingUtilsRenderer } from '@renderer-shared/shards/setting-utils'
 import { SetupInAppScopeRenderer } from '@renderer-shared/shards/setup-in-app-scope'
 import { SgpRenderer } from '@renderer-shared/shards/sgp'
+import { SpecialistBuildsRenderer } from '@renderer-shared/shards/specialist-builds'
 import { StorageRenderer } from '@renderer-shared/shards/storage'
 import { WindowManagerRenderer } from '@renderer-shared/shards/window-manager'
 
@@ -86,6 +87,7 @@ manager.use(SelfUpdateRenderer)
 manager.use(SettingUtilsRenderer)
 manager.use(SetupInAppScopeRenderer)
 manager.use(SgpRenderer)
+manager.use(SpecialistBuildsRenderer)
 manager.use(SimpleNotificationsRenderer)
 manager.use(StorageRenderer)
 manager.use(WindowManagerRenderer)

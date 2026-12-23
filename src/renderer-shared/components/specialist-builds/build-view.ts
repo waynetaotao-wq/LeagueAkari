@@ -5,6 +5,11 @@ import type {
   SpecialistPurchase
 } from '@shared/shards/specialist-builds'
 
+export type SpecialistOpponent = {
+  id: number
+  reason: 'manual' | 'assigned' | 'predicted' | 'preview' | 'pending'
+}
+
 export type IconKind = 'item' | 'perk' | 'style' | 'spell'
 type ResourceKind = IconKind | 'champion'
 
@@ -59,15 +64,53 @@ export function milestones(
         (!catalogue?.items[e.itemId] && price(e.itemId) >= 2200))
   )
   return {
+    changes,
     buys: changes.filter((e) => e.action === 'buy'),
     sales: changes.filter((e) => e.action === 'sell')
   }
+}
+
+// Purchases are ordered even within a minute. Stop at the first displayed milestone
+// so its components are visible without showing the completed item twice.
+export function earlyComponents(
+  events: SpecialistPurchase[] | null,
+  firstChange: SpecialistPurchase | undefined
+) {
+  const early: SpecialistPurchase[] = []
+  for (const event of events ?? []) {
+    if (event === firstChange) break
+    if (event.minute <= 1 || event.action !== 'buy') continue
+    if (early.length && event.minute !== early[0].minute) break
+    early.push(event)
+  }
+  return early
 }
 
 export function matchupGames(games: SpecialistGame[], id: number) {
   const rows = games.filter((g) => g.opponentId === id).sort((a, b) => b.startedAt - a.startedAt)
   const featured = rows.find((g) => g.runes && g.purchases) ?? rows[0] ?? null
   return { rows, featured }
+}
+
+// During a game prefer an actual shop timeline even if only the runes are incomplete.
+// The champ-select default and its import target remain independent of browsing.
+export function inGameBuild(
+  games: SpecialistGame[],
+  id: number,
+  startedAt: number | null,
+  conflicts: number[] = []
+) {
+  const { rows } = matchupGames(games, id)
+  const selected =
+    startedAt === null ? null : rows.find((game) => Math.abs(game.startedAt - startedAt) <= 2)
+  const consistent = rows.filter((game) => !conflicts.includes(game.startedAt))
+  const recent =
+    consistent.find((game) => game.purchases?.length && game.runes) ??
+    consistent.find((game) => game.purchases?.length) ??
+    consistent[0] ??
+    rows[0] ??
+    null
+  return { rows, featured: selected ?? recent, selected: !!selected }
 }
 
 export function compareGames(

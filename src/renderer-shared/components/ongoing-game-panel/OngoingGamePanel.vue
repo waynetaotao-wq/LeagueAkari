@@ -8,8 +8,19 @@
     }"
   >
     <NScrollbar v-if="!isInIdleState" x-scrollable>
-      <div ref="draftAdvisorElement" :style="{ maxWidth: contentWidth + 'px' }">
+      <div ref="draftAdvisorElement" class="flow-root" :style="{ maxWidth: contentWidth + 'px' }">
         <FlexDraftAdvisor />
+        <SpecialistInGame
+          v-if="
+            panelShown &&
+            ongoingGame.queryStage.phase === 'in-game' &&
+            !isDraftMode &&
+            !ongoingGame.isSpectating
+          "
+          class="mx-4 mt-3"
+          :game-id="ongoingGame.queryStage.gameInfo.gameId"
+          :shown="panelShown"
+        />
       </div>
       <div
         class="m relative mx-auto box-border flex flex-col gap-4 p-4"
@@ -70,10 +81,15 @@
 </template>
 
 <script setup lang="ts">
+import { SpecialistInGame } from '@renderer-shared/components/specialist-builds'
+import { useOngoingGameProvider } from '@renderer-shared/providers/ongoing-game'
+import {
+  useMainWindowStore,
+  useOngoingGameWindowStore
+} from '@renderer-shared/shards/window-manager/store'
 import { GameController, TimeOutline } from '@vicons/ionicons5'
 import { Forbid, PlugConnected } from '@vicons/tabler'
 import { useElementSize } from '@vueuse/core'
-import { useOngoingGameProvider } from '@renderer-shared/providers/ongoing-game'
 import { useTranslation } from 'i18next-vue'
 import { NIcon, NScrollbar } from 'naive-ui'
 import { computed, ref } from 'vue'
@@ -103,6 +119,13 @@ const emits = defineEmits<{
 }>()
 
 const { t } = useTranslation()
+const mainWindow = useMainWindowStore()
+const overlayWindow = useOngoingGameWindowStore()
+const panelShown = computed(() =>
+  props.isStandaloneOngoingGameWindow
+    ? overlayWindow.fakeShow
+    : mainWindow.show && mainWindow.status !== 'minimized'
+)
 const draftAdvisorElement = ref<HTMLElement | null>(null)
 const { height: draftAdvisorHeight } = useElementSize(draftAdvisorElement)
 

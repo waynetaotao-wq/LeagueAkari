@@ -1,5 +1,20 @@
 export const SPECIALIST_BUILDS_MAIN_NAMESPACE = 'specialist-builds-main'
 
+/** Local, match-scoped viewing state. Never sent to either history provider. */
+export interface SpecialistMatch {
+  gameId: number
+  enemies: number[]
+  opponent: number | null
+  reason: 'assigned' | 'pending' | 'preview'
+  startedAt: number | null
+}
+
+export interface SpecialistReference {
+  gameId: number
+  opponent: number
+  startedAt: number | null
+}
+
 export type SpecialistSource = 'opgg' | 'deeplol' | 'both'
 
 export interface SpecialistPurchase {

@@ -4,7 +4,10 @@
     preset="card"
     class="specialist-details"
     :bordered="false"
-    :style="{ width: 'min(580px, calc(100vw - 24px))' }"
+    :style="{
+      width: 'min(580px, calc(100vw - 24px))',
+      marginTop: inGame ? 'max(12px, calc(50vh - 340px))' : undefined
+    }"
     :content-style="{ padding: '0 14px 12px' }"
     :header-style="{ padding: '12px 14px' }"
     transform-origin="center"
@@ -23,17 +26,50 @@
       <div class="flex items-center gap-2">
         <NSelect
           class="min-w-0 flex-1"
-          :value="game.startedAt"
-          :options="options"
+          :value="menu?.value ?? game.startedAt"
+          :options="menu?.options ?? options"
+          @update:show="toggleMenu"
           size="small"
           :aria-label="t('opgg.specialist.selectGame')"
-          @update:value="selected = $event"
+          @update:value="choose"
         />
-        <span class="muted shrink-0">{{
+        <NButton
+          v-if="inGame && pinned"
+          type="primary"
+          size="tiny"
+          secondary
+          @click="emit('select', null)"
+          >{{ t('opgg.specialist.live.follow') }}</NButton
+        >
+        <NButton
+          v-else-if="!inGame && reason !== 'preview' && !disputed && game.purchases?.length"
+          type="primary"
+          size="tiny"
+          secondary
+          @click="emit('select', saved ? null : game.startedAt)"
+          >{{ t(saved ? 'opgg.specialist.live.cancel' : 'opgg.specialist.live.save') }}</NButton
+        >
+        <span v-else class="muted shrink-0">{{
           t('opgg.specialist.count', { count: games.length })
         }}</span>
       </div>
-      <NScrollbar :key="game.startedAt" style="max-height: calc(100vh - 165px)">
+      <span v-if="!inGame && draftReference" class="badge self-start">{{
+        t('opgg.specialist.live.saved', { when: dateTime(draftReference) })
+      }}</span>
+      <NTabs v-if="inGame" v-model:value="tab" type="segment" size="small">
+        <NTab name="shop" :tab="t('opgg.specialist.live.shop')" />
+        <NTab name="runes" :tab="t('opgg.specialist.live.loadout')" />
+      </NTabs>
+      <NScrollbar
+        :key="game.startedAt + tab"
+        :style="{
+          maxHeight: inGame
+            ? 'min(500px, calc(100vh - 208px))'
+            : draftReference
+              ? 'calc(100vh - 195px)'
+              : 'calc(100vh - 165px)'
+        }"
+      >
         <div class="flex flex-col gap-3 pr-1">
           <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span class="badge">{{ t('opgg.specialist.solo') }}</span>
@@ -41,12 +77,19 @@
             <span class="tabular-nums">{{ duration }}</span>
             <span class="muted">{{ t('opgg.specialist.source.' + game.source) }}</span>
           </div>
-          <div v-if="games.length === 1 || older || !game.purchases || !game.runes" class="notice">
+          <div
+            v-if="disputed || games.length === 1 || older || !game.purchases || !game.runes"
+            class="notice"
+          >
+            <div v-if="disputed" class="sale">{{ t('opgg.specialist.live.conflict') }}</div>
             <div v-if="games.length === 1">{{ t('opgg.specialist.single') }}</div>
             <div v-if="older">{{ t('opgg.specialist.oldPatch') }}</div>
             <div v-if="!game.purchases || !game.runes">{{ t('opgg.specialist.incomplete') }}</div>
           </div>
-          <div v-if="comparison.count > 1" class="muted flex flex-wrap gap-x-3 gap-y-1">
+          <div
+            v-if="!disputed && comparison.count > 1 && (!inGame || tab === 'runes')"
+            class="muted flex flex-wrap gap-x-3 gap-y-1"
+          >
             <span>{{
               t('opgg.specialist.sameKeystone', {
                 patch: game.patch,
@@ -63,7 +106,7 @@
               })
             }}</span>
           </div>
-          <div class="panel">
+          <div v-if="!inGame || tab === 'runes'" class="panel">
             <div v-for="row in runeRows" :key="row.label" class="build-line">
               <span class="muted inline-flex items-center gap-1">
                 <BuildIcon
@@ -105,99 +148,101 @@
             </div>
           </div>
 
-          <div class="flex flex-col gap-1.5">
-            <div class="font-semibold">{{ t('opgg.specialist.order') }}</div>
-            <div v-if="steps.buys.length" class="flex flex-wrap items-center gap-1">
-              <template v-for="(step, index) in steps.buys" :key="index">
-                <span v-if="index" class="muted">›</span>
-                <span class="inline-flex items-center gap-1">
-                  <BuildIcon
-                    kind="item"
-                    :id="step.itemId"
-                    :label="name('item', step.itemId)"
-                    :size="24"
-                  />
-                  {{ step.minute }}′
-                </span>
-              </template>
-            </div>
-            <div v-if="steps.sales.length" class="sale flex flex-wrap gap-x-3 gap-y-1">
-              <span
-                v-for="(sale, i) in steps.sales"
-                :key="i"
-                class="inline-flex items-center gap-1"
-              >
-                <BuildIcon
-                  kind="item"
-                  :id="sale.itemId"
-                  :label="name('item', sale.itemId)"
-                  :size="17"
-                />
-                {{
-                  t('opgg.specialist.majorSale', {
-                    minute: sale.minute,
-                    item: name('item', sale.itemId)
-                  })
-                }}
-              </span>
-            </div>
-            <span class="muted">{{
-              t(
-                !game.purchases
-                  ? 'opgg.specialist.noOrder'
-                  : steps.buys.length
-                    ? 'opgg.specialist.orderHint'
-                    : 'opgg.specialist.noMajor'
-              )
-            }}</span>
-          </div>
-          <div v-if="groups.length" class="timeline">
-            <div v-for="group in groups" :key="group.minute" class="build-line">
-              <span class="muted tabular-nums">{{
-                group.minute <= 1
-                  ? t('opgg.specialist.opening')
-                  : t('opgg.specialist.minute', { minute: group.minute })
-              }}</span>
-              <div class="flex min-w-0 flex-wrap gap-x-3 gap-y-1">
+          <template v-if="!inGame || tab === 'shop'">
+            <div class="flex flex-col gap-1.5">
+              <div class="font-semibold">{{ t('opgg.specialist.order') }}</div>
+              <div v-if="steps.buys.length" class="flex flex-wrap items-center gap-1">
+                <template v-for="(step, index) in steps.buys" :key="index">
+                  <span v-if="index" class="muted">›</span>
+                  <span class="inline-flex items-center gap-1">
+                    <BuildIcon
+                      kind="item"
+                      :id="step.itemId"
+                      :label="name('item', step.itemId)"
+                      :size="24"
+                    />
+                    {{ step.minute }}′
+                  </span>
+                </template>
+              </div>
+              <div v-if="steps.sales.length" class="sale flex flex-wrap gap-x-3 gap-y-1">
                 <span
-                  v-for="(entry, i) in group.entries"
+                  v-for="(sale, i) in steps.sales"
                   :key="i"
                   class="inline-flex items-center gap-1"
-                  :class="{ sale: entry.action === 'sell' }"
                 >
                   <BuildIcon
                     kind="item"
-                    :id="entry.itemId"
-                    :label="name('item', entry.itemId)"
-                    :size="19"
+                    :id="sale.itemId"
+                    :label="name('item', sale.itemId)"
+                    :size="17"
                   />
-                  <span v-if="entry.action === 'sell'" class="font-semibold">{{
-                    t('opgg.specialist.sold', { item: name('item', entry.itemId) })
-                  }}</span>
-                  <span v-else :class="{ 'font-semibold': large(entry.itemId) }">{{
-                    name('item', entry.itemId)
-                  }}</span>
+                  {{
+                    t('opgg.specialist.majorSale', {
+                      minute: sale.minute,
+                      item: name('item', sale.itemId)
+                    })
+                  }}
                 </span>
               </div>
-            </div>
-          </div>
-          <div class="panel">
-            <div class="mb-2 font-semibold">{{ t('opgg.specialist.endInventory') }}</div>
-            <div class="flex flex-wrap gap-x-3 gap-y-1.5">
-              <span
-                v-for="(id, i) in game.finalItems"
-                :key="i"
-                class="inline-flex items-center gap-1"
-              >
-                <BuildIcon kind="item" :id="id" :label="name('item', id)" :size="22" />
-                {{ name('item', id) }}
-              </span>
-              <span v-if="!game.finalItems.length" class="muted">{{
-                t('opgg.specialist.unknown')
+              <span class="muted">{{
+                t(
+                  !game.purchases
+                    ? 'opgg.specialist.noOrder'
+                    : steps.buys.length
+                      ? 'opgg.specialist.orderHint'
+                      : 'opgg.specialist.noMajor'
+                )
               }}</span>
             </div>
-          </div>
-          <div class="muted">{{ t('opgg.specialist.method') }}</div>
+            <div v-if="groups.length" class="timeline">
+              <div v-for="group in groups" :key="group.minute" class="build-line">
+                <span class="muted tabular-nums">{{
+                  group.minute <= 1
+                    ? t('opgg.specialist.opening')
+                    : t('opgg.specialist.minute', { minute: group.minute })
+                }}</span>
+                <div class="flex min-w-0 flex-wrap gap-x-3 gap-y-1">
+                  <span
+                    v-for="(entry, i) in group.entries"
+                    :key="i"
+                    class="inline-flex items-center gap-1"
+                    :class="{ sale: entry.action === 'sell' }"
+                  >
+                    <BuildIcon
+                      kind="item"
+                      :id="entry.itemId"
+                      :label="name('item', entry.itemId)"
+                      :size="19"
+                    />
+                    <span v-if="entry.action === 'sell'" class="font-semibold">{{
+                      t('opgg.specialist.sold', { item: name('item', entry.itemId) })
+                    }}</span>
+                    <span v-else :class="{ 'font-semibold': large(entry.itemId) }">{{
+                      name('item', entry.itemId)
+                    }}</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="mb-2 font-semibold">{{ t('opgg.specialist.endInventory') }}</div>
+              <div class="flex flex-wrap gap-x-3 gap-y-1.5">
+                <span
+                  v-for="(id, i) in game.finalItems"
+                  :key="i"
+                  class="inline-flex items-center gap-1"
+                >
+                  <BuildIcon kind="item" :id="id" :label="name('item', id)" :size="22" />
+                  {{ name('item', id) }}
+                </span>
+                <span v-if="!game.finalItems.length" class="muted">{{
+                  t('opgg.specialist.unknown')
+                }}</span>
+              </div>
+            </div>
+            <div class="muted">{{ t('opgg.specialist.method') }}</div>
+          </template>
         </div>
       </NScrollbar>
       <div class="muted flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -230,30 +275,53 @@ import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
 import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resource'
 import type { SpecialistCatalogue, SpecialistGame } from '@shared/shards/specialist-builds'
 import { useTranslation } from 'i18next-vue'
-import { NButton, NModal, NScrollbar, NSelect } from 'naive-ui'
-import { computed, ref } from 'vue'
+import { NButton, NModal, NScrollbar, NSelect, NTab, NTabs } from 'naive-ui'
+import { computed, ref, shallowRef } from 'vue'
 
 import BuildIcon from './BuildIcon.vue'
-import { type IconKind, compareGames, dateTime, groupPurchases, milestones } from './build-view'
-import type { Opponent } from './draft'
+import {
+  type IconKind,
+  type SpecialistOpponent,
+  compareGames,
+  dateTime,
+  groupPurchases,
+  milestones
+} from './build-view'
 
 const props = defineProps<{
   games: SpecialistGame[]
   featured: SpecialistGame
   opponent: string
-  reason: Opponent['reason']
+  reason: SpecialistOpponent['reason']
+  inGame?: boolean
+  pinned?: boolean
+  draftReference?: number | null
+  conflicts?: number[]
   catalogue: SpecialistCatalogue | null
   status: string
   name: (kind: IconKind, id: number) => string
 }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; select: [startedAt: number | null] }>()
 const { t } = useTranslation()
 const resources = useAkariResourceProvider()
-const selected = ref(props.featured.startedAt)
+const tab = ref('shop')
+const selected = ref(props.draftReference ?? props.featured.startedAt)
+function choose(startedAt: number) {
+  const row = props.games.find((g) => Math.abs(g.startedAt - startedAt) <= 2)
+  if (!row) return
+  if (props.inGame) emit('select', row.startedAt)
+  else selected.value = row.startedAt
+}
 // The full row can replace an OP.GG fallback with a slightly different rounded start.
-const game = computed(
-  () => props.games.find((g) => Math.abs(g.startedAt - selected.value) <= 2) ?? props.featured
+const game = computed(() =>
+  props.inGame
+    ? props.featured
+    : (props.games.find((g) => Math.abs(g.startedAt - selected.value) <= 2) ?? props.featured)
 )
+const saved = computed(
+  () => !!props.draftReference && Math.abs(game.value.startedAt - props.draftReference) <= 2
+)
+const disputed = computed(() => props.conflicts?.includes(game.value.startedAt))
 const older = computed(
   () =>
     game.value.patch && props.catalogue && !props.catalogue.patch.startsWith(game.value.patch + '.')
@@ -274,12 +342,24 @@ const options = computed(() =>
     })
   }))
 )
+// A page of history may arrive between opening the list and clicking a row.
+// Freeze the visible choices only while browsing, then resolve against the live rows.
+const menu = shallowRef<{ value: number; options: typeof options.value } | null>(null)
+function toggleMenu(shown: boolean) {
+  menu.value = shown ? { value: game.value.startedAt, options: options.value } : null
+}
 const groups = computed(() => groupPurchases(game.value.purchases))
 const price = (id: number) => resources.items.display(id)?.totalPrice ?? 0
 const large = (id: number) =>
   props.catalogue?.items[id] ? props.catalogue.largeItems.includes(id) : price(id) >= 2200
 const steps = computed(() => milestones(game.value.purchases, props.catalogue, price))
-const comparison = computed(() => compareGames(game.value, props.games, large))
+const comparison = computed(() =>
+  compareGames(
+    game.value,
+    props.games.filter((row) => !props.conflicts?.includes(row.startedAt)),
+    large
+  )
+)
 const skillGroups = computed(() => {
   const levels = game.value.skills ?? []
   return Array.from({ length: Math.ceil(levels.length / 6) }, (_, i) =>

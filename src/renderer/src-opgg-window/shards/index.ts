@@ -8,6 +8,7 @@ import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { ExtraAssetsRenderer } from '@renderer-shared/shards/extra-assets'
 import { FeatureGatingRenderer } from '@renderer-shared/shards/feature-gating'
 import { AkariIpcRenderer } from '@renderer-shared/shards/ipc'
+import { KeyboardShortcutsRenderer } from '@renderer-shared/shards/keyboard-shortcut'
 import {
   LeagueClientRenderer,
   LeagueClientRendererConfig
@@ -32,6 +33,7 @@ manager.use(AutoSelectRenderer)
 manager.use(ChampionDataRenderer)
 manager.use(ExtraAssetsRenderer)
 manager.use(FeatureGatingRenderer)
+manager.use(KeyboardShortcutsRenderer)
 manager.use(LeagueClientRenderer, {
   subscribeState: {
     gameData: true,
