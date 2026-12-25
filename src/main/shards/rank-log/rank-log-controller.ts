@@ -23,6 +23,14 @@ import {
   type RankLogOwner
 } from './context'
 import type { RankLogEntryLoader } from './entry-loader'
+import {
+  EMPTY_RANK,
+  type RankFields,
+  createEntry,
+  rankFieldsOf,
+  readPendingGames
+} from './entry-values'
+import { RankLogLpNotificationController } from './lp-notification-controller'
 
 /** A ranked game this client was seen playing, waiting for its rank change. */
 interface TrackedGame {
@@ -32,83 +40,7 @@ interface TrackedGame {
   endedAt: number | null
 }
 
-type RankFields = Pick<
-  RankLogEntry,
-  | 'observedAt'
-  | 'lpDelta'
-  | 'tier'
-  | 'division'
-  | 'leaguePoints'
-  | 'absoluteLp'
-  | 'provisional'
-  | 'wins'
-  | 'losses'
->
-
-const EMPTY_RANK: RankFields = {
-  observedAt: null,
-  lpDelta: null,
-  tier: null,
-  division: null,
-  leaguePoints: null,
-  absoluteLp: null,
-  provisional: null,
-  wins: null,
-  losses: null
-}
-
-/** null is a legacy or unwatched reading. An invalid list cannot prove an attribution. */
-function readPendingGames(raw: string | null) {
-  if (raw === null) return null
-  try {
-    const rows: unknown = JSON.parse(raw)
-    if (
-      Array.isArray(rows) &&
-      rows.every(
-        (row) =>
-          Number.isSafeInteger(row?.gameId) &&
-          row.gameId > 0 &&
-          Number.isSafeInteger(row?.endedAt) &&
-          row.endedAt > 0
-      )
-    ) {
-      return rows as Array<{ gameId: number; endedAt: number }>
-    }
-  } catch {
-    /* Preserve a damaged reading in the LP curve without guessing its match. */
-  }
-  return []
-}
-
 const PLAYING_PHASES: ReadonlySet<string> = new Set(['GameStart', 'InProgress', 'Reconnect'])
-
-function createEntry(
-  owner: RankLogOwner,
-  values: Pick<RankLogEntry, 'kind' | 'queueType' | 'occurredAt'> & Partial<RankLogEntry>
-) {
-  return Object.assign(
-    new RankLogEntry(),
-    {
-      puuid: owner.puuid,
-      sgpServerId: owner.sgpServerId,
-      gameId: null,
-      pendingGames: null,
-      gameCreation: null,
-      gameDuration: null,
-      championId: null,
-      position: null,
-      win: null,
-      remake: null,
-      kills: null,
-      deaths: null,
-      assists: null,
-      cs: null,
-      games: null,
-      ...EMPTY_RANK
-    },
-    values
-  )
-}
 
 function rankOf(snapshot: RankSnapshot, observedAt: number, lpDelta: number | null): RankFields {
   return {
@@ -121,20 +53,6 @@ function rankOf(snapshot: RankSnapshot, observedAt: number, lpDelta: number | nu
     provisional: snapshot.provisional,
     wins: snapshot.wins,
     losses: snapshot.losses
-  }
-}
-
-function rankFieldsOf(entry: RankLogEntry): RankFields {
-  return {
-    observedAt: entry.observedAt,
-    lpDelta: entry.lpDelta,
-    tier: entry.tier,
-    division: entry.division,
-    leaguePoints: entry.leaguePoints,
-    absoluteLp: entry.absoluteLp,
-    provisional: entry.provisional,
-    wins: entry.wins,
-    losses: entry.losses
   }
 }
 
@@ -163,6 +81,8 @@ const describeError = (error: unknown) => (error instanceof Error ? error.messag
  * 一次胜点变化认领对局的顺序：先认本机亲眼看着打完的那一局（打完还没认领的不止一局时不认）；
  * 没有的话（程序当时没开），再到战绩里找「上一次读数之后结束、胜负相同」的唯一一局；
  * 都认不出来就先记成未识别，以后读到战绩再补。认不准时宁可留空，不往错的对局上记。
+ * 客户端自己的胜点变动通知只当证据（见 lp-notification-controller.ts）：读数和战绩都认不出是哪一局时，
+ * 通知与读数完全相等的那一局才认领；读数已有主时只核对、写日志，数值始终以读数为准。
  */
 export class RankLogController {
   private _trackedGames: TrackedGame[] = []
@@ -172,7 +92,7 @@ export class RankLogController {
   private _isObserveQueued = false
   private readonly _timers = new Set<NodeJS.Timeout>()
   private readonly _disposers: Array<() => void> = []
-  private _loggedNotificationShapes = 0
+  private readonly _lpNotifications: RankLogLpNotificationController
 
   constructor(
     private readonly _context: RankLogMainContext,
@@ -182,7 +102,9 @@ export class RankLogController {
       'loadSnapshots' | 'canLoadHistory' | 'loadHistory'
     >,
     private readonly _now: () => number = Date.now
-  ) {}
+  ) {
+    this._lpNotifications = new RankLogLpNotificationController(_context, _entryLoader, _now)
+  }
 
   watch() {
     const { leagueClient, mobxUtils, settings, sgp } = this._context
@@ -197,6 +119,10 @@ export class RankLogController {
             this._ownerKey = ownerKey
             this._trackedGames = []
             this._clearTimers()
+          }
+          // 通知按账号分开保留，换号不丢（切回来时还能用）；关掉记录就全部丢掉。
+          if (!enabled) {
+            this._lpNotifications.clear()
           }
           if (ownerKey && enabled) {
             this._syncInBackground()
@@ -227,7 +153,7 @@ export class RankLogController {
         void this.observe()
       }),
       leagueClient.events.on('/lol-ranked/v1/current-lp-change-notification', (event) => {
-        this._logNotificationShape(event?.data)
+        this._onLpNotification(event?.data)
       })
     )
   }
@@ -236,7 +162,50 @@ export class RankLogController {
     this._generation++
     this._clearTimers()
     this._trackedGames = []
+    this._lpNotifications.clear()
     this._disposers.splice(0).forEach((dispose) => dispose())
+  }
+
+  /**
+   * The client's own notification about a game that just ended. It is kept as evidence and
+   * applied in the queue like every other step; whatever it contains, the readings go on.
+   */
+  private _onLpNotification(data: unknown) {
+    try {
+      const owner = this._readOwner()
+      if (!owner || !this._context.settings.enabled || !this._context.state.available) return
+      if (!this._lpNotifications.receive(owner, data)) return
+
+      const generation = this._generation
+      void this._enqueue(async () => {
+        if (!this._isCurrentOwner(owner, generation)) return
+        if (await this._applyLpNotifications(owner)) this._context.state.bumpRevision()
+      }).catch(() => undefined)
+    } catch (error) {
+      this._context.logger.warn(`LP change notification was not read: ${describeError(error)}`)
+    }
+  }
+
+  /**
+   * Lets the notifications settle what the readings left open and logs how the two compare.
+   * Never fails the step it runs in: the readings stay as they were recorded.
+   * @returns whether a reading was moved onto its game
+   */
+  private async _applyLpNotifications(owner: RankLogOwner) {
+    const generation = this._generation
+    try {
+      const settled = await this._lpNotifications.apply(
+        owner,
+        (gameId, queueType) =>
+          this._trackedGames.some((game) => game.gameId === gameId && game.queueType === queueType),
+        () => this._isCurrentOwner(owner, generation)
+      )
+      settled.forEach((gameId) => this._untrack(gameId))
+      return settled.length > 0
+    } catch (error) {
+      this._context.logger.warn(`LP change notification was not applied: ${describeError(error)}`)
+      return false
+    }
   }
 
   /** Follows the client through a game so the rank change after it can be tied to that game. */
@@ -525,6 +494,9 @@ export class RankLogController {
     // more endings outstanding, the second increment is still ambiguous.
     if (candidates.length) this._untrack(candidates[0].gameId)
     await this._resolveUnidentifiedGames(owner)
+    if (!this._isCurrentOwner(owner, generation)) return
+    // [lolps] 读数和战绩都认不出是哪一局时，再看客户端自己的胜点通知。
+    await this._applyLpNotifications(owner)
   }
 
   /**
@@ -613,6 +585,8 @@ export class RankLogController {
     }
     if (!this._isCurrentOwner(owner, generation)) return false
     isChanged = (await this._resolveUnidentifiedGames(owner)) || isChanged
+    if (!this._isCurrentOwner(owner, generation)) return false
+    isChanged = (await this._applyLpNotifications(owner)) || isChanged
 
     if (!this._isCurrentOwner(owner, generation)) return false
     state.setLastSyncedAt(this._now())
@@ -798,18 +772,5 @@ export class RankLogController {
   private _clearTimers() {
     this._timers.forEach((timer) => clearTimeout(timer))
     this._timers.clear()
-  }
-
-  /** 胜点变动通知的结构没有文档；只记字段名和类型，供以后核对，不记数值。 */
-  private _logNotificationShape(data: unknown) {
-    if (!data || typeof data !== 'object' || this._loggedNotificationShapes >= 3) {
-      return
-    }
-
-    this._loggedNotificationShapes++
-    const shape = Object.entries(data)
-      .map(([key, value]) => `${key}:${value === null ? 'null' : typeof value}`)
-      .join(', ')
-    this._context.logger.info(`LP change notification fields: ${shape}`)
   }
 }

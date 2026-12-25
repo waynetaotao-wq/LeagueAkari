@@ -13,6 +13,7 @@ import {
 import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { MatchRatingRenderer } from '@renderer-shared/shards/match-rating'
 import { PiniaMobxUtilsRenderer } from '@renderer-shared/shards/pinia-mobx-utils'
+import { RankLogRenderer } from '@renderer-shared/shards/rank-log'
 import { SettingUtilsRenderer } from '@renderer-shared/shards/setting-utils'
 import { SetupInAppScopeRenderer } from '@renderer-shared/shards/setup-in-app-scope'
 import { SgpRenderer } from '@renderer-shared/shards/sgp'
@@ -43,6 +44,8 @@ manager.use(LeagueClientRenderer, {
 manager.use(LoggerRenderer)
 manager.use(MatchRatingRenderer)
 manager.use(PiniaMobxUtilsRenderer)
+// [lolps] 胜点一行读上分日志，并跟着它的变化实时更新
+manager.use(RankLogRenderer)
 manager.use(SettingUtilsRenderer)
 manager.use(SetupInAppScopeRenderer)
 manager.use(SgpRenderer)

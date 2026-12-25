@@ -12,6 +12,12 @@ export interface ReviewCoachNames {
   queue(id: number): string
 }
 
+/**
+ * 'full' is what the app sends to an AI service. 'short' is a smaller copy for chat apps that
+ * take less text at once; what it leaves out is listed in coach-context.ts.
+ */
+export type ReviewCoachVariant = 'full' | 'short'
+
 export const POSITION: Record<ReviewPosition, string> = {
   TOP: '上单',
   JUNGLE: '打野',

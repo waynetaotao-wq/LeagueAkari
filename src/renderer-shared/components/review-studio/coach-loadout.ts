@@ -315,8 +315,15 @@ export function ownRuneLines(
   return lines
 }
 
-/** Every rune of the client, tree by tree, with the reviewed player's picks marked. */
-export function runeCatalogueLines(input: ReviewLoadoutInput): string[] {
+/**
+ * Every rune of the client, tree by tree, with the reviewed player's picks marked.
+ * `texts: false` lists the names only (the shortened copy): which runes exist and where they
+ * sit stays known, what each one does is left to the reader.
+ */
+export function runeCatalogueLines(
+  input: ReviewLoadoutInput,
+  options: { texts: boolean } = { texts: true }
+): string[] {
   const { match, report, names, catalogue } = input
   if (!catalogue?.runeTrees.length) return []
   const trees = catalogue.runeTrees
@@ -327,7 +334,7 @@ export function runeCatalogueLines(input: ReviewLoadoutInput): string[] {
   const mark = (id: number) => (taken.has(id) ? ' ✔' : '')
   // 每一颗都给全文：只有一句话的概述没有数值，没法和本人带的那颗比。
   const text = (id: number) => {
-    const rune = catalogue.rune(id)
+    const rune = options.texts ? catalogue.rune(id) : null
     return `${names.perk(id)}${mark(id)}${rune?.long ? `——${rune.long}` : ''}`
   }
 
@@ -363,7 +370,7 @@ export function runeCatalogueLines(input: ReviewLoadoutInput): string[] {
           (ids, index) =>
             `第 ${index + 1} 行 ${ids
               .map((id) => {
-                const short = catalogue.rune(id)?.short
+                const short = options.texts ? catalogue.rune(id)?.short : null
                 return `${names.perk(id)}${ownShards[index] === id ? ' ✔' : ''}${
                   short && short !== names.perk(id) ? `（${short}）` : ''
                 }`

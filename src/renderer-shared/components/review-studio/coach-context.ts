@@ -11,6 +11,7 @@ import {
   POSITION,
   ROLE_TAG,
   type ReviewCoachNames,
+  type ReviewCoachVariant,
   clock,
   decimal,
   percent,
@@ -63,7 +64,7 @@ import type {
 // 资料里不出现任何玩家的名字或账号标识，只用英雄和位置指代。
 // 资料固定用中文书写：它是给模型读的，不是界面文字；回答用什么语言由提示词决定。
 
-export type { ReviewCoachNames } from './coach-format'
+export type { ReviewCoachNames, ReviewCoachVariant } from './coach-format'
 
 /** The player's rank and recent form, taken from the rank log. Every part is optional. */
 export interface ReviewCoachForm {
@@ -94,10 +95,23 @@ export interface ReviewCoachContextInput {
   statistics?: ReviewLoadoutStatistics | null
   /** How the same player set this champion up in other games kept on this device. */
   history?: ReviewLoadoutHistory | null
+  /** 'short' builds the smaller copy for chat apps that take less text at once. */
+  variant?: ReviewCoachVariant
 }
 
 /** 逐项展开写的「最突出项目」最多这么多条，其余只列数值。 */
 export const REVIEW_COACH_MAX_EXTREME_ROWS = 12
+
+/**
+ * 精简版整节不附的分区，按标题的开头认。两张逐分钟表是资料里最长的部分：预览用的那局演示对局
+ * （17,706 字）里它们占 6,062 字；手册 §3.24 记的 28 局真实对局（中位数约 38,300 字）里约 8,000 字，
+ * 全场击杀约 3,000 字。它们记的事在别的分区里还有更粗的一份：每 5 分钟的检查点、本人参与的
+ * 击杀和阵亡、交战。精简版另外把「符文一览」缩成只列名字（真实对局里这一节约 5,800 字，
+ * 大半是说明原文）。提示词里指向这几部分的话由 coach-prompt.ts 的 VARIANT_RULES 换掉。
+ */
+export const REVIEW_COACH_SHORT_OMITTED_SECTIONS = ['全场击杀', '逐分钟数据', '逐分钟位置'] as const
+/** 精简版开头的说明：告诉读的人哪些是没给，而不是没发生。 */
+export const REVIEW_COACH_SHORT_NOTE_TITLE = '精简版说明'
 
 export interface ReviewCoachContext {
   text: string
@@ -452,9 +466,12 @@ export function buildReviewCoachContext(input: ReviewCoachContextInput): ReviewC
         catalogue
       )
     : input.names
+  const short = input.variant === 'short'
   const sections: Array<{ title: string; lines: string[] }> = []
   /** `empty` is written when nothing is listed, so "none happened" is never mistaken for "not told". */
   const add = (title: string, lines: Array<string | null | false | undefined>, empty?: string) => {
+    if (short && REVIEW_COACH_SHORT_OMITTED_SECTIONS.some((start) => title.startsWith(start)))
+      return
     const kept = lines.filter((line): line is string => !!line)
     if (kept.length) sections.push({ title, lines: kept })
     else if (empty) sections.push({ title, lines: [empty] })
@@ -527,6 +544,15 @@ export function buildReviewCoachContext(input: ReviewCoachContextInput): ReviewC
     ])
     return finish(sections)
   }
+  // 精简版开头先说清缺了哪几部分：是没有附上，不是没有发生。
+  if (short)
+    sections.unshift({
+      title: REVIEW_COACH_SHORT_NOTE_TITLE,
+      lines: [
+        '这是精简版资料。为了缩短篇幅，完整资料里的这几部分没有附上：「逐分钟数据」（每分钟一行的经济、补刀、血量和伤害）、「逐分钟位置」（每分钟十个人各自所在的区域）、「全场击杀」（十个人的每一次击杀；本人参与的击杀和阵亡照常列出）。「符文一览」只列名字，不附每颗符文的说明原文。',
+        '这些是没有给你，不是没有发生。要靠它们才能判断的事（比如某次阵亡前一两分钟人在哪、身上有多少金币没花、哪一分钟补刀停了），照实说这份精简资料里看不出来，不要猜。'
+      ]
+    })
   const loadout = { match, report, names, catalogue }
 
   // ── 最终数据 ───────────────────────────────────────────────────────────
@@ -881,7 +907,10 @@ export function buildReviewCoachContext(input: ReviewCoachContextInput): ReviewC
         shopAfter(detail.timestamp) ||
         detail.timestamp + REVIEW_SHOP_AFTER_DEATH_MS > meta.gameDuration * 1000
           ? ''
-          : '这次阵亡之后没有紧接着买下东西的记录（当时身上有多少钱，见「逐分钟数据」）。',
+          : // 精简版没有逐分钟的表，不指过去。
+            `这次阵亡之后没有紧接着买下东西的记录${
+              short ? '' : '（当时身上有多少钱，见「逐分钟数据」）'
+            }。`,
         after.length ? `此后 90 秒内敌方拿下：${after.join('、')}。` : ''
       ]
         .filter(Boolean)
@@ -1325,14 +1354,20 @@ export function buildReviewCoachContext(input: ReviewCoachContextInput): ReviewC
 
   // ── 符文说明书 ─────────────────────────────────────────────────────────
   add(
-    '符文一览（现在的客户端里的全部符文，按系和行排列；说要换哪颗符文时，只从这里面选）',
-    runeCatalogueLines(loadout)
+    short
+      ? '符文一览（现在的客户端里的全部符文，按系和行排列；精简版只列名字，不附说明原文；说要换哪颗符文时，只从这里面选）'
+      : '符文一览（现在的客户端里的全部符文，按系和行排列；说要换哪颗符文时，只从这里面选）',
+    runeCatalogueLines(loadout, { texts: !short })
   )
 
   // ── 数据局限 ───────────────────────────────────────────────────────────
   add('这份资料不包含的东西', [
-    '位置只有每分钟一次的快照（见「逐分钟位置」），加上击杀、资源这些事件自带的坐标；看不到分钟之内的走位。',
-    '没有技能是否命中、技能和召唤师技能当时在不在冷却、每次使用的时刻（只有整局的施放次数）、蓝量和能量；血量只有每分钟快照那一刻的数；没有视野范围、兵线位置与状态。',
+    short
+      ? '位置只有击杀、阵亡、资源这些事件自带的坐标（每分钟一次的位置快照在精简版里没有附上）；看不到两次事件之间的走位。'
+      : '位置只有每分钟一次的快照（见「逐分钟位置」），加上击杀、资源这些事件自带的坐标；看不到分钟之内的走位。',
+    `没有技能是否命中、技能和召唤师技能当时在不在冷却、每次使用的时刻（只有整局的施放次数）、蓝量和能量；${
+      short ? '每分钟快照里的血量在精简版里没有附上' : '血量只有每分钟快照那一刻的数'
+    }；没有视野范围、兵线位置与状态。`,
     '符文只有整局的结算数字，没有每次触发的时间；除了击杀记录里的伤害清单，没有逐次交手的伤害明细。',
     '没有语音和聊天，信号只有次数，也看不到队友和对手的意图。',
     '技能急速、固定护甲穿透这类属性时间线没有记录；装备的主动效果用没用、什么时候用的也没有。',

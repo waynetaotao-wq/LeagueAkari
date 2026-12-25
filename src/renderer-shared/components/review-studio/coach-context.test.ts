@@ -5,11 +5,15 @@ import { buildReviewBaseline } from './baseline'
 import { buildReviewCoachCatalogue } from './coach-catalogue'
 import {
   REVIEW_COACH_MAX_EXTREME_ROWS,
+  REVIEW_COACH_SHORT_NOTE_TITLE,
+  REVIEW_COACH_SHORT_OMITTED_SECTIONS,
   REVIEW_DIGEST_METRIC_LABELS,
   type ReviewCoachContextInput,
+  type ReviewCoachVariant,
   buildReviewCoachContext,
   formatReviewMetric
 } from './coach-context'
+import { buildReviewCoachCopyText, buildReviewCoachRequest } from './coach-prompt'
 import type { ReviewLoadoutHistory, ReviewLoadoutStatistics } from './coach-statistics'
 import { REVIEW_DIGEST_METRIC_KEYS } from './match-digest'
 import type { ReviewItemKindResolver } from './match-report'
@@ -2001,6 +2005,169 @@ describe('buildReviewCoachContext: what a careful reader could get wrong', () =>
     expect(
       buildLoadout({ catalogue: null }).sections.some((title) => title.startsWith('英雄技能'))
     ).toBe(false)
+  })
+})
+
+// ── 复制给 AI：完整版和精简版 ─────────────────────────────────────────────
+
+describe('buildReviewCoachContext: the shortened copy', () => {
+  const full = buildLoadout({ statistics })
+  const short = buildLoadout({ statistics, variant: 'short' })
+  const start = (title: string) => title.split('（')[0]
+  const isOmitted = (title: string) =>
+    REVIEW_COACH_SHORT_OMITTED_SECTIONS.some((omitted) => title.startsWith(omitted))
+
+  it('leaves out the per-minute tables and the list of all kills, and nothing else', () => {
+    const kept = full.sections.filter((title) => !isOmitted(title))
+
+    expect(full.sections.filter(isOmitted).map(start)).toEqual([
+      '全场击杀',
+      '逐分钟数据',
+      '逐分钟位置'
+    ])
+    expect(short.sections.map(start)).toEqual([REVIEW_COACH_SHORT_NOTE_TITLE, ...kept.map(start)])
+  })
+
+  it('opens by saying what was left out, as not given rather than as not having happened', () => {
+    const note = sectionOf(short.text, REVIEW_COACH_SHORT_NOTE_TITLE)
+
+    expect(short.text.startsWith(`## ${REVIEW_COACH_SHORT_NOTE_TITLE}\n`)).toBe(true)
+    for (const omitted of REVIEW_COACH_SHORT_OMITTED_SECTIONS)
+      expect(note).toContain(`「${omitted}」`)
+    expect(note).toContain('「符文一览」只列名字，不附每颗符文的说明原文')
+    expect(note).toContain('这些是没有给你，不是没有发生')
+    expect(note).toContain('照实说这份精简资料里看不出来，不要猜')
+    // The full document has no such note.
+    expect(full.sections).not.toContain(REVIEW_COACH_SHORT_NOTE_TITLE)
+  })
+
+  it('lists the runes by name only, with the rules and the marks of what was taken', () => {
+    const lines = sectionOf(short.text, '符文一览').split('\n')
+
+    expect(lines[0]).toContain('精简版只列名字，不附说明原文；说要换哪颗符文时，只从这里面选')
+    expect(lines[1]).toContain('带法的规则：主系选一个基石')
+    expect(lines).toContain('基石：死亡电刑 ✔')
+    expect(lines).toContain('基石：灵魂收割')
+    expect(lines).toContain('第 1 行：凌虐｜即刻冲击 ✔')
+    expect(lines.at(-1)).toBe(
+      '属性碎片：第 1 行 适性之力 ✔｜攻速｜技能疾速；第 2 行 适性之力｜移动速度 ✔｜生命系数；第 3 行 生命值｜韧性和减速抗性｜生命系数 ✔。'
+    )
+    // The full document gives every rune its text.
+    expect(sectionOf(full.text, '符文一览')).toContain('基石：死亡电刑 ✔——3秒内命中三次')
+    // The six runes the player took keep theirs in both.
+    expect(sectionOf(short.text, '本人的符文')).toBe(sectionOf(full.text, '本人的符文'))
+    expect(sectionOf(short.text, '本人的符文')).toContain('死亡电刑：3秒内命中三次')
+  })
+
+  it('is word for word the full document everywhere else', () => {
+    const reworded = ['符文一览', '这份资料不包含的东西']
+    const same = short.sections
+      .map(start)
+      .filter((title) => title !== REVIEW_COACH_SHORT_NOTE_TITLE && !reworded.includes(title))
+
+    expect(same.length).toBeGreaterThan(20)
+    for (const title of same) expect(sectionOf(short.text, title)).toBe(sectionOf(full.text, title))
+  })
+
+  it('never sends the reader to a part it does not carry', () => {
+    // A death with no purchase after it points at the per-minute table in the full document.
+    const match = richGame({ prepare: withLoadout })
+    match.report!.build.visits = match.report!.build.visits.filter((visit) => !visit.afterDeath)
+    const input = { match, names: namedRunes, catalogue, statistics }
+    const whole = build(input)
+    const cut = build({ ...input, variant: 'short' })
+
+    expect(sectionOf(whole.text, '阵亡')).toContain('见「逐分钟数据」')
+    expect(sectionOf(cut.text, '阵亡')).toContain('这次阵亡之后没有紧接着买下东西的记录。')
+
+    const afterNote = cut.text.slice(cut.text.indexOf('\n\n## '))
+    for (const omitted of REVIEW_COACH_SHORT_OMITTED_SECTIONS)
+      expect(afterNote).not.toContain(`「${omitted}」`)
+    // What is said about positions and health no longer speaks of snapshots that are not there.
+    const limits = sectionOf(cut.text, '这份资料不包含的东西')
+    expect(limits).toContain('每分钟一次的位置快照在精简版里没有附上')
+    expect(limits).toContain('每分钟快照里的血量在精简版里没有附上')
+    expect(sectionOf(whole.text, '这份资料不包含的东西')).toContain('见「逐分钟位置」')
+  })
+
+  it('is clearly smaller than the full document', () => {
+    expect(short.text.length).toBeLessThan(full.text.length * 0.75)
+  })
+
+  it('has nothing to shorten in a game without a full report', () => {
+    const match = { ...richGame(), report: null }
+
+    expect(build({ match, variant: 'short' }).text).toBe(build({ match }).text)
+  })
+})
+
+describe('the text 「复制给 AI」 puts on the clipboard', () => {
+  /** Built the way the app builds it: the document, then the request, then one text. */
+  const copyText = (
+    variant: ReviewCoachVariant,
+    overrides: Partial<ReviewCoachContextInput> = {}
+  ) =>
+    buildReviewCoachCopyText(
+      buildReviewCoachRequest({
+        document: buildLoadout({ statistics, variant, ...overrides }).text,
+        focus: '中期为什么崩了',
+        language: 'zh-CN',
+        self: true,
+        variant
+      })
+    )
+
+  it.each(['full', 'short'] as const)(
+    'holds no player name and no account id in the %s copy',
+    (variant) => {
+      // The invented players are Player1 … Player10 #TEST, with the ids player-1 … player-10,
+      // on the server TEST.
+      const text = copyText(variant, {
+        form: {
+          rank: '黄金 II · 40 胜点',
+          recent: { games: 20, wins: 9 },
+          streak: { win: false, length: 3 },
+          lpDelta: -19,
+          sessionIndex: 4,
+          lossesBefore: 2
+        },
+        tips: ['三级前别和阿狸换血']
+      })
+
+      expect(text).toContain('<对局资料>')
+      expect(text).toContain('本人：劫，中单，蓝色方。对位：阿狸。')
+      expect(text).not.toMatch(/Player\d|player-\d|TEST/)
+    }
+  )
+
+  it.each(['full', 'short'] as const)(
+    'carries the ranked statistics in the %s copy when they were loaded',
+    (variant) => {
+      const text = copyText(variant)
+
+      expect(text).toContain('## 排位参考统计（来自 OP.GG')
+      expect(text).not.toContain('这一次没有取到排位参考统计')
+    }
+  )
+
+  it('says itself that the ranked statistics are missing when they could not be had', () => {
+    const text = copyText('full', { statistics: null })
+
+    expect(text).toContain(
+      '这一次没有取到排位参考统计（来源连不上，或者它没有这个英雄这个位置的数据）。评价符文、召唤师技能和出装时不要引用使用率和胜率，也不要自己估一个。'
+    )
+    expect(text).not.toContain('来自 OP.GG')
+  })
+
+  it('gives the short copy instructions that name no part the document lacks', () => {
+    const text = copyText('short')
+    const afterNote = text.slice(text.indexOf(`## ${REVIEW_COACH_SHORT_NOTE_TITLE}`))
+    const note = afterNote.slice(0, afterNote.indexOf('\n\n## '))
+
+    // Outside the note that lists them, the left-out tables are not mentioned at all.
+    expect(text.replace(note, '')).not.toMatch(/逐分钟|全场击杀/)
+    // The full copy does speak of them, in the instructions and in the document.
+    expect(copyText('full')).toMatch(/「逐分钟数据」和「逐分钟位置」是每分钟一次的快照/)
   })
 })
 

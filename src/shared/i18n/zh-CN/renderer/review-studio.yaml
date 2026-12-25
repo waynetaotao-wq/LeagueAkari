@@ -730,6 +730,27 @@ reviewStudio:
     unknownTime: 发给教练的资料里没有这个时刻：可能是它估的，也可能是记错了
     detail: '服务返回：{{message}}'
     redirect: 这个地址会跳转到别的地址。请填写服务的接口地址，而不是它的网站地址。
+    copy:
+      hint: 把这一局的完整数据交给 AI，由它写一份复盘。没有 API 密钥也能用。
+      title: 把这一局复制给 AI
+      how: 不用 API 密钥。点「复制给 AI」，到 Claude、豆包、ChatGPT 这类聊天应用的对话框里粘贴并发送，就能得到这一局的复盘。
+      full: '复制给 AI（{{chars}} 字）'
+      short: '精简版（{{chars}} 字）'
+      sent: '复制这次发送的内容（{{chars}} 字）'
+      shortHint: 精简版不带逐分钟的两张表、全场击杀和符文的说明原文。粘贴后提示内容太长，就用它。
+      also: 也可以复制到聊天应用里问：
+      alsoSent: 想让别的 AI 也看一遍？复制的是这次对话开头发给教练的原文：
+      loading: 排位参考和英雄技能说明还在读取，现在复制不会带上还没读到的部分。
+      done:
+        full: '已复制完整版，共 {{chars}} 字。到聊天应用的对话框里粘贴，然后发送。'
+        short: '已复制精简版，共 {{chars}} 字。到聊天应用的对话框里粘贴，然后发送。'
+        sent: '已复制这次对话开头发送的内容，共 {{chars}} 字。到聊天应用的对话框里粘贴，然后发送。'
+      copiedWhileLoading: 复制时排位参考或英雄技能说明还没读完，这一份里没有它们。等几秒再复制一次就带上了。
+      copiedWithoutStatistics: 这次没取到 OP.GG 的排位参考，复制的内容里没有这一部分，其余照常。
+      failed: 复制失败：系统没有让程序写入剪贴板。可以再点一次；还不行，就点一下下面的文本框，按 Ctrl+A 全选，再按 Ctrl+C 复制。
+      manual: 要复制的全部内容
+      connect: 有 API 密钥的话，可以在右上角的「接口设置」里接入自己的 AI 服务：回答直接显示在这里，可以接着追问，回答里的时间还能点。
+      documentLive: 这是现在点「复制给 AI」会复制的对局资料（完整版）。复制时前面还有一段给 AI 的固定说明。
     quick:
       laning: 对线期怎么打更好？
       deaths: 每次阵亡分别错在哪？
@@ -812,3 +833,104 @@ reviewStudio:
         key: 密钥
         model: 模型名
         baseUrl: 接口地址
+# [lolps] 赛后小结弹窗（src/renderer/src-post-game-window）
+postGame:
+  title: 赛后小结
+  close: 关闭
+  weights:
+    fitted: '权重：基于 {{source}} {{games}} 场拟合'
+    you: 你
+    outdated: 权重：内置（校准需更新）
+    builtIn: 权重：内置
+  status:
+    idle: 对局结算后自动显示本局评分
+    loading: '正在获取本局数据…（{{attempt}}/{{max}}）'
+    notStored: 本局战绩暂未入库，稍后可在战绩页查看
+    failed: 本局战绩获取失败，稍后可在战绩页查看
+    unsupportedMode: 这个模式暂时没有小结
+    notInGame: 这一局的数据里没有找到你，没有可显示的小结
+    unreadable: 这一局的数据读不出来，没有可显示的小结
+  result:
+    win: 胜
+    loss: 负
+    remake: 重开
+  place: '第{{rank}}名'
+  bot: '{{champion}}（电脑）'
+  stats:
+    duration: 时长
+    rating: 评分
+    kda: KDA
+  team:
+    mine: 我方
+    enemy: 敌方
+    win: 胜利
+    loss: 失败
+    remake: 重开
+    title: '{{side}} · {{result}}'
+    rating: 评分
+  position:
+    TOP: 上路
+    JUNGLE: 打野
+    MIDDLE: 中路
+    BOTTOM: 下路
+    UTILITY: 辅助
+  queue:
+    q400: 匹配
+    q420: 单双排
+    q430: 匹配
+    q440: 灵活组排
+    q450: 极地大乱斗
+    q490: 快速匹配
+    q1700: 斗魂竞技场
+  tags:
+    carry: Carry 局
+    lying: 躺赢局
+    stomp: 碾压局
+    effort: 尽力局
+    blame: 甩锅局
+    afk: 挂机局
+  modes:
+    sr: 召唤师峡谷
+    aram: 极地大乱斗
+    mayhem: 海克斯大乱斗
+    other: 其它模式
+  footnote:
+    unrated: 本局为提前投降或重开，不计评分
+    sgp: '{{mode}}口径 · 完整数据'
+    provisional: '{{mode}}口径 · 暂评，完整数据到了会更新'
+    lcu: '{{mode}}口径 · 客户端数据有限，可能与战绩页评分不同'
+  lp:
+    pending: 胜点结算中…
+    delta: '{{delta}} 胜点'
+    rank: '{{tier}} {{division}} · {{lp}} 胜点'
+    apexRank: '{{tier}} · {{lp}} 胜点'
+    provisional: 定位赛中
+    promoted: 晋级
+    demoted: 降级
+    today: '今天 {{net}}'
+    winStreak: '{{count}} 连胜'
+    lossStreak: '{{count}} 连败'
+  baseline:
+    more: '{{metric}}比你平时多 {{amount}}'
+    less: '{{metric}}比你平时少 {{amount}}'
+    higher: '{{metric}}比你平时高 {{amount}}'
+    lower: '{{metric}}比你平时低 {{amount}}'
+    later: '{{metric}}比你平时晚 {{amount}}'
+    earlier: '{{metric}}比你平时早 {{amount}}'
+    clearlyMore: '{{metric}}比你平时明显多 {{amount}}'
+    clearlyLess: '{{metric}}比你平时明显少 {{amount}}'
+    clearlyHigher: '{{metric}}比你平时明显高 {{amount}}'
+    clearlyLower: '{{metric}}比你平时明显低 {{amount}}'
+    clearlyLater: '{{metric}}比你平时明显晚 {{amount}}'
+    clearlyEarlier: '{{metric}}比你平时明显早 {{amount}}'
+    points: '{{value}} 个百分点'
+    scope:
+      matchup: '同对位 {{games}} 局'
+      champion: '同英雄 {{games}} 局'
+  review:
+    title: 本局关键复盘
+    open: 在主窗口查看
+    loading: 正在分析本局时间线…
+    noMoments: 未识别到符合条件的片段，可查看地图和经济走势。
+    fallback: 打开复盘台查看地图与经济走势。
+    retry: 重试

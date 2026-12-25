@@ -741,6 +741,27 @@ reviewStudio:
     unknownTime: 'This moment is not in the data sent to the coach: it may be an estimate or a mistake'
     detail: 'The service said: {{message}}'
     redirect: "This address redirects elsewhere. Enter the service's API address, not its website."
+    copy:
+      hint: Hands the complete data of this game to an AI and asks it for a review. Works without an API key.
+      title: Copy this game for an AI
+      how: 'No API key needed. Click "Copy for AI", paste into the chat box of a chat app such as Claude, Doubao or ChatGPT, and send. The reply is a review of this game.'
+      full: 'Copy for AI ({{chars}} characters)'
+      short: 'Short version ({{chars}} characters)'
+      sent: 'Copy what this conversation sent ({{chars}} characters)'
+      shortHint: The short version leaves out the two per-minute tables, the list of all kills and the rune descriptions. Use it when the chat app says the text is too long.
+      also: 'Or copy it into a chat app:'
+      alsoSent: 'Want another AI to look at it too? This copies the text the coach was sent when this conversation started:'
+      loading: Ranked statistics and champion abilities are still loading. A copy made now leaves out what has not arrived.
+      done:
+        full: 'Copied the full version, {{chars}} characters. Paste it into the chat box of your chat app and send.'
+        short: 'Copied the short version, {{chars}} characters. Paste it into the chat box of your chat app and send.'
+        sent: 'Copied what this conversation sent at its start, {{chars}} characters. Paste it into the chat box of your chat app and send.'
+      copiedWhileLoading: Ranked statistics or champion abilities were still loading, so this copy lacks them. Copy again in a few seconds to include them.
+      copiedWithoutStatistics: The OP.GG ranked reference could not be loaded this time, so the copy has no such part. Everything else is there.
+      failed: 'Copying failed: the system did not let the app write to the clipboard. Try once more. If it still fails, click the text box below, press Ctrl+A to select everything, then Ctrl+C.'
+      manual: The whole text to copy
+      connect: 'With an API key you can connect your own AI service under "Connection" at the top right: answers appear here, you can ask follow-ups, and the times in an answer are clickable.'
+      documentLive: 'This is the game data "Copy for AI" would copy now (full version). The copy starts with a fixed set of instructions for the AI.'
     quick:
       laning: How could I have played the laning phase better?
       deaths: What went wrong before each of my deaths?
@@ -823,3 +844,104 @@ reviewStudio:
         key: key
         model: model name
         baseUrl: address
+# [lolps] Post-game popup (src/renderer/src-post-game-window)
+postGame:
+  title: Post-game summary
+  close: Close
+  weights:
+    fitted: 'Weights: fitted on {{games}} games of {{source}}'
+    you: you
+    outdated: 'Weights: built-in (calibration needs an update)'
+    builtIn: 'Weights: built-in'
+  status:
+    idle: Your rating appears here when a game ends
+    loading: 'Loading this game… ({{attempt}}/{{max}})'
+    notStored: This game is not in match history yet. Check the match history page later.
+    failed: This game could not be loaded. Check the match history page later.
+    unsupportedMode: There is no summary for this mode yet
+    notInGame: You were not found in this game's data, so there is nothing to show
+    unreadable: This game's data could not be read, so there is nothing to show
+  result:
+    win: Win
+    loss: Loss
+    remake: Remake
+  place: '#{{rank}}'
+  bot: '{{champion}} (bot)'
+  stats:
+    duration: Time
+    rating: Rating
+    kda: KDA
+  team:
+    mine: Your team
+    enemy: Enemy
+    win: Victory
+    loss: Defeat
+    remake: Remake
+    title: '{{side}} · {{result}}'
+    rating: Rating
+  position:
+    TOP: Top
+    JUNGLE: Jungle
+    MIDDLE: Mid
+    BOTTOM: Bot
+    UTILITY: Support
+  queue:
+    q400: Normal
+    q420: Solo/Duo
+    q430: Normal
+    q440: Flex
+    q450: ARAM
+    q490: Quickplay
+    q1700: Arena
+  tags:
+    carry: Carry
+    lying: Carried
+    stomp: Stomp
+    effort: Hard-fought
+    blame: Dead weight
+    afk: AFK game
+  modes:
+    sr: Summoner's Rift
+    aram: ARAM
+    mayhem: ARAM Mayhem
+    other: Other modes
+  footnote:
+    unrated: 'Early surrender or remake: not rated'
+    sgp: '{{mode}} scale · full data'
+    provisional: '{{mode}} scale · provisional, full data pending'
+    lcu: '{{mode}} scale · client data only, rating may differ'
+  lp:
+    pending: Settling LP…
+    delta: '{{delta}} LP'
+    rank: '{{tier}} {{division}} · {{lp}} LP'
+    apexRank: '{{tier}} · {{lp}} LP'
+    provisional: In placements
+    promoted: Promoted
+    demoted: Demoted
+    today: 'Today {{net}}'
+    winStreak: '{{count}}W streak'
+    lossStreak: '{{count}}L streak'
+  baseline:
+    more: '{{metric}}: {{amount}} more than usual'
+    less: '{{metric}}: {{amount}} less than usual'
+    higher: '{{metric}}: {{amount}} above usual'
+    lower: '{{metric}}: {{amount}} below usual'
+    later: '{{metric}}: {{amount}} later than usual'
+    earlier: '{{metric}}: {{amount}} earlier than usual'
+    clearlyMore: '{{metric}}: {{amount}} more than usual, clearly'
+    clearlyLess: '{{metric}}: {{amount}} less than usual, clearly'
+    clearlyHigher: '{{metric}}: {{amount}} above usual, clearly'
+    clearlyLower: '{{metric}}: {{amount}} below usual, clearly'
+    clearlyLater: '{{metric}}: {{amount}} later than usual, clearly'
+    clearlyEarlier: '{{metric}}: {{amount}} earlier than usual, clearly'
+    points: '{{value}} pts'
+    scope:
+      matchup: 'same matchup, {{games}} games'
+      champion: 'same champion, {{games}} games'
+  review:
+    title: Key moments
+    open: Open in main window
+    loading: Reading this game's timeline…
+    noMoments: No stand-out moments found. See the map and the gold graph.
+    fallback: Open the review studio for the map and the gold graph.
+    retry: Retry

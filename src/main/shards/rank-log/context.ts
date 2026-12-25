@@ -27,6 +27,10 @@ export const RANK_LOG_HISTORY_RECENT_COUNT = 20
 /** 结束后一直没等到胜点变化的对局（多半是重开）在待认领名单里保留多久 */
 export const RANK_LOG_TRACKED_GAME_TTL_MS = 6 * 60 * 60_000
 
+/** 客户端的胜点变动通知当证据保留多久（只在内存里，按账号分开），以及最多留多少份 */
+export const RANK_LOG_LP_NOTIFICATION_TTL_MS = RANK_LOG_TRACKED_GAME_TTL_MS
+export const RANK_LOG_LP_NOTIFICATION_MAX = 40
+
 /** The account a log belongs to. */
 export interface RankLogOwner {
   puuid: string

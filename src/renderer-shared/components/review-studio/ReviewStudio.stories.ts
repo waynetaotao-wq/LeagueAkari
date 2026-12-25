@@ -989,7 +989,10 @@ export const RankLogEmpty: Story = { args: { initialGameId: undefined, initialTa
  * A key counts as entered, so the review can be started straight away.
  */
 export const Coach: Story = { args: { initialGameId: 70_000 } }
-/** No key has been entered yet: the coach view opens on the connection form. */
+/**
+ * No key has been entered yet: the coach view offers the copy for a chat app, and the connection
+ * form opens from 「接口设置」. The copy states themselves are in ReviewCoachPanel.stories.ts.
+ */
 export const CoachSetup: Story = { args: { initialGameId: 70_000 } }
 /** The stand-in service rejects the key, to show how a failure is reported. */
 export const CoachError: Story = { args: { initialGameId: 70_000 } }

@@ -23,12 +23,17 @@ import { type MaybeRefOrGetter, computed, shallowRef, toValue, watch } from 'vue
 
 import { selectReviewBaseline } from './baseline'
 import { buildReviewCoachCatalogue } from './coach-catalogue'
-import { type ReviewCoachNames, buildReviewCoachContext } from './coach-context'
+import {
+  type ReviewCoachContextInput,
+  type ReviewCoachNames,
+  type ReviewCoachVariant,
+  buildReviewCoachContext
+} from './coach-context'
 import { buildReviewCoachForm } from './coach-form'
 import {
   REVIEW_COACH_CONTINUE_MESSAGE,
-  buildReviewCoachFirstMessage,
-  buildReviewCoachSystemPrompt,
+  buildReviewCoachCopyText,
+  buildReviewCoachRequest,
   resolveReviewCoachLanguage
 } from './coach-prompt'
 import { ReviewCoachSessionController, type ReviewCoachTarget } from './coach-session'
@@ -320,10 +325,10 @@ export function useReviewCoach(options: {
     statisticsSource
   )
 
-  /** The document that would be sent now; null when this game has no full report to build from. */
-  const context = computed(() =>
+  /** What the document is built from; null when this game has no full report to build from. */
+  const contextInput = computed<ReviewCoachContextInput | null>(() =>
     model.value.report
-      ? buildReviewCoachContext({
+      ? {
           match: model.value,
           baseline: baseline.value,
           form: form.value,
@@ -332,9 +337,44 @@ export function useReviewCoach(options: {
           catalogue: catalogue.value,
           statistics: statistics.value,
           history: history.value
-        })
+        }
       : null
   )
+  /** The document that would be sent now. */
+  const context = computed(() =>
+    contextInput.value ? buildReviewCoachContext(contextInput.value) : null
+  )
+  /** The same game in fewer words, for a copy into a chat app that takes less text at once. */
+  const shortContext = computed(() =>
+    contextInput.value ? buildReviewCoachContext({ ...contextInput.value, variant: 'short' }) : null
+  )
+  /** What starts a review now: sent to the AI service, or copied for a chat app. */
+  function request(focus: string, variant: ReviewCoachVariant = 'full') {
+    const document = (variant === 'short' ? shortContext : context).value
+    return document
+      ? buildReviewCoachRequest({
+          document: document.text,
+          focus,
+          language: resolveReviewCoachLanguage(resources.runtime.locale),
+          self: self.value,
+          variant
+        })
+      : null
+  }
+
+  /**
+   * What the conversation about this game sent when it started, as one text for a chat app:
+   * its own instructions and its own first message, word for word — the document as it was
+   * then, and what the player wanted to know. Not what would be sent now.
+   * Null without a conversation, and for a kept one that does not hold its instructions.
+   */
+  const sentCopyText = computed(() => {
+    const { system, messages } = conversation.value
+    const first = messages[0]
+    return first?.role === 'user' && system.trim() && first.content.trim()
+      ? buildReviewCoachCopyText({ system, firstMessage: first.content })
+      : null
+  })
 
   // ── 接口是否填好 ───────────────────────────────────────────────────────
   const configured = computed(() => {
@@ -366,15 +406,18 @@ export function useReviewCoach(options: {
     configured,
     modelName,
     start(focus: string) {
-      if (!context.value) return Promise.resolve()
-      return sessions.start(target.value, {
-        system: buildReviewCoachSystemPrompt({
-          language: resolveReviewCoachLanguage(resources.runtime.locale),
-          self: self.value
-        }),
-        firstMessage: buildReviewCoachFirstMessage(context.value.text, focus)
-      })
+      const input = request(focus)
+      return input ? sessions.start(target.value, input) : Promise.resolve()
     },
+    /**
+     * The text 「复制给 AI」 puts on the clipboard: exactly what `start` would send, the
+     * instructions followed by the first message. Null when this game cannot be reviewed.
+     */
+    copyText(variant: ReviewCoachVariant, focus: string) {
+      const input = request(focus, variant)
+      return input ? buildReviewCoachCopyText(input) : null
+    },
+    sentCopyText,
     ask: (question: string) => sessions.ask(target.value, question),
     continueAnswer: () => sessions.ask(target.value, REVIEW_COACH_CONTINUE_MESSAGE),
     retry: () => sessions.retry(target.value),

@@ -11,6 +11,17 @@ function summary(source: 'sgp' | 'lcu', gameId = 42): LcuOrSgpGameSummary {
   } as LcuOrSgpGameSummary
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+/** Lets every already settled promise run its continuations. */
+const flush = () => new Promise((resolve) => setTimeout(resolve, 5))
+
 describe('post-game summary loading', () => {
   it('shows the LCU result immediately and upgrades the same game when SGP arrives', async () => {
     const lcu = summary('lcu')
@@ -64,25 +75,110 @@ describe('post-game summary loading', () => {
     expect(onAttempt).toHaveBeenCalledTimes(1)
   })
 
-  it('discards an in-flight result after cancellation and starts no fallback request', async () => {
+  it('discards both in-flight results after cancellation and asks nothing more', async () => {
     const controller = new AbortController()
-    let finish!: (value: LcuOrSgpGameSummary) => void
-    const pending = new Promise<LcuOrSgpGameSummary>((resolve) => {
-      finish = resolve
-    })
-    const getLcuSummary = vi.fn()
+    const sgp = deferred<LcuOrSgpGameSummary | null>()
+    const lcu = deferred<LcuOrSgpGameSummary | null>()
+    const getSgpSummary = vi.fn(() => sgp.promise)
+    const getLcuSummary = vi.fn(() => lcu.promise)
     const onSummary = vi.fn()
     const result = loadPostGameSummary(42, {
-      getSgpSummary: () => pending,
+      getSgpSummary,
       getLcuSummary,
       onSummary,
-      signal: controller.signal
+      signal: controller.signal,
+      intervalMs: 0
     })
+    await flush()
     controller.abort()
-    finish(summary('sgp'))
+    sgp.resolve(summary('sgp'))
+    lcu.resolve(summary('lcu'))
     expect(await result).toBeNull()
+    await flush()
     expect(onSummary).not.toHaveBeenCalled()
-    expect(getLcuSummary).not.toHaveBeenCalled()
+    expect(getSgpSummary).toHaveBeenCalledTimes(1)
+    expect(getLcuSummary).toHaveBeenCalledTimes(1)
+  })
+
+  // [lolps] SGP 慢的时候弹窗一直转圈：客户端自己的数据其实早就有了。
+  it('shows the client’s own result while a slow SGP request is still pending', async () => {
+    const sgp = deferred<LcuOrSgpGameSummary | null>()
+    const onSummary = vi.fn()
+    const result = loadPostGameSummary(42, {
+      getSgpSummary: () => sgp.promise,
+      getLcuSummary: async () => summary('lcu'),
+      onSummary,
+      signal: new AbortController().signal,
+      intervalMs: 0
+    })
+
+    await flush()
+    expect(onSummary.mock.calls.map(([value]) => value.source)).toEqual(['lcu'])
+
+    // 同一次请求晚到的 SGP 结果照样升级。
+    sgp.resolve(summary('sgp'))
+    expect((await result)?.source).toBe('sgp')
+    expect(onSummary.mock.calls.map(([value]) => value.source)).toEqual(['lcu', 'sgp'])
+  })
+
+  it('gives up on a hung SGP request and asks again', async () => {
+    const answer = summary('sgp')
+    const getSgpSummary = vi
+      .fn<() => Promise<LcuOrSgpGameSummary | null>>()
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockResolvedValue(answer)
+    const onSummary = vi.fn()
+
+    const result = await loadPostGameSummary(42, {
+      getSgpSummary,
+      getLcuSummary: async () => summary('lcu'),
+      onSummary,
+      signal: new AbortController().signal,
+      intervalMs: 0,
+      sgpTimeoutMs: 20,
+      attempts: 3
+    })
+
+    expect(result).toBe(answer)
+    expect(getSgpSummary).toHaveBeenCalledTimes(2)
+    expect(onSummary.mock.calls.map(([value]) => value.source)).toEqual(['lcu', 'sgp'])
+  })
+
+  it('never replaces the complete result with a provisional one that arrives later', async () => {
+    const lcu = deferred<LcuOrSgpGameSummary | null>()
+    const onSummary = vi.fn()
+    const result = await loadPostGameSummary(42, {
+      getSgpSummary: async () => summary('sgp'),
+      getLcuSummary: () => lcu.promise,
+      onSummary,
+      signal: new AbortController().signal
+    })
+    lcu.resolve(summary('lcu'))
+    await flush()
+
+    expect(result?.source).toBe('sgp')
+    expect(onSummary.mock.calls.map(([value]) => value.source)).toEqual(['sgp'])
+  })
+
+  it('asks the client again when its first answer failed, without waiting for SGP', async () => {
+    const getLcuSummary = vi
+      .fn<() => Promise<LcuOrSgpGameSummary | null>>()
+      .mockRejectedValueOnce(new Error('404'))
+      .mockResolvedValue(summary('lcu'))
+    const onSummary = vi.fn()
+
+    const result = await loadPostGameSummary(42, {
+      getSgpSummary: async () => null,
+      getLcuSummary,
+      onSummary,
+      signal: new AbortController().signal,
+      intervalMs: 0,
+      attempts: 3
+    })
+
+    expect(result?.source).toBe('lcu')
+    expect(getLcuSummary).toHaveBeenCalledTimes(2)
+    expect(onSummary).toHaveBeenCalledTimes(1)
   })
 
   it('accepts neither another game nor a mismatched raw game identity', async () => {

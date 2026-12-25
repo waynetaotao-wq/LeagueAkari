@@ -5,6 +5,11 @@ import { z } from 'zod'
 
 import { BaseAkariWindow } from '../base-akari-window'
 import type { WindowManagerMainContext } from '../context'
+import {
+  MissedGameTracker,
+  POST_GAME_IDLE_PHASES,
+  POST_GAME_MISSED_GAME_POLL_MS
+} from './missed-game'
 import { PostGameWindowSettings, PostGameWindowState } from './state'
 
 /**
@@ -13,6 +18,9 @@ import { PostGameWindowSettings, PostGameWindowState } from './state'
  * 行为契约：
  *  - 平时不显示；对局结算（PreEndOfGame / EndOfGame）自动弹出在主屏右下角，置顶
  *  - 回大厅后保持显示，直到：用户关闭 / 自动收起超时 / 进入下一局选人或对局
+ *  - 本人的匹配对局没走到结算阶段就结束（客户端在对局末尾关掉、掉线或出错）：等客户端连着、
+ *    不在对局也不在选人，并且客户端战绩里读得到这一局时补弹一次。自定义和训练对局不补，
+ *    同一局不弹两次，隔了很久才回来也不弹（见 missed-game.ts）
  *  - 内容（本局英雄头像、游戏 ID、胜负、时长、KDA、各玩家对局评分与 MVP/SVP/尽力局）
  *    由渲染层自行拉取本局战绩并计算，本类只管窗口生命周期
  */
@@ -30,6 +38,13 @@ export class AkariPostGameWindow extends BaseAkariWindow<
   static readonly SCREEN_MARGIN = 16
 
   private _autoCloseTimer: NodeJS.Timeout | null = null
+
+  private readonly _missedGame = new MissedGameTracker()
+  private _missedGameTimer: NodeJS.Timeout | null = null
+  /** 每问一次战绩加一：答案回来时状态已经变了的那一次作废。 */
+  private _missedGameCheck = 0
+  /** 补弹的那一局和打它的账号；渲染层据此去取它的数据。 */
+  private _broughtUp: { gameId: number; puuid: string } | null = null
 
   constructor(_context: WindowManagerMainContext) {
     const state = new PostGameWindowState()
@@ -108,7 +123,117 @@ export class AkariPostGameWindow extends BaseAkariWindow<
     } catch {}
   }
 
+  private _clearMissedGameTimer() {
+    if (this._missedGameTimer) {
+      clearTimeout(this._missedGameTimer)
+      this._missedGameTimer = null
+    }
+  }
+
+  /** 现在登录的账号；断开或刚连上、账号信息还没到时为空。 */
+  private _signedInPuuid() {
+    const { data, state } = this._context.leagueClient
+    return state.connectionState === 'connected' ? (data.summoner.me?.puuid ?? '') : ''
+  }
+
+  /** 客户端连着、知道登录的是谁、不在对局里也不在选人，而且弹窗本身可以自动弹。 */
+  private _canShowMissedGame() {
+    const { data, state } = this._context.leagueClient
+    return (
+      this.settings.enabled &&
+      this.settings.autoShow &&
+      this.state.ready &&
+      state.connectionState === 'connected' &&
+      !!this._signedInPuuid() &&
+      POST_GAME_IDLE_PHASES.has(data.gameflow.phase ?? '')
+    )
+  }
+
+  /**
+   * 有一局没走结算就结束了：现在能弹的话，先问客户端战绩里有没有它，读得到才弹。
+   * 读不到就过一会儿再问；期间进了选人、对局、断开连接或换了账号，这一次作废。
+   * 只为打这一局的那个账号弹：登录的是别人，或者还不知道是谁，都不弹。
+   */
+  private async _checkMissedGame() {
+    this._clearMissedGameTimer()
+    const check = ++this._missedGameCheck
+    const puuid = this._signedInPuuid()
+    const gameId = this._missedGame.candidate(Date.now(), puuid)
+    if (gameId === null || !this._canShowMissedGame()) {
+      return
+    }
+
+    let isReadable = false
+    try {
+      const { data } = await this._context.leagueClient.api.matchHistory.getGame(gameId)
+      isReadable =
+        data?.gameId === gameId && Array.isArray(data.participants) && data.participants.length > 0
+    } catch {
+      // 战绩里还没有这一局（对局可能还没真正结束），或客户端暂时答不上来
+    }
+
+    if (
+      check !== this._missedGameCheck ||
+      this._missedGame.candidate(Date.now(), this._signedInPuuid()) !== gameId ||
+      !this._canShowMissedGame()
+    ) {
+      return
+    }
+    if (!isReadable) {
+      this._missedGameTimer = setTimeout(() => {
+        this._missedGameTimer = null
+        void this._checkMissedGame()
+      }, POST_GAME_MISSED_GAME_POLL_MS)
+      return
+    }
+    // 同一局只弹一次：正常结算弹过的不再补
+    if (!this._missedGame.claim(gameId)) {
+      return
+    }
+
+    this._broughtUp = { gameId, puuid }
+    this._logger.info('Showing the summary of a game that ended without an end-of-game phase')
+    this._moveToBottomRight()
+    this.showOrRestore(true)
+    this._armAutoClose()
+    this._ipc.sendEvent(this._namespace, 'show-missed-game', gameId)
+  }
+
   private _watchPostGameWindow() {
+    // 先于下面的弹出逻辑登记：结算阶段到来时，这一局不再算「没走结算」
+    this._context.mobxUtils.reaction(
+      () => {
+        const { data, state } = this._context.leagueClient
+        return [
+          state.connectionState === 'connected' ? data.gameflow.phase : null,
+          data.gameflow.session?.gameData?.gameId ?? 0,
+          this._signedInPuuid(),
+          this.settings.enabled && this.settings.autoShow && this.state.ready
+        ] as const
+      },
+      ([phase, , puuid]) => {
+        const { session } = this._context.leagueClient.data.gameflow
+        this._missedGame.observe(phase, session, puuid, Date.now())
+        if (
+          this._broughtUp &&
+          // 新的选人、对局或正常结算开始了，或者登录的换成了别的账号：之前补弹的那一局让位
+          ((phase !== null && !POST_GAME_IDLE_PHASES.has(phase)) ||
+            (puuid && puuid !== this._broughtUp.puuid))
+        ) {
+          this._broughtUp = null
+        }
+        void this._checkMissedGame()
+      },
+      { equals: compareShallow, fireImmediately: true }
+    )
+
+    // 弹窗问「补弹的是哪一局」：只回答给打这一局的那个账号
+    this._ipc.onCall(this._namespace, 'getMissedGame', () =>
+      this._broughtUp && this._broughtUp.puuid === this._signedInPuuid()
+        ? this._broughtUp.gameId
+        : null
+    )
+
     const timing = computed(() => {
       if (!this.settings.autoShow || !this.state.ready) {
         return 'ignore'
@@ -134,6 +259,16 @@ export class AkariPostGameWindow extends BaseAkariWindow<
       () => timing.get(),
       (value) => {
         if (value === 'show') {
+          // 同一局只弹一次：补弹过、或者已经在这次结算里弹过的，结算阶段再来也不再弹
+          const gameId = this._context.leagueClient.data.gameflow.session?.gameData?.gameId
+          if (
+            typeof gameId === 'number' &&
+            Number.isSafeInteger(gameId) &&
+            gameId > 0 &&
+            !this._missedGame.claim(gameId)
+          ) {
+            return
+          }
           this._moveToBottomRight()
           this.showOrRestore(true)
           this._armAutoClose()
@@ -167,6 +302,8 @@ export class AkariPostGameWindow extends BaseAkariWindow<
         if (state !== 'connected') {
           this._clearAutoClose()
           this.hide()
+          // 弹窗已经收起：补弹的那一局不再回答给界面，免得重新连上后在隐藏的窗口里重读一遍
+          this._broughtUp = null
         }
       }
     )
@@ -192,6 +329,8 @@ export class AkariPostGameWindow extends BaseAkariWindow<
 
   override async onDispose() {
     this._clearAutoClose()
+    this._clearMissedGameTimer()
+    this._missedGameCheck++
     await super.onDispose()
   }
 

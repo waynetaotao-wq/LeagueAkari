@@ -65,6 +65,33 @@ const session = (gameId: number, queueId = 420, puuid = 'self') => ({
   }
 })
 
+const LP_NOTIFICATION_URI = '/lol-ranked/v1/current-lp-change-notification'
+
+/** The client's notification about one game: its point change and the rank after it. Made-up values. */
+const lpNotice = (
+  gameId: number,
+  { delta, ...after }: Partial<RankSnapshot> & { delta: number }
+) => {
+  const standing = rank(after)
+  return {
+    data: {
+      gameId,
+      queueType: standing.queueType as string,
+      leaguePointsDelta: delta,
+      tier: standing.tier,
+      division: standing.division,
+      leaguePoints: standing.leaguePoints,
+      wins: standing.wins,
+      losses: standing.losses,
+      provisionalGamesRemaining: standing.provisional ? 2 : 0,
+      changeReason: 'GAME',
+      notifyReason: 'LEAGUE_POINTS_UPDATE',
+      winStreak: 0,
+      wasAfkOrLeaver: false
+    }
+  }
+}
+
 async function createHarness() {
   const dataSource = await createTestDataSource()
   cleanups.push(() => dataSource.destroy())
@@ -184,9 +211,48 @@ async function createHarness() {
     play(controller: RankLogController, gameId: number, queueId = 420) {
       controller.trackGameflow('InProgress', session(gameId, queueId))
       controller.trackGameflow('EndOfGame', session(gameId, queueId))
+    },
+    /** The client pushes an LP change notification; needs a controller that is watching. */
+    notify(event: unknown) {
+      listeners.get(LP_NOTIFICATION_URI)!(event)
     }
   }
 }
+
+type Harness = Awaited<ReturnType<typeof createHarness>>
+
+/**
+ * A harness that listens to the client like the running program, with its first reading taken.
+ * @param initial the rank of that first reading, where the default does not fit
+ */
+async function watching(initial: Partial<RankSnapshot> = {}) {
+  const harness = await createHarness()
+  harness.remote.snapshots = [rank(initial)]
+  await harness.controller.sync()
+  harness.controller.watch()
+  await harness.controller.observe()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  return harness
+}
+
+/**
+ * Two watched games are over, and match history has both as wins, before the first change is
+ * read (a win worth 20 points): neither the readings nor history can tell whose it is, so it is
+ * stored without a game.
+ */
+async function twoFinishedGames(h: Harness, first: number, second: number) {
+  h.clock.now += 25 * MINUTE
+  h.play(h.controller, first)
+  h.clock.now += 30 * MINUTE
+  h.play(h.controller, second)
+  h.clock.now += 5 * MINUTE
+  h.remote.history = [game(second, START + 54 * MINUTE), game(first, START + 24 * MINUTE)]
+  h.remote.snapshots = [rank({ wins: 11, leaguePoints: 60 })]
+  await h.controller.observe()
+}
+
+const unidentified = async (h: Harness) =>
+  (await h.rows()).filter((row) => row.kind === 'game' && row.gameId === null)
 
 afterEach(async () => {
   vi.useRealTimers()
@@ -1517,23 +1583,404 @@ describe.skipIf(!isSqliteAvailable)('RankLogController', () => {
       ])
     })
 
-    it('logs only the field names of an LP change notification, three times at most', async () => {
-      const harness = await createHarness()
-      harness.controller.watch()
-      await harness.controller.observe()
-      harness.logger.info.mockClear()
-      const notify = harness.listeners.get('/lol-ranked/v1/current-lp-change-notification')!
+    it('logs that an LP change notification was matched and agrees, once per game and without values', async () => {
+      const h = await watching()
+      h.play(h.controller, 1201)
+      h.clock.now += 30 * MINUTE
+      h.logger.info.mockClear()
 
-      notify({ data: null })
-      for (let index = 0; index < 5; index++) {
-        notify({ data: { leaguePointsDelta: -17, tier: 'GOLD', consolationLp: null } })
+      // 客户端一局会连着推两三次，中间还会清空一次。
+      h.notify(lpNotice(1201, { wins: 11, leaguePoints: 62, delta: 22 }))
+      h.notify({ data: null })
+      h.notify(lpNotice(1201, { wins: 11, leaguePoints: 62, delta: 22 }))
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 62 })]
+      await h.controller.observe()
+      h.notify(lpNotice(1201, { wins: 11, leaguePoints: 62, delta: 22 }))
+      await h.controller.observe()
+
+      expect(await h.gameRow(1201)).toMatchObject({ win: true, lpDelta: 22, leaguePoints: 62 })
+      const messages = h.logger.info.mock.calls.map(([message]) => String(message))
+      expect(messages.filter((message) => message.includes('notification'))).toEqual([
+        'LP change notification matched game 1201 (RANKED_SOLO_5x5)',
+        'LP change notification agrees with the rank reading of game 1201'
+      ])
+      expect(messages.join()).not.toMatch(/\b(22|62|1462|GOLD|II)\b/)
+      expect(h.logger.warn).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('the client’s own LP change notification', () => {
+    it('keeps the reading and logs only in which respect the notification differs', async () => {
+      const h = await watching()
+      h.play(h.controller, 1202)
+      h.clock.now += 30 * MINUTE
+      h.logger.info.mockClear()
+
+      h.notify(lpNotice(1202, { wins: 11, tier: 'PLATINUM', leaguePoints: 58, delta: 18 }))
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 62 })]
+      await h.controller.observe()
+
+      expect(await h.gameRow(1202)).toMatchObject({
+        win: true,
+        lpDelta: 22,
+        tier: 'GOLD',
+        leaguePoints: 62,
+        absoluteLp: 1462
+      })
+      const messages = h.logger.info.mock.calls.map(([message]) => String(message))
+      expect(messages).toContain(
+        'LP change notification differs from the rank reading of game 1202: size:3-5, tier'
+      )
+      expect(messages.join()).not.toMatch(/\b(18|22|58|62|PLATINUM|GOLD)\b/)
+    })
+
+    it('settles which of two finished games a change belongs to', async () => {
+      const h = await watching()
+      await twoFinishedGames(h, 1210, 1211)
+      expect(await unidentified(h)).toMatchObject([{ win: true, lpDelta: 20 }])
+      const revision = h.state.revision
+
+      // 两局战绩里都是胜利，读数和战绩分不出第一次变化是谁的；晚到的通知说是前一局的。
+      h.notify(lpNotice(1210, { wins: 11, leaguePoints: 60, delta: 20 }))
+      await h.controller.observe()
+
+      expect(await h.gameRow(1210)).toMatchObject({
+        kind: 'game',
+        queueType: 'RANKED_SOLO_5x5',
+        win: true,
+        lpDelta: 20,
+        leaguePoints: 60,
+        absoluteLp: 1460,
+        wins: 11,
+        championId: 103,
+        occurredAt: START + 24 * MINUTE,
+        observedAt: START + 60 * MINUTE
+      })
+      expect(await h.gameRow(1211)).toMatchObject({ lpDelta: null, observedAt: null })
+      expect(await unidentified(h)).toEqual([])
+      expect(h.state.revision).toBeGreaterThan(revision)
+      expect(h.logger.info).toHaveBeenCalledWith(
+        'LP change notification settled the rank change of game 1210'
+      )
+
+      // 后一局的变化随后读到：照常记在后一局上，前一局的没有被再动过。
+      h.clock.now += MINUTE
+      h.remote.snapshots = [rank({ wins: 12, leaguePoints: 81 })]
+      await h.controller.observe()
+      expect(await h.gameRow(1211)).toMatchObject({ win: true, lpDelta: 21, leaguePoints: 81 })
+      expect(await h.gameRow(1210)).toMatchObject({ lpDelta: 20, leaguePoints: 60 })
+      expect((await h.rows()).filter((row) => row.kind === 'game')).toHaveLength(2)
+    })
+
+    it('settles at once when the notification came before the reading', async () => {
+      const h = await watching()
+      h.clock.now += 25 * MINUTE
+      h.play(h.controller, 1212)
+      h.clock.now += 30 * MINUTE
+      h.play(h.controller, 1213)
+      h.clock.now += 5 * MINUTE
+      h.remote.history = [
+        game(1213, START + 54 * MINUTE, { win: false }),
+        game(1212, START + 24 * MINUTE, { win: false })
+      ]
+
+      h.notify(lpNotice(1212, { losses: 9, leaguePoints: 21, delta: -19 }))
+      await h.controller.observe()
+      expect(await h.rows()).toHaveLength(1)
+
+      h.remote.snapshots = [rank({ losses: 9, leaguePoints: 21 })]
+      await h.controller.observe()
+
+      expect(await h.gameRow(1212)).toMatchObject({ win: false, lpDelta: -19, leaguePoints: 21 })
+      expect(await h.gameRow(1213)).toMatchObject({ win: false, lpDelta: null, observedAt: null })
+      expect(await unidentified(h)).toEqual([])
+    })
+
+    it.each([
+      [
+        'for another queue',
+        lpNotice(1221, { queueType: 'RANKED_FLEX_SR', wins: 11, leaguePoints: 60, delta: 20 })
+      ],
+      ['for a game it never saw', lpNotice(1299, { wins: 11, leaguePoints: 60, delta: 20 })],
+      ['with another change', lpNotice(1221, { wins: 11, leaguePoints: 60, delta: 19 })],
+      ['with another rank after it', lpNotice(1221, { wins: 11, leaguePoints: 59, delta: 20 })],
+      ['with other counters', lpNotice(1221, { wins: 12, leaguePoints: 60, delta: 20 })]
+    ])('leaves the change open on a notification %s', async (_, notice) => {
+      const h = await watching()
+      await twoFinishedGames(h, 1220, 1221)
+
+      h.notify(notice)
+      await h.controller.observe()
+
+      expect(await unidentified(h)).toMatchObject([{ win: true, lpDelta: 20, leaguePoints: 60 }])
+      // 战绩里的两局都还没有读数。
+      expect(
+        (await h.rows()).filter((row) => row.gameId !== null).map((row) => row.observedAt)
+      ).toEqual([null, null])
+      expect(h.logger.info).not.toHaveBeenCalledWith(expect.stringContaining('settled'))
+    })
+
+    // 重开的对局自己也可能推一份通知：变化是 0，带的是当时的段位和场数。前一局的变化如果
+    // 正好也是 0（0 胜点时输掉、定位赛期间没有胜点），它就和读数处处相等。
+    it.each([
+      [
+        'a loss that cost no points',
+        { leaguePoints: 0 },
+        { losses: 9, leaguePoints: 0 },
+        { win: false, lpDelta: 0 }
+      ],
+      [
+        'a placement game',
+        { provisional: true, wins: 1, losses: 1 },
+        { provisional: true, wins: 1, losses: 2 },
+        { win: false, lpDelta: null }
+      ]
+    ])(
+      'does not settle %s on a watched game match history has not confirmed, such as a remake',
+      async (_, before, after, change) => {
+        const h = await watching(before)
+        h.clock.now += 30 * MINUTE
+        h.play(h.controller, 1320)
+        h.clock.now += 5 * MINUTE
+        h.play(h.controller, 1321)
+
+        // 1321 其实是重开；它的通知先到，真正输掉的 1320 的变化这时才读到。
+        h.notify(lpNotice(1321, { ...after, delta: 0 }))
+        h.remote.snapshots = [rank(after)]
+        await h.controller.observe()
+
+        expect(await unidentified(h)).toMatchObject([change])
+        expect(await h.gameRow(1321)).toBeNull()
+        expect(await h.gameRow(1320)).toBeNull()
+        expect(h.logger.info).not.toHaveBeenCalledWith(expect.stringContaining('settled'))
+
+        // 战绩到了：变化归真正打完的那一局，重开那一局没有胜点。
+        h.remote.history = [
+          game(1321, h.clock.now - 1000, { remake: true, win: false }),
+          game(1320, h.clock.now - 6 * MINUTE, { win: false })
+        ]
+        await h.controller.sync(RANK_LOG_HISTORY_RECENT_COUNT)
+        expect(await h.gameRow(1320)).toMatchObject({ ...change, remake: false })
+        expect(await h.gameRow(1321)).toMatchObject({
+          remake: true,
+          lpDelta: null,
+          observedAt: null
+        })
+        expect(await unidentified(h)).toEqual([])
+        expect(h.logger.warn).not.toHaveBeenCalled()
       }
+    )
 
-      const messages = harness.logger.info.mock.calls.map(([message]) => String(message))
-      expect(messages).toHaveLength(3)
-      expect(messages[0]).toContain('leaguePointsDelta:number, tier:string, consolationLp:null')
-      expect(messages.join()).not.toContain('17')
-      expect(messages.join()).not.toContain('GOLD')
+    it('never uses the notification of one account for another', async () => {
+      const h = await watching()
+      await twoFinishedGames(h, 1230, 1231)
+      const history = h.remote.history
+
+      // 换了账号以后才到的通知，编号和数字正好对得上前一个账号没认出来的变化。
+      h.remote.history = []
+      runInAction(() => (h.client.puuid = 'second'))
+      await h.controller.observe()
+      h.notify(lpNotice(1230, { wins: 11, leaguePoints: 60, delta: 20 }))
+      await h.controller.observe()
+      h.remote.history = history
+      runInAction(() => (h.client.puuid = 'self'))
+      await h.controller.sync()
+
+      expect(await unidentified(h)).toMatchObject([{ win: true, lpDelta: 20 }])
+      expect(await h.gameRow(1230)).toMatchObject({ lpDelta: null, observedAt: null })
+      expect(await h.gameRow(1231)).toMatchObject({ lpDelta: null, observedAt: null })
+      expect((await h.rows('second')).map((row) => [row.kind, row.gameId])).toEqual([
+        ['baseline', null]
+      ])
+    })
+
+    it('keeps the evidence of an account while another one is logged in', async () => {
+      const h = await watching()
+      h.clock.now += 3 * 60 * MINUTE
+      h.notify(lpNotice(1241, { wins: 11, leaguePoints: 63, delta: 23 }))
+      await h.controller.observe()
+
+      // 段位还没更新就换了号；切回来时跟踪名单已经没有了，战绩里有两局都对得上。
+      runInAction(() => (h.client.puuid = 'second'))
+      await h.controller.observe()
+      runInAction(() => (h.client.puuid = 'self'))
+      h.remote.history = [game(1241, START + 90 * MINUTE), game(1240, START + 40 * MINUTE)]
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 63 })]
+      await h.controller.sync()
+
+      expect(await h.gameRow(1241)).toMatchObject({ win: true, lpDelta: 23, leaguePoints: 63 })
+      expect(await h.gameRow(1240)).toMatchObject({ lpDelta: null, observedAt: null })
+      expect(await unidentified(h)).toEqual([])
+    })
+
+    it('settles a change kept across a restart from its stored candidates', async () => {
+      const h = await watching()
+      await twoFinishedGames(h, 1250, 1251)
+      h.controller.dispose()
+
+      // 重启：内存里的跟踪名单没有了，候选对局只剩数据库里那一份。
+      const restarted = h.createController()
+      restarted.watch()
+      await restarted.observe()
+      expect(await unidentified(h)).toHaveLength(1)
+
+      h.notify(lpNotice(1250, { wins: 11, leaguePoints: 60, delta: 20 }))
+      await restarted.observe()
+
+      expect(await h.gameRow(1250)).toMatchObject({
+        win: true,
+        lpDelta: 20,
+        occurredAt: START + 24 * MINUTE,
+        observedAt: START + 60 * MINUTE
+      })
+      expect(await h.gameRow(1251)).toMatchObject({ lpDelta: null, observedAt: null })
+      expect(await unidentified(h)).toEqual([])
+    })
+
+    it('puts a change kept with candidates only on one of them', async () => {
+      const h = await watching()
+      await twoFinishedGames(h, 1255, 1256)
+      // 战绩里还有一局不在候选名单里的胜利（这台电脑没有看着打）。
+      h.remote.history = [game(1257, START + 58 * MINUTE), ...h.remote.history]
+      await h.controller.sync(RANK_LOG_HISTORY_RECENT_COUNT)
+
+      h.notify(lpNotice(1257, { wins: 11, leaguePoints: 60, delta: 20 }))
+      await h.controller.observe()
+
+      expect(await unidentified(h)).toHaveLength(1)
+      expect(await h.gameRow(1257)).toMatchObject({ lpDelta: null, observedAt: null })
+    })
+
+    it('does not guess for a reading whose stored candidates are damaged', async () => {
+      const h = await watching()
+      await twoFinishedGames(h, 1260, 1261)
+      const [reading] = await unidentified(h)
+      await h.dataSource.manager.update(RankLogEntry, reading.id, { pendingGames: '[{"gameId":' })
+
+      h.notify(lpNotice(1260, { wins: 11, leaguePoints: 60, delta: 20 }))
+      await h.controller.observe()
+
+      expect(await unidentified(h)).toHaveLength(1)
+      expect(await h.gameRow(1260)).toMatchObject({ lpDelta: null, observedAt: null })
+    })
+
+    it.each([
+      ['a remake', { remake: true }],
+      ['a loss', { win: false }]
+    ])('never puts a won change on a game that history shows as %s', async (_, facts) => {
+      const h = await watching()
+      h.clock.now += 3 * 60 * MINUTE
+      h.remote.history = [game(1270, START + 40 * MINUTE, facts)]
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 63 })]
+      await h.controller.sync()
+      expect(await unidentified(h)).toHaveLength(1)
+
+      h.notify(lpNotice(1270, { wins: 11, leaguePoints: 63, delta: 23 }))
+      await h.controller.observe()
+
+      expect(await unidentified(h)).toMatchObject([{ win: true, lpDelta: 23 }])
+      expect(await h.gameRow(1270)).toMatchObject({ lpDelta: null, observedAt: null })
+    })
+
+    it.each([
+      ['text', 'leaguePointsDelta: 22'],
+      ['a number', 22],
+      ['a list', [{ gameId: 1280 }]],
+      ['an empty object', {}],
+      ['a change that is not a number', lpNotice(1280, { delta: Number.NaN }).data],
+      [
+        'a game id that is not an integer',
+        { ...lpNotice(1280, { delta: 22 }).data, gameId: '1280' }
+      ],
+      [
+        'a field that throws when read',
+        Object.defineProperty({}, 'queueType', {
+          enumerable: true,
+          get() {
+            throw new Error('broken payload')
+          }
+        })
+      ]
+    ])('goes on reading the rank after a notification that is %s', async (_, data) => {
+      const h = await watching()
+      h.play(h.controller, 1280)
+      h.clock.now += 30 * MINUTE
+      h.logger.info.mockClear()
+
+      expect(() => {
+        h.notify({ data })
+        h.notify({ data })
+        h.notify(undefined)
+      }).not.toThrow()
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 62 })]
+      await h.controller.observe()
+
+      expect(await h.gameRow(1280)).toMatchObject({ win: true, lpDelta: 22 })
+      const messages = h.logger.info.mock.calls.map(([message]) => String(message))
+      expect(messages.filter((message) => message.includes('matched'))).toEqual([])
+      // 同一种读不了的情况本次运行只写一行。
+      expect(messages.filter((message) => message.includes('ignored')).length).toBeLessThanOrEqual(
+        1
+      )
+    })
+
+    it('says once that a notification is about another queue or about no game', async () => {
+      const h = await watching()
+      h.logger.info.mockClear()
+
+      for (let index = 0; index < 3; index++) {
+        h.notify({ data: { ...lpNotice(1290, { delta: 30 }).data, queueType: 'RANKED_TFT' } })
+        h.notify({ data: { ...lpNotice(1290, { delta: -5 }).data, gameId: 0 } })
+      }
+      await h.controller.observe()
+
+      expect(
+        h.logger.info.mock.calls
+          .map(([message]) => String(message))
+          .filter((message) => message.includes('notification'))
+      ).toEqual([
+        'LP change notification ignored: another queue',
+        'LP change notification ignored: not about a game'
+      ])
+    })
+
+    it('leaves the reading as recorded when applying a notification fails', async () => {
+      const h = await watching()
+      h.clock.now += 25 * MINUTE
+      h.play(h.controller, 1300)
+      h.clock.now += 30 * MINUTE
+      h.play(h.controller, 1301)
+      h.clock.now += 5 * MINUTE
+      h.remote.history = [game(1301, START + 54 * MINUTE), game(1300, START + 24 * MINUTE)]
+      h.notify(lpNotice(1300, { wins: 11, leaguePoints: 60, delta: 20 }))
+      vi.spyOn(h.entryLoader, 'mergeReadings').mockRejectedValueOnce(new Error('disk is full'))
+
+      h.remote.snapshots = [rank({ wins: 11, leaguePoints: 60 })]
+      await h.controller.observe()
+
+      expect(await unidentified(h)).toMatchObject([{ win: true, lpDelta: 20 }])
+      expect(await h.gameRow(1300)).toMatchObject({ lpDelta: null, observedAt: null })
+      expect(h.logger.warn).toHaveBeenCalledWith(
+        'LP change notification was not applied: disk is full'
+      )
+
+      // 下一次再核对时补上。
+      await h.controller.sync(RANK_LOG_HISTORY_RECENT_COUNT)
+      expect(await h.gameRow(1300)).toMatchObject({ win: true, lpDelta: 20 })
+      expect(await unidentified(h)).toEqual([])
+    })
+
+    it('ignores notifications while recording is switched off', async () => {
+      const h = await watching()
+      await twoFinishedGames(h, 1310, 1311)
+      h.settings.setEnabled(false)
+
+      h.notify(lpNotice(1310, { wins: 11, leaguePoints: 60, delta: 20 }))
+      h.settings.setEnabled(true)
+      await h.controller.sync()
+
+      expect(await unidentified(h)).toHaveLength(1)
+      expect(await h.gameRow(1310)).toMatchObject({ lpDelta: null, observedAt: null })
     })
   })
 })

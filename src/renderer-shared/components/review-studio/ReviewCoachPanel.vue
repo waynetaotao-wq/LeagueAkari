@@ -3,32 +3,39 @@
     <NEmpty v-if="!context" :description="t('report.unavailable')" />
     <template v-else>
       <div class="coach-toolbar">
-        <NText depth="3" class="text-xs">{{ t('coach.hint') }}</NText>
+        <NText depth="3" class="text-xs">{{
+          t(configured ? 'coach.hint' : 'coach.copy.hint')
+        }}</NText>
         <div class="coach-toolbar-actions">
           <NButton size="tiny" quaternary @click="showDocument = true">{{
             t('coach.viewDocument')
           }}</NButton>
           <NButton
-            v-if="configured"
             size="tiny"
             quaternary
             :type="showSetup ? 'primary' : 'default'"
-            @click="showSetup = !showSetup"
+            @click="toggleSetup"
             >{{ t('coach.settings') }}</NButton
           >
         </div>
       </div>
 
-      <ReviewCoachSetup v-if="showSetup || !configured" @done="showSetup = false" />
+      <ReviewCoachSetup v-if="showSetup" @done="showSetup = false" />
 
-      <template v-if="configured && !showSetup">
-        <div v-if="!conversation.loaded" class="coach-waiting"><NSpin size="small" /></div>
+      <template v-else>
+        <div v-if="configured && !conversation.loaded" class="coach-waiting">
+          <NSpin size="small" />
+        </div>
 
-        <!-- 还没有对话：说明会发送什么，点一下开始 -->
-        <div v-else-if="!conversation.messages.length" class="coach-start">
-          <NText strong>{{ t('coach.start.title') }}</NText>
+        <!-- 还没有对话，或者没有接入 AI 服务：说明资料里有什么，点一下开始或者复制给 AI -->
+        <div v-else-if="!configured || !conversation.messages.length" class="coach-start">
+          <NText strong>{{ t(configured ? 'coach.start.title' : 'coach.copy.title') }}</NText>
+          <NText v-if="!configured" class="coach-copy-how">{{ t('coach.copy.how') }}</NText>
           <ul class="coach-facts">
-            <li>{{ t('coach.start.size', { chars: context.text.length.toLocaleString() }) }}</li>
+            <!-- 没接入服务时，要复制的字数写在按钮上 -->
+            <li v-if="configured">
+              {{ t('coach.start.size', { chars: context.text.length.toLocaleString() }) }}
+            </li>
             <li>
               {{
                 baseline
@@ -78,7 +85,7 @@
             :maxlength="REVIEW_COACH_MAX_FOCUS_LENGTH"
             :placeholder="t('coach.start.focusPlaceholder')"
           />
-          <div class="coach-start-actions">
+          <div v-if="configured" class="coach-start-actions">
             <NButton
               type="primary"
               :disabled="busyElsewhere || waitingForStatistics"
@@ -96,6 +103,15 @@
               )
             }}</NText>
           </div>
+          <!-- 没接入服务时这是主要的用法；接入了也留着，多一个选择 -->
+          <ReviewCoachCopy
+            :key="model.meta.gameId"
+            :texts="copyTexts"
+            :primary="!configured"
+            :loading="waitingForStatistics"
+            :statistics-missing="statisticsMissing"
+          />
+          <NText v-if="!configured" depth="3" class="text-xs">{{ t('coach.copy.connect') }}</NText>
         </div>
 
         <!-- 对话 -->
@@ -218,6 +234,18 @@
             <NButton size="small" secondary @click="coach.stop()">{{ t('coach.stop') }}</NButton>
           </div>
 
+          <!-- 有了回答也能复制到别的 AI 那里再问一遍：复制的是这次对话开头真正发出去的那一份
+               （当时的资料、当时填的「想重点了解」），不是现在重新整理的。存下来的对话里没有
+               这一份的时候不提供。 -->
+          <ReviewCoachCopy
+            v-if="sentCopyText"
+            :key="model.meta.gameId"
+            :texts="{ sent: sentCopyText }"
+            :primary="false"
+            :loading="false"
+            :statistics-missing="false"
+          />
+
           <div class="coach-footer">
             <div class="coach-footer-notes">
               <NText v-if="conversation.saveFailed" type="warning" class="text-xs">{{
@@ -251,9 +279,17 @@
       <div class="coach-document">
         <NText depth="3" class="text-xs"
           >{{ t('coach.documentHint') }}
-          {{ t(sentDocument === null ? 'coach.documentLive' : 'coach.documentSent') }}</NText
+          {{
+            t(
+              shownDocument.sent
+                ? 'coach.documentSent'
+                : configured
+                  ? 'coach.documentLive'
+                  : 'coach.copy.documentLive'
+            )
+          }}</NText
         >
-        <pre class="coach-document-text">{{ sentDocument ?? context?.text }}</pre>
+        <pre class="coach-document-text">{{ shownDocument.text }}</pre>
       </div>
     </NModal>
   </div>
@@ -265,6 +301,7 @@ import { useTranslation } from 'i18next-vue'
 import { NAlert, NButton, NEmpty, NInput, NModal, NPopconfirm, NSpin, NTag, NText } from 'naive-ui'
 import { computed, nextTick, ref, watch } from 'vue'
 
+import ReviewCoachCopy from './ReviewCoachCopy.vue'
 import ReviewCoachSetup from './ReviewCoachSetup.vue'
 import { REVIEW_BASELINE_MIN_GAMES } from './baseline'
 import { describeReviewStatisticsScope } from './coach-loadout'
@@ -284,6 +321,8 @@ import { useReviewCoach } from './use-review-coach'
 
 // [lolps] AI 教练：把这一局的资料交给用户自己选的 AI 服务，流式显示回答，可以接着追问。
 // 回答里的游戏时间可以点，跳到时间线上的那一刻。
+// 没有接入任何服务（没有 API 密钥）时，主要的用法是「复制给 AI」：把同样的内容放到剪贴板上，
+// 由用户粘贴到自己的聊天应用里；接入了服务以后它仍然在，只是退到次要的位置。
 
 const QUICK_QUESTIONS = ['laning', 'deaths', 'items', 'midgame', 'loadout'] as const
 /** 这几类错误多半要回到接口设置里改。 */
@@ -328,7 +367,8 @@ const {
   statistics,
   statisticsStatus,
   configured,
-  modelName
+  modelName,
+  sentCopyText
 } = coach
 
 /**
@@ -382,6 +422,29 @@ const focus = ref('')
 const question = ref('')
 const pendingRoot = ref<HTMLElement | null>(null)
 
+/** The setup form was opened to connect a first service, not to change a working one. */
+let connecting = false
+function toggleSetup() {
+  showSetup.value = !showSetup.value
+  connecting = showSetup.value && !configured.value
+}
+// 第一次接入：密钥一存好就进入下一步，不用再点「完成」。
+watch(configured, (ready) => {
+  if (ready && connecting) showSetup.value = false
+  connecting = false
+})
+
+/**
+ * What 「复制给 AI」 puts on the clipboard for each variant: the instructions and the first
+ * message exactly as "start" would send them now, with what is typed as the focus.
+ */
+const copyTexts = computed(() => ({
+  full: coach.copyText('full', focus.value) ?? '',
+  short: coach.copyText('short', focus.value) ?? ''
+}))
+/** The statistics were asked for and could not be had; the copied text says so itself. */
+const statisticsMissing = computed(() => statisticsStatus.value === 'unavailable')
+
 const durationMs = computed(() => props.model.meta.gameDuration * 1000)
 
 /** The first message is the whole document; it is shown as a tag, not as a bubble. */
@@ -391,6 +454,16 @@ const firstMessage = computed(() => {
 })
 const sentFocus = computed(() => firstMessage.value?.focus ?? '')
 const sentDocument = computed(() => firstMessage.value?.document ?? null)
+/**
+ * The document behind "view what is sent": what this conversation started with while the
+ * conversation is on screen, otherwise what would be sent or copied now.
+ */
+const shownDocument = computed(() => {
+  const sent = configured.value ? sentDocument.value : null
+  return sent === null
+    ? { sent: false, text: context.value?.text ?? '' }
+    : { sent: true, text: sent }
+})
 // 回答里出现、资料里却没有的时刻，多半是估的或者记错的：照样能点，但标出来。
 // 逐分钟表里的「人头 12:12」是比分不是时间，先去掉。
 const knownTimes = computed(() =>
@@ -526,6 +599,10 @@ watch(
   padding: 16px;
   border: 1px solid rgb(var(--la-card-border-rgb) / 0.1);
   border-radius: 8px;
+}
+.coach-copy-how {
+  font-size: 13px;
+  line-height: 1.7;
 }
 .coach-facts {
   display: flex;

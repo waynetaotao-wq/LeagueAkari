@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 
 import {
   REVIEW_COACH_MAX_FOCUS_LENGTH,
+  buildReviewCoachCopyText,
   buildReviewCoachFirstMessage,
+  buildReviewCoachRequest,
   buildReviewCoachSystemPrompt,
   normalizeReviewCoachText,
   parseReviewCoachFirstMessage,
@@ -163,6 +165,53 @@ describe('buildReviewCoachSystemPrompt', () => {
   })
 })
 
+describe('the instructions that go with the shortened document', () => {
+  const full = buildReviewCoachSystemPrompt({ language: 'zh-CN', self: true })
+  const short = buildReviewCoachSystemPrompt({ language: 'zh-CN', self: true, variant: 'short' })
+
+  it('are the usual ones unless the short copy is asked for', () => {
+    expect(buildReviewCoachSystemPrompt({ language: 'zh-CN', self: true, variant: 'full' })).toBe(
+      full
+    )
+  })
+
+  it('point at none of the tables the shortened document lacks', () => {
+    expect(short).not.toContain('逐分钟')
+    expect(short).not.toContain('全场击杀')
+    // The only times left to quote are those of events and of the five-minute checkpoints.
+    expect(short).toContain('只用资料里出现过的时间：事件的时间，以及检查点每行开头的时间。')
+    expect(short).toContain('各个检查点的经济差和补刀差')
+    // And the reader is told where the document says what it lacks.
+    expect(short).toContain('这是一份精简版，缺哪几部分写在资料开头的「精简版说明」里')
+  })
+
+  it('say that the other runes are listed by name only', () => {
+    expect(short).toContain('符文只从「符文一览」里选，并遵守那里写的带法规则')
+    expect(short).toContain('这份精简资料的「符文一览」只有名字')
+    expect(short).toContain('并说明这是记忆、可能和现在的版本不一样')
+    expect(full).not.toContain('精简')
+  })
+
+  it('keep every other instruction word for word', () => {
+    const fullLines = full.split('\n')
+    const shortLines = short.split('\n')
+    // One bullet is gone (how to read the per-minute tables) and four lines are reworded:
+    // where the document comes from, which times may be quoted, what shows how the lane
+    // went, and how to pick runes.
+    expect(fullLines.length - shortLines.length).toBe(1)
+    expect(shortLines.filter((line) => !fullLines.includes(line))).toHaveLength(4)
+    expect(fullLines.filter((line) => !shortLines.includes(line))).toHaveLength(5)
+  })
+
+  it('answer in the language of the interface like the full ones', () => {
+    const english = buildReviewCoachSystemPrompt({ language: 'en', self: false, variant: 'short' })
+
+    expect(english).toContain('Answer in English')
+    expect(english).toContain('提问的人不一定是这位玩家本人')
+    expect(english).not.toContain('逐分钟')
+  })
+})
+
 describe('normalizeReviewCoachText', () => {
   it('trims and cuts what was typed', () => {
     expect(normalizeReviewCoachText('  为什么中期崩了？\n', 100)).toBe('为什么中期崩了？')
@@ -212,6 +261,44 @@ describe('buildReviewCoachFirstMessage', () => {
     expect(parseReviewCoachFirstMessage('随便一段话')).toEqual({
       document: '随便一段话',
       focus: ''
+    })
+  })
+})
+
+describe('buildReviewCoachRequest', () => {
+  const document = '## 对局概况\n中单，胜利。'
+
+  it('pairs the instructions with the first message', () => {
+    expect(
+      buildReviewCoachRequest({ document, focus: ' 出装对不对 ', language: 'zh-CN', self: false })
+    ).toEqual({
+      system: buildReviewCoachSystemPrompt({ language: 'zh-CN', self: false }),
+      firstMessage: buildReviewCoachFirstMessage(document, '出装对不对')
+    })
+  })
+
+  it('fits the instructions to the shortened document when that is what is sent', () => {
+    expect(
+      buildReviewCoachRequest({ document, language: 'en', self: true, variant: 'short' }).system
+    ).toBe(buildReviewCoachSystemPrompt({ language: 'en', self: true, variant: 'short' }))
+  })
+})
+
+describe('buildReviewCoachCopyText', () => {
+  it('is the instructions followed by the first message, with nothing added', () => {
+    const request = buildReviewCoachRequest({
+      document: '## 对局概况\n中单，胜利。',
+      focus: '中期为什么崩了',
+      language: 'zh-CN',
+      self: true
+    })
+    const text = buildReviewCoachCopyText(request)
+
+    expect(text).toBe(`${request.system}\n\n${request.firstMessage}`)
+    // Pasted into a chat box, the game document can still be told from the instructions.
+    expect(parseReviewCoachFirstMessage(text.slice(request.system.length + 2))).toEqual({
+      document: '## 对局概况\n中单，胜利。',
+      focus: '中期为什么崩了'
     })
   })
 })
