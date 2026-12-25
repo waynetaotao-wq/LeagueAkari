@@ -19,7 +19,7 @@ import { SpecialistMatchController } from './match-controller'
 export class SpecialistBuildsMain implements IAkariShardInitDispose {
   static id = SPECIALIST_BUILDS_MAIN_NAMESPACE
   private readonly _history: SpecialistHistoryController
-  private readonly _match = new SpecialistMatchController()
+  private readonly _match: SpecialistMatchController
   private readonly _enabled: () => boolean
 
   constructor(
@@ -32,6 +32,7 @@ export class SpecialistBuildsMain implements IAkariShardInitDispose {
     sources: ChampionDataMain
   ) {
     const logger = loggerFactory.create(SpecialistBuildsMain.id)
+    this._match = new SpecialistMatchController((message) => logger.info(message))
     this._enabled = () =>
       windows.opggWindow.settings.enabled && sources.state.availability.sources.opgg.enabled
     this._history = new SpecialistHistoryController({

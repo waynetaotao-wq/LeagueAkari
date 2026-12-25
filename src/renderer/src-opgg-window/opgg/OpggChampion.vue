@@ -31,7 +31,8 @@
           {{ t('opgg.champion.mayhemDataNotice', { patch: champion.meta.version || '—' }) }}
         </div>
         <!-- summary -->
-        <div class="flex h-20 items-center gap-3 px-2 pt-1 pb-3" v-if="summary && stats">
+        <!-- min-h, not h: the population note below the name may wrap and must never be clipped. -->
+        <div class="flex min-h-20 items-center gap-3 px-2 pt-1 pb-3" v-if="summary && stats">
           <ChampionIcon
             round
             class="size-14 ring-2"
@@ -39,8 +40,9 @@
             :class="getTierRingColorClass(stats.tier_data.tier)"
           />
 
-          <!-- T 级 / 名字 / 位置 -->
-          <div class="mr-auto">
+          <!-- T 级 / 名字 / 位置。flex-1 + min-w-0：只占右侧数字留下的宽度，下面的人群标注在这里面
+               换行，不会把右侧的胜率、场次挤窄。 -->
+          <div class="min-w-0 flex-1">
             <div class="text-lg font-bold">
               {{ resources.champions.name(summary.id) }}
             </div>
@@ -59,6 +61,13 @@
                 {{ t(`opgg.filters.positions.${position}`) || position }}
               </div>
             </div>
+            <!-- [lolps] 右侧的对位胜率、场次不是所选人群的数据时，在这里写明取自哪个人群。 -->
+            <MatchupPopulationNote
+              v-if="activeMatchupPopulation"
+              variant="header"
+              :population="activeMatchupPopulation"
+              :selected="{ region, tier, version }"
+            />
           </div>
 
           <!-- stats -->
@@ -232,6 +241,7 @@ import OpggChampionSkills from './widgets/OpggChampionSkills.vue'
 import OpggChampionSpells from './widgets/OpggChampionSpells.vue'
 import OpggChampionStarterItems from './widgets/OpggChampionStarterItems.vue'
 import OpggChampionSynergies from './widgets/OpggChampionSynergies.vue'
+import MatchupPopulationNote from './widgets/counter-intel/MatchupPopulationNote.vue'
 
 const {
   champion,
@@ -247,7 +257,8 @@ const {
   cancel,
   isLoading
 } = useOpgg()
-const { matchupOverlay, matchupOverlayIdentity, matchupOverlayMeta } = useMatchupOverlay()
+const { matchupOverlay, matchupOverlayIdentity, matchupOverlayMeta, matchupOverlayPopulation } =
+  useMatchupOverlay()
 
 const { t } = useTranslation()
 
@@ -315,6 +326,11 @@ const hasActiveMatchupOverlay = computed(() => {
 
 const activeMatchupMeta = computed(() => {
   return hasActiveMatchupOverlay.value ? matchupOverlayMeta.value : null
+})
+
+// 对位数据取自别的人群（所选人群样本不足或数据不全）时非空；与上面的胜率、场次属于同一份结果。
+const activeMatchupPopulation = computed(() => {
+  return hasActiveMatchupOverlay.value ? matchupOverlayPopulation.value : null
 })
 
 const tierText = computed(() => {

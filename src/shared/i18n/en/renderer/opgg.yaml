@@ -8,10 +8,27 @@ opgg:
       spells: Spells
       noFlash: No Flash
       preferFlash: Use my D/F preference for Flash
-      description: Imports the featured game when this window is visible and you lock mid Zed. Copies spell order by default, including games without Flash. Accepts the previous patch. Replaces standard auto-apply for checked slots. Personal presets take priority. Uses a dedicated rune page. Turning this off does not undo changes.
+      description: Imports the featured game when this window is visible and you lock Zed. Copies spell order by default, including games without Flash. Jungle and lane games are never mixed. Accepts the previous patch. Checked slots are kept for Zed99 and handed back to auto-apply once Zed99 certainly cannot import them. Personal presets take priority. Uses a dedicated rune page. Turning this off does not undo changes.
       result: '{{name}} {{status}}'
       preview: Preview only
       prediction: Waiting for all picks and a clear matchup. You can set the opponent in the matchup panel.
+      lane: Lane unknown. Set your lane in the matchup panel.
+      otherLane: Jungle and lane setups differ, not imported
+      handBack:
+        lane: Lane unknown, handed back to auto-apply. Set your lane in the matchup panel to import.
+        noSample: No matching game, handed back to auto-apply
+        conflict: Sources disagree, handed back to auto-apply
+        prediction: Opponent unconfirmed, handed back to auto-apply. Set the opponent in the matchup panel to import.
+        preview: Preview left on, handed back to auto-apply
+        unavailable: Not imported in time, handed back to auto-apply
+        wrongPatch: Game from another patch, handed back to auto-apply
+        unknownPatch: Patch unverified, handed back to auto-apply
+        invalid: Incompatible with client data, handed back to auto-apply
+        otherLane: Jungle and lane setups differ, handed back to auto-apply
+        noRoom: No free rune page, handed back to auto-apply
+        pageConflict: Duplicate or protected page, handed back to auto-apply
+        failed: Could not read client, handed back to auto-apply
+        newer: New game available, handed back to auto-apply
       lock: Waiting for both locks
       client: Waiting for the client
       noSample: No match, keeping your loadout
@@ -39,8 +56,8 @@ opgg:
       changed: Draft changed, check client
       newer: New game available, kept your loadout
       retry: Reimport
-    title: Zed99 mid Zed games
-    queue: KR mid
+    title: Zed99 Zed games
+    queue: KR solo/duo
     wait: Waiting for an enemy lock-in
     choose: Choose enemy
     follow: Follow lane opponent
@@ -49,6 +66,7 @@ opgg:
       preview: Preview
       assigned: Assigned
       predicted: Predicted
+      assumed: 'Guessing {{lane}}'
       pending: Pending
     live:
       how: In-game access
@@ -72,7 +90,7 @@ opgg:
       pinned: Selected
       follow: Follow latest
       wait: Waiting for the roster
-      choose: Mid unconfirmed. Choose an opponent.
+      choose: Lane opponent unconfirmed. Choose one.
       sell: Sold
       previous: A newer game needs verification. Showing an earlier game with purchases.
       conflict: Sources disagree on this game. Treat it as a reference only.
@@ -95,12 +113,12 @@ opgg:
     unavailable: History unavailable. Retrying automatically.
     offline: Showing saved games
     noCachedMatch: 'No saved game vs {{champion}}. Updates resume when online.'
-    pendingMid: Waiting for mid lock-in
-    unconfirmed: Mid unconfirmed
+    pendingLane: 'Waiting for the enemy {{lane}} to lock in'
+    unconfirmed: Lane opponent unconfirmed
     updated: Up to date
     partial: Some records pending
-    noMatch_one: 'No {{champion}} matchup in {{count}} saved mid Zed game'
-    noMatch_other: 'No {{champion}} matchup in {{count}} saved mid Zed games'
+    noMatch_one: 'No {{champion}} matchup in {{count}} saved Zed game'
+    noMatch_other: 'No {{champion}} matchup in {{count}} saved Zed games'
     newerIncomplete: A newer game is incomplete. Showing the most recent complete game.
     incomplete: Some details are unavailable. Showing verified information for this game.
     oldPatch: The game and current data use different patches. Items and runes may differ.
@@ -108,7 +126,14 @@ opgg:
     selectGame: Select game
     count_one: '{{count}} game'
     count_other: '{{count}} games'
-    solo: KR solo/duo · Mid
+    solo: 'KR solo/duo · {{lane}}'
+    otherLane: 'Zed99 played this game {{lane}}, not {{mine}}'
+    lanes:
+      top: top
+      jungle: jungle
+      middle: mid
+      bottom: bot
+      utility: support
     side:
       BLUE: Blue side
       RED: Red side
@@ -134,7 +159,7 @@ opgg:
     sold: 'Sold {{item}}'
     endInventory: Final items by inventory slot
     method: Major items cost at least 2,200 gold at current prices. First-item counts include only games with a major purchase. Automatic upgrades may have no purchase event. Times are local.
-    gameOption: '{{when}} · {{patch}} · {{result}} {{score}} · {{rune}}'
+    gameOption: '{{when}} · {{lane}} · {{patch}} · {{result}} {{score}} · {{rune}}'
     stats: Shards
     spells: Spells
     shards:
@@ -179,6 +204,16 @@ opgg:
       ambiguous-starter: Multiple starting items were found; none was selected automatically
       catalog-unavailable: The current resource catalog could not be checked; not applied
       unavailable-in-patch: The icon is absent from the current Summoner's Rift catalog
+  matchup:
+    population: '{{region}} · {{tier}}'
+    populationOnPatch: '{{region}} · {{tier}} · {{patch}}'
+    patch: 'patch {{patch}}'
+    widened: 'Too few {{selected}} games for this matchup on this patch; matchup data is from {{population}}'
+    widenedIncomplete: '{{selected}} data for this matchup is incomplete on this patch; matchup data is from {{population}}'
+    widenSwitch: When matchup data falls short, use the complete matchup build of the same rank from the previous patch (its source is labelled)
+    widenedHint: The win rate, the game count and the matchup build all belong to that population.
+    unchecked: It names a rune or an item the client no longer has, so it is shown only; the automatic loadout keeps the general build.
+    header: 'Matchup data from {{population}}'
   titlebar:
     title: Champion Data
     close: Close

@@ -6,8 +6,15 @@ import { z } from 'zod'
 import { catalogueSchema } from './catalogue-loader'
 import { MAX_GAMES, gameSchema, recentGames } from './records'
 
+/**
+ * 1: mid games only, no lane field. 2 (2026-12-24): each game names its lane.
+ * A build that only knows 1 rejects a 2 file and starts again from its bundled games,
+ * so it can never show another lane's game as a mid game.
+ */
+export const HISTORY_CACHE_VERSION = 2
+
 const schema = z.object({
-  version: z.literal(1),
+  version: z.literal([1, HISTORY_CACHE_VERSION]),
   catalogue: catalogueSchema.nullable().catch(null),
   games: z.array(gameSchema).max(MAX_GAMES),
   checked: z.array(z.int().positive()).max(20),
@@ -15,7 +22,10 @@ const schema = z.object({
   checkedAt: z.int().positive(),
   nextPage: z.int().min(1).max(10)
 })
-export type HistoryCache = Omit<z.infer<typeof schema>, 'games'> & { games: SpecialistGame[] }
+export type HistoryCache = Omit<z.infer<typeof schema>, 'games' | 'version'> & {
+  version: typeof HISTORY_CACHE_VERSION
+  games: SpecialistGame[]
+}
 
 /** All data is replaceable. Never block application startup on disk I/O or a broken cache. */
 export class HistoryCacheLoader {
@@ -26,12 +36,16 @@ export class HistoryCacheLoader {
       if ((await stat(this._file)).size > 5 * 1024 * 1024) return null
       const parsed = schema.parse(JSON.parse(await readFile(this._file, 'utf8')))
       if (parsed.checkedAt > now + 60000) return null
-      const expired = now - parsed.checkedAt > 7 * 86400000
+      // A version 1 file skipped every game outside mid. Its games stay (as mid games),
+      // but the source has to be read again from the first page to find the others.
+      const rescan =
+        now - parsed.checkedAt > 7 * 86400000 || parsed.version !== HISTORY_CACHE_VERSION
       return {
         ...parsed,
+        version: HISTORY_CACHE_VERSION,
         games: recentGames(parsed.games, now),
-        checked: expired ? [] : parsed.checked,
-        nextPage: expired ? 1 : parsed.nextPage
+        checked: rescan ? [] : parsed.checked,
+        nextPage: rescan ? 1 : parsed.nextPage
       }
     } catch {
       return null

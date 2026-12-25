@@ -1,0 +1,21 @@
+import { useInstance } from '@renderer-shared/shards'
+import { LoggerRenderer } from '@renderer-shared/shards/logger'
+import { watch } from 'vue'
+
+const NAMESPACE = 'specialist-builds'
+
+/**
+ * [lolps] Writes `line()` to the application log each time it changes, so a real champion
+ * select can be checked afterwards. Lines carry game and champion numbers only: never a
+ * player name or identifier. An empty line is not written.
+ */
+export function useSpecialistLog(line: () => string) {
+  const logger = useInstance(LoggerRenderer)
+  watch(
+    line,
+    (text) => {
+      if (text) void Promise.resolve(logger.info(NAMESPACE, text)).catch(() => {})
+    },
+    { immediate: true }
+  )
+}

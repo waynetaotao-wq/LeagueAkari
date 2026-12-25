@@ -14,8 +14,10 @@ import { computed, ref, shallowRef, watch } from 'vue'
 
 import { useOpgg } from '../../context'
 import { areSameMatchupSession } from '../../matchup-lifecycle'
-import { selectOpponent, useDraftObservation, zedDraft } from './draft'
+import { describeCard, selectOpponent, useDraftObservation, zedDraft } from './draft'
+import { suppliesRoleStatistics } from './import-rules'
 import { useSpecialistImport } from './use-import'
+import { useSpecialistLog } from './use-log'
 
 export function useSpecialist() {
   const league = useLeagueClientStore()
@@ -40,7 +42,10 @@ export function useSpecialist() {
   const manual = ref(0)
   const key = computed(() => draft.value?.key ?? '')
   const ids = computed(() => draft.value?.ids ?? [])
-  const pendingMid = computed(() => draft.value?.pendingMid ?? false)
+  const pendingLane = computed(() => draft.value?.pendingLane ?? false)
+  // The lane the opponent is looked up for, and whether it is only assumed.
+  const lane = computed(() => draft.value?.lane ?? null)
+  const assumedLane = computed(() => draft.value?.assumedLane ?? false)
   const visible = computed(() => !!key.value && windowShown.value)
   const priors = shallowRef<RolePriors | null>(null)
   const laneTarget = computed(() =>
@@ -179,7 +184,9 @@ export function useSpecialist() {
       return [
         current.identity.gameId,
         opponent,
-        opponent === sample?.opponent ? sample.startedAt : null
+        opponent === sample?.opponent ? sample.startedAt : null,
+        // The lane this card followed, so that the in-game card follows the same one.
+        current.assumedLane ? null : current.lane
       ] as const
     },
     (next, previous) => {
@@ -195,7 +202,12 @@ export function useSpecialist() {
   )
 
   const { history, failed } = useSpecialistHistory(visible)
-  const matchup = computed(() => matchupGames(history.value?.games ?? [], target.value?.id ?? 0))
+  const matchup = computed(() =>
+    matchupGames(history.value?.games ?? [], target.value?.id ?? 0, lane.value)
+  )
+  useSpecialistLog(() =>
+    visible.value ? describeCard(draft.value, target.value, matchup.value.rows) : ''
+  )
   watch(matchup, ({ rows }) => {
     const sample = pinned.value
     if (!sample || !history.value) return
@@ -206,10 +218,17 @@ export function useSpecialist() {
   const { display, reapply } = useSpecialistImport({
     draft,
     opponent: target,
+    featured: computed(() => matchup.value.featured),
+    // Browsing another matchup pauses the import, but never decides who gets a slot.
+    laneOpponent: laneTarget,
+    laneFeatured: computed(
+      () => matchupGames(history.value?.games ?? [], laneTarget.value?.id ?? 0, lane.value).featured
+    ),
     priors,
+    // With a data source that has no role statistics there is nothing to wait for.
+    statisticsExpected: computed(() => suppliesRoleStatistics(effectiveSource.value)),
     history,
-    visible,
-    featured: computed(() => matchup.value.featured)
+    visible
   })
   return {
     history,
@@ -219,7 +238,9 @@ export function useSpecialist() {
     target,
     visible,
     key,
-    pendingMid,
+    lane,
+    assumedLane,
+    pendingLane,
     pin,
     pinned,
     matchup,

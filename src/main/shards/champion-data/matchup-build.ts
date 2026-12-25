@@ -1,3 +1,4 @@
+import { MATCHUP_LOADOUT_SECTIONS } from '@shared/types/counter-intel'
 import type {
   OpggBuildPickItem,
   OpggRuneBuild,
@@ -504,4 +505,107 @@ export function isPlausibleMatchupBuild(data: unknown, matchupGames: number): bo
   if (observed.length < 2) return false
 
   return observed.filter((games) => isCohortAlignedWithMatchup(games, matchupGames)).length >= 2
+}
+
+/** 取 counters：优先顶层那张表，没有时取所请求分路自己的那张。 */
+function readMatchupCounters(data: unknown, apiPosition: string): unknown[] {
+  const counters = readArrayField(data, 'counters')
+  if (counters.length) return counters
+  const position = readArrayField(readField(data, 'summary'), 'positions').find(
+    (item) => String(readField(item, 'name') ?? '').toLowerCase() === apiPosition.toLowerCase()
+  )
+  return readArrayField(position, 'counters')
+}
+
+/** counters[].win 始终是“被请求的基准英雄”胜场；这里基准就是我方英雄，不能取补。 */
+function readMatchupAnchor(
+  counters: unknown[],
+  opponentChampionId: number
+): { play: number; win: number } | null {
+  const hit = counters.find((item) => readField(item, 'champion_id') === opponentChampionId)
+  const play = readField(hit, 'play')
+  const win = readField(hit, 'win')
+  return typeof play === 'number' && typeof win === 'number' && play > 0 && win >= 0 && win <= play
+    ? { play, win }
+    : null
+}
+
+export interface MatchupBuildVerification {
+  /**
+   * 对位胜负：target 响应的 counters 里有该对手就取那一项（与构筑是否通过校验无关）；
+   * 冷门对位通过互证时取召唤师技能区块汇总；两者都没有为 null。
+   */
+  meta: { play: number; win: number } | null
+  /** 已逐区核对的 overlay；targetVerified 为 false 时必为 null。 */
+  overlay: MatchupOverlayData | null
+  parsedSections: MatchupSectionKey[]
+  targetVerified: boolean
+  /** 冷门对位（对手不在两份 counters 里）走母体互证时的估计；否则为 null。 */
+  unanchored: UnanchoredMatchupEstimate | null
+  /** 以下三项只供拒绝日志排障。 */
+  targetAnchor: { play: number; win: number } | null
+  baselineAnchor: { play: number; win: number } | null
+  baselineCounters: unknown[]
+}
+
+/**
+ * 同一人群的两份响应（带 target_champion 的一份、不带的基线一份）→ 这份对位数据是否可信。
+ * 每个人群都走这同一套校验，放宽人群（matchup-population.ts）时也不例外：
+ * ① 对手在两份 counters 里都有时，两处场次须属于同一快照（resolveComparableMatchupGames）；
+ * ② 两份里都没有（counters 只收前 60 个对手）时改用区块母体互证（estimateUnanchoredMatchup）；
+ *    只有一份里有则无从比较，直接不通过；
+ * ③ 至少两个区块的母体贴近对位场次（isPlausibleMatchupBuild），再逐区对照基线，留下通过的区块
+ *    （buildVerifiedMatchupOverlay）；通过的区块不足两个时整份不下发。
+ */
+export function verifyMatchupBuild(
+  targetData: unknown,
+  genericData: unknown,
+  query: { opponentChampionId: number; apiPosition: string }
+): MatchupBuildVerification {
+  const baselineCounters = readMatchupCounters(genericData, query.apiPosition)
+  const targetAnchor = readMatchupAnchor(
+    readMatchupCounters(targetData, query.apiPosition),
+    query.opponentChampionId
+  )
+  const baselineAnchor = readMatchupAnchor(baselineCounters, query.opponentChampionId)
+  let matchupGames =
+    targetAnchor && baselineAnchor
+      ? resolveComparableMatchupGames(targetAnchor.play, baselineAnchor.play)
+      : null
+
+  // 对手不在两份 counters 里（OP.GG 只收前 60 个对手，冷门对位天然无锚点）：
+  // 改用"区块母体互证"——各区母体彼此对齐且相对通用显著缩小，同样能证明 target 生效；
+  // 估计场次还不能超过基线 counters 榜上最少的一项（榜外的对手不该比榜上的多）。
+  let unanchored: UnanchoredMatchupEstimate | null = null
+  if (!targetAnchor && !baselineAnchor) {
+    unanchored = estimateUnanchoredMatchup(targetData, genericData, baselineCounters)
+    if (unanchored) matchupGames = unanchored.games
+  }
+
+  let overlay: MatchupOverlayData | null = null
+  let parsedSections: MatchupSectionKey[] = []
+  let targetVerified = false
+  if (matchupGames && isPlausibleMatchupBuild(targetData, matchupGames)) {
+    const built = buildVerifiedMatchupOverlay(targetData, genericData, matchupGames)
+    parsedSections = built.parsedSections
+    targetVerified = parsedSections.length >= 2
+    overlay = targetVerified ? built.overlay : null
+  }
+
+  return {
+    // 冷门对位无 counters 胜负时，用召唤师技能区块的汇总胜负作为对位元信息（同一母体的划分）
+    meta: targetAnchor ?? (targetVerified ? (unanchored?.meta ?? null) : null),
+    overlay,
+    parsedSections,
+    targetVerified,
+    unanchored,
+    targetAnchor,
+    baselineAnchor,
+    baselineCounters
+  }
+}
+
+/** 已核对的区块是否凑齐了自动写入客户端所需的全部六项（与窗口的判断用同一张表）。 */
+export function isCompleteMatchupLoadout(parsedSections: readonly string[]): boolean {
+  return MATCHUP_LOADOUT_SECTIONS.every((section) => parsedSections.includes(section))
 }

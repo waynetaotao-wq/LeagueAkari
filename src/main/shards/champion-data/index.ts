@@ -73,7 +73,11 @@ export class ChampionDataMain implements IAkariShardInitDispose {
           default: this.settings.preferredSource,
           schema: z.enum(['opgg', 'qq101', 'lolps'])
         },
-        preferences: { default: this.settings.preferences, schema: preferencesSchema }
+        preferences: { default: this.settings.preferences, schema: preferencesSchema },
+        widenMatchupPopulation: {
+          default: this.settings.widenMatchupPopulation,
+          schema: z.boolean()
+        }
       },
       this.settings
     )
@@ -125,7 +129,8 @@ export class ChampionDataMain implements IAkariShardInitDispose {
     await this._migrateRegionTierDefaults()
     this._mobxUtils.propSync(ChampionDataMain.id, 'settings', this.settings, [
       'preferredSource',
-      'preferences'
+      'preferences',
+      'widenMatchupPopulation'
     ])
     this._mobxUtils.propSync(ChampionDataMain.id, 'state', this.state, [
       'availability',

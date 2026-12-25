@@ -4,12 +4,13 @@ import {
   groupPurchases,
   inGameBuild,
   matchupGames,
-  milestones
+  milestones,
+  newerSkipped
 } from '@renderer-shared/components/specialist-builds/build-view'
 import type { SpecialistCatalogue, SpecialistGame } from '@shared/shards/specialist-builds'
 import { describe, expect, it } from 'vitest'
 
-import { selectOpponent, zedDraft } from './draft'
+import { chosenByHand, describeCard, selectOpponent, zedDraft } from './draft'
 
 const queue = { gameMode: 'CLASSIC', mapId: 11 }
 function session() {
@@ -34,14 +35,17 @@ function session() {
 }
 
 describe('mid Zed champ select', () => {
-  it('uses the actual seat after trades, accepts own active hover, and stays out of other modes and lanes', () => {
+  it('uses the actual seat after trades, accepts own active hover, and stays out of other modes', () => {
     const s = session()
-    expect(zedDraft('ChampSelect', s, queue)).toBeTruthy()
+    expect(zedDraft('ChampSelect', s, queue)).toMatchObject({ lane: 'middle', assumedLane: false })
     expect(zedDraft('GameStart', s, queue)).toBeNull()
     expect(zedDraft('ChampSelect', s, { gameMode: 'KIWI', mapId: 12 })).toBeNull()
     expect(zedDraft('ChampSelect', { ...s, isSpectating: true }, queue)).toBeNull()
-    s.myTeam[0].assignedPosition = 'top'
-    expect(zedDraft('ChampSelect', s, queue)).toBeNull()
+    // Zed in another lane is still Zed: the card follows that lane instead of hiding.
+    for (const lane of ['top', 'jungle', 'bottom', 'utility']) {
+      s.myTeam[0].assignedPosition = lane
+      expect(zedDraft('ChampSelect', s, queue)).toMatchObject({ lane, assumedLane: false })
+    }
     s.myTeam[0].assignedPosition = 'middle'
     s.myTeam[0].championId = 13
     expect(zedDraft('ChampSelect', s, queue)).toBeNull()
@@ -100,11 +104,218 @@ describe('mid Zed champ select', () => {
   })
 })
 
+// Darius 122 (top), Lee Sin 64 (jungle), Ahri 103 (mid), Jinx 222 (bottom), Thresh 412 (support).
+const lanePriors = {
+  122: { top: 0.96, jungle: 0.04 },
+  64: { jungle: 0.97, top: 0.03 },
+  103: { middle: 0.98, bottom: 0.02 },
+  222: { bottom: 0.99, middle: 0.01 },
+  412: { utility: 0.99 }
+}
+function laneSession(myLane: string, enemyLanes: string[] = ['', '', '', '', '']) {
+  const enemies = [122, 64, 103, 222, 412]
+  return {
+    id: 'draft',
+    gameId: 7,
+    localPlayerCellId: 2,
+    isSpectating: false,
+    myTeam: [{ championId: 238, cellId: 2, assignedPosition: myLane, championPickIntent: 0 }],
+    theirTeam: enemies.map((championId, i) => ({
+      championId,
+      cellId: 5 + i,
+      assignedPosition: enemyLanes[i]
+    })),
+    actions: [
+      [2, 5, 6, 7, 8, 9].map((actorCellId, i) => ({
+        type: 'pick',
+        actorCellId,
+        championId: i ? enemies[i - 1] : 238,
+        completed: true,
+        isInProgress: false
+      }))
+    ]
+  }
+}
+
+describe('Zed champ select in any lane', () => {
+  it('takes the one enemy seat the client places in my lane, and waits while that seat only hovers', () => {
+    const s = laneSession('top', ['top', 'jungle', 'middle', 'bottom', 'utility'])
+    const current = () => zedDraft('ChampSelect', s, queue)!
+    expect(selectOpponent(current(), 0, null)).toEqual({ id: 122, reason: 'assigned' })
+    // The enemy mid is locked and would be the answer in a mid game: never for a top laner.
+    expect(current().eligible).toEqual([])
+    s.actions[0][1].completed = false
+    s.actions[0][1].isInProgress = true
+    expect(current()).toMatchObject({ pendingLane: true, assigned: null })
+    expect(selectOpponent(current(), 0, lanePriors)).toBeNull()
+    // Two seats claiming my lane prove nothing either.
+    s.actions[0][1].completed = true
+    s.theirTeam[2].assignedPosition = 'top'
+    expect(selectOpponent(current(), 0, lanePriors)).toBeNull()
+    expect(current().pendingLane).toBe(false)
+  })
+
+  it.each([
+    ['top', 122],
+    ['jungle', 64],
+    ['middle', 103],
+    ['bottom', 222],
+    ['utility', 412]
+  ] as const)('predicts the enemy of my own lane (%s) from the role statistics', (lane, enemy) => {
+    const s = laneSession(lane)
+    const draft = zedDraft('ChampSelect', s, queue)!
+    expect(draft.eligible).toEqual([122, 64, 103, 222, 412])
+    expect(selectOpponent(draft, 0, lanePriors)).toEqual({ id: enemy, reason: 'predicted' })
+  })
+
+  it('leaves enemies the client places in another lane out of the prediction', () => {
+    // No seat carries top. The likeliest top laner is assigned jungle, so it cannot be mine.
+    const s = laneSession('top', ['jungle', '', 'middle', '', ''])
+    const draft = zedDraft('ChampSelect', s, queue)!
+    expect(draft.eligible).toEqual([64, 222, 412])
+    expect(selectOpponent(draft, 0, lanePriors)).toBeNull()
+    expect(selectOpponent(draft, 0, { ...lanePriors, 64: { top: 0.6, jungle: 0.4 } })).toEqual({
+      id: 64,
+      reason: 'predicted'
+    })
+  })
+
+  it('keeps a manual target from the panel and the card preview working outside mid', () => {
+    const s = laneSession('top', ['top', 'jungle', 'middle', 'bottom', 'utility'])
+    const key = zedDraft('ChampSelect', s, queue)!.key
+    const observed = {
+      key,
+      lane: 'top',
+      target: { championId: 103, source: 'manual' as const, probability: null },
+      priors: lanePriors
+    }
+    const shared = () => zedDraft('ChampSelect', s, queue, observed)!
+    expect(selectOpponent(shared(), 0, null)).toEqual({ id: 103, reason: 'manual' })
+    expect(selectOpponent(shared(), 222, null)).toEqual({ id: 222, reason: 'preview' })
+    expect(selectOpponent(shared(), 0, null)).toEqual({ id: 103, reason: 'manual' })
+    // The manual target belonged to another game.
+    s.gameId = 8
+    expect(selectOpponent(shared(), 0, null)).toEqual({ id: 122, reason: 'assigned' })
+  })
+
+  it('follows a lane switch made in the matchup panel instead of the seat the client assigned', () => {
+    const s = laneSession('top', ['top', 'jungle', 'middle', 'bottom', 'utility'])
+    const key = zedDraft('ChampSelect', s, queue)!.key
+    const panel = (lane: string) => ({ key, lane, target: null, priors: lanePriors })
+    const follow = (lane: string) => zedDraft('ChampSelect', s, queue, panel(lane))!
+    expect(follow('middle')).toMatchObject({ lane: 'middle', assumedLane: false })
+    expect(selectOpponent(follow('middle'), 0, null)).toEqual({ id: 103, reason: 'assigned' })
+    expect(selectOpponent(follow('top'), 0, null)).toEqual({ id: 122, reason: 'assigned' })
+    // An observation left over from another draft says nothing about this one.
+    const stale = { ...panel('middle'), key: 'another-draft|1' }
+    expect(zedDraft('ChampSelect', s, queue, stale)!.lane).toBe('top')
+  })
+
+  it('still shows the card with no lane at all, guessing mid and saying it is a guess', () => {
+    const s = laneSession('')
+    const draft = zedDraft('ChampSelect', s, queue)!
+    expect(draft).toMatchObject({ lane: 'middle', assumedLane: true })
+    expect(selectOpponent(draft, 0, lanePriors)).toEqual({ id: 103, reason: 'predicted' })
+    expect(selectOpponent(draft, 0, null)).toBeNull()
+    // Even a seat the client calls mid is only a guess while my own lane is unknown.
+    s.theirTeam[2].assignedPosition = 'middle'
+    expect(selectOpponent(zedDraft('ChampSelect', s, queue)!, 0, null)).toEqual({
+      id: 103,
+      reason: 'predicted'
+    })
+    // Choosing a lane in the panel ends the guessing.
+    const observed = { key: draft.key, lane: 'bottom', target: null, priors: lanePriors }
+    expect(zedDraft('ChampSelect', s, queue, observed)).toMatchObject({
+      lane: 'bottom',
+      assumedLane: false
+    })
+  })
+
+  it('describes the card for the log with numbers only', () => {
+    const s = laneSession('top', ['top', 'jungle', 'middle', 'bottom', 'utility'])
+    const draft = zedDraft('ChampSelect', s, queue)!
+    const records = [{ lane: 'top' as const }, { lane: 'middle' as const }]
+    expect(describeCard(draft, selectOpponent(draft, 0, null), records)).toBe(
+      'Card: game=7 lane=top opponent=122 reason=assigned records=2 sameLane=1'
+    )
+    s.actions[0][1].completed = false
+    const waiting = zedDraft('ChampSelect', s, queue)!
+    expect(describeCard(waiting, null, [])).toBe(
+      'Card: game=7 lane=top opponent=none reason=pending records=0 sameLane=0'
+    )
+    const guess = zedDraft('ChampSelect', laneSession(''), queue)!
+    expect(describeCard(guess, null, [])).toContain(
+      'lane=middle(assumed) opponent=none reason=none'
+    )
+    expect(describeCard(null, null, [])).toBe('')
+  })
+
+  it('tells a lane or an opponent the user set by hand in the panel from everything else that changes', () => {
+    type Panel = { lane: string; target?: number; automatic?: number } | null
+    // One reading of the champion select: my seat as the client names it, and the panel.
+    const read = (seat: string, panel: Panel, gameId = 7) => {
+      const s = { ...laneSession(seat), gameId }
+      const key = zedDraft('ChampSelect', s, queue)!.key
+      const id = panel?.target ?? panel?.automatic
+      const target = id
+        ? {
+            championId: id,
+            source: panel?.target ? ('manual' as const) : ('automatic' as const),
+            probability: panel?.target ? null : 0.9
+          }
+        : null
+      return zedDraft(
+        'ChampSelect',
+        s,
+        queue,
+        panel ? { key, lane: panel.lane, target, priors: lanePriors } : undefined
+      )!
+    }
+    const nothing = { opponent: false, lane: false }
+    const lane = { opponent: false, lane: true }
+    const opponent = { opponent: true, lane: false }
+    const top = { lane: 'top' }
+
+    // The opponent: named, or changed to another one. Not cleared, and not an automatic target.
+    expect(chosenByHand(read('top', top), read('top', { ...top, target: 122 }))).toEqual(opponent)
+    expect(
+      chosenByHand(read('top', { ...top, target: 122 }), read('top', { ...top, target: 64 }))
+    ).toEqual(opponent)
+    expect(
+      chosenByHand(read('top', { ...top, target: 122 }), read('top', { ...top, target: 122 }))
+    ).toEqual(nothing)
+    expect(chosenByHand(read('top', { ...top, target: 122 }), read('top', top))).toEqual(nothing)
+    expect(chosenByHand(read('top', top), read('top', { ...top, automatic: 122 }))).toEqual(nothing)
+    expect(chosenByHand(read('top', null), read('top', { ...top, target: 122 }))).toEqual(opponent)
+
+    // The lane: picked where the client names none, switched away from the seat, switched again,
+    // and switched back to the seat.
+    expect(chosenByHand(read('', { lane: '' }), read('', top))).toEqual(lane)
+    expect(chosenByHand(read('top', top), read('top', { lane: 'middle' }))).toEqual(lane)
+    expect(chosenByHand(read('top', { lane: 'middle' }), read('top', { lane: 'bottom' }))).toEqual(
+      lane
+    )
+    expect(chosenByHand(read('top', { lane: 'middle' }), read('top', top))).toEqual(lane)
+    // The panel only starts to show the seat, or closes: nobody chose anything.
+    expect(chosenByHand(read('top', null), read('top', top))).toEqual(nothing)
+    expect(chosenByHand(read('top', { lane: 'middle' }), read('top', null))).toEqual(nothing)
+    expect(chosenByHand(read('top', top), read('top', top))).toEqual(nothing)
+    // The client names or changes the seat and the panel follows it.
+    expect(chosenByHand(read('', { lane: '' }), read('top', top))).toEqual(nothing)
+    expect(chosenByHand(read('top', top), read('middle', { lane: 'middle' }))).toEqual(nothing)
+    // Another champion select, or no earlier reading.
+    expect(chosenByHand(read('', { lane: '' }, 7), read('', top, 8))).toEqual(nothing)
+    expect(chosenByHand(null, read('', top))).toEqual(nothing)
+    expect(chosenByHand(read('', top), null)).toEqual(nothing)
+  })
+})
+
 const game: SpecialistGame = {
   startedAt: 1700000000,
   duration: 2100,
   won: false,
   side: 'RED',
+  lane: 'middle',
   opponentId: 13,
   patch: '16.24',
   source: 'both',
@@ -199,5 +410,44 @@ describe('matchup card', () => {
     expect(path.changes.slice(-2)).toEqual(game.purchases!.slice(-2))
     expect(path.sales).toEqual([{ minute: 25, itemId: 6699, action: 'sell' }])
     expect(milestones(null, catalogue, () => 0)).toEqual({ buys: [], sales: [], changes: [] })
+  })
+
+  it('shows a game from my own lane first, then a mid game, and a jungle game last', () => {
+    const mid = game
+    const top = { ...game, lane: 'top' as const, startedAt: game.startedAt - 9000 }
+    const jungle = { ...game, lane: 'jungle' as const, startedAt: game.startedAt + 9000 }
+    const games = [mid, top, jungle]
+    // The list stays newest first whatever the lane.
+    expect(matchupGames(games, 13, 'top').rows).toEqual([jungle, mid, top])
+    expect(matchupGames(games, 13, 'top').featured).toBe(top)
+    expect(matchupGames(games, 13, 'middle').featured).toBe(mid)
+    expect(matchupGames(games, 13, 'bottom').featured).toBe(mid)
+    expect(matchupGames(games, 13, 'jungle').featured).toBe(jungle)
+    expect(matchupGames(games, 13).featured).toBe(mid)
+    expect(matchupGames([jungle, top], 13, 'bottom').featured).toBe(top)
+    // Never another champion's game, whatever lane it was played in.
+    expect(matchupGames([{ ...top, opponentId: 105 }], 13, 'top').featured).toBeNull()
+    // An incomplete game of my lane gives way to a complete mid game, and is not called newer.
+    const partial = { ...top, runes: null }
+    const fallback = matchupGames([mid, partial], 13, 'top')
+    expect(fallback.featured).toBe(mid)
+    expect(newerSkipped(fallback.rows, fallback.featured)).toBe(false)
+    const recent = { ...mid, startedAt: mid.startedAt + 100, purchases: null }
+    expect(newerSkipped([recent, mid, top], mid)).toBe(true)
+    expect(newerSkipped([mid, top], top)).toBe(false)
+  })
+
+  it('keeps the lane order during a game and compares only games from one lane', () => {
+    const top = { ...game, lane: 'top' as const, startedAt: game.startedAt - 9000 }
+    const games = [game, top]
+    expect(inGameBuild(games, 13, null, [], 'top').featured).toBe(top)
+    expect(inGameBuild(games, 13, null, [], null).featured).toBe(game)
+    expect(inGameBuild(games, 13, null, [top.startedAt], 'top').featured).toBe(game)
+    expect(inGameBuild(games, 13, game.startedAt, [], 'top')).toMatchObject({
+      featured: game,
+      selected: true
+    })
+    expect(compareGames(top, [...games, { ...top, startedAt: 5 }], () => true).count).toBe(2)
+    expect(compareGames(game, games, () => true).count).toBe(1)
   })
 })

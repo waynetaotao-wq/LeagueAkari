@@ -1,4 +1,4 @@
-import type { SpecialistGame } from '@shared/shards/specialist-builds'
+import type { SpecialistGame, SpecialistLane } from '@shared/shards/specialist-builds'
 import { z } from 'zod'
 
 import { readRpcResult, readToolResult } from './opgg-protocol'
@@ -7,6 +7,14 @@ import { SourceError, type SpecialistFetch, request } from './transport'
 
 const endpoint = 'https://mcp-api.op.gg/mcp'
 const protocolVersion = '2025-06-18'
+// This provider's names for the five positions.
+const positions = new Map<string, SpecialistLane>([
+  ['TOP', 'top'],
+  ['JUNGLE', 'jungle'],
+  ['MID', 'middle'],
+  ['ADC', 'bottom'],
+  ['SUPPORT', 'utility']
+])
 const stats = z.object({
   kill: z.int(),
   death: z.int(),
@@ -82,13 +90,15 @@ export function readOpggHistory(data: unknown): OpggEntry[] {
     const [p] = game.participants
     if (!isSpecialist('opgg', p.summoner.puuid)) throw new SourceError()
     verified = true
-    if (p.position !== 'MID' || p.champion_id !== 238) continue
+    const lane = positions.get(p.position)
+    if (!lane || p.champion_id !== 238) continue
     entries.push({
       gameId: game.id,
       endedAt: game.created_at,
       summary: {
         startedAt: Math.floor(Date.parse(game.created_at) / 1000) - game.game_length_second,
         duration: game.game_length_second,
+        lane,
         side: p.team_key,
         won: p.stats.result === 'WIN',
         kills: p.stats.kill,
@@ -125,16 +135,17 @@ export function readOpggGame(data: unknown, entry: OpggEntry): SpecialistGame | 
     return null
   const players = game.teams.flatMap((t) => t.participants)
   const targets = players.filter((p) => p.is_target)
-  const mids = players.filter((p) => p.position === 'MID')
+  // The detail has to repeat the lane of the summary and hold exactly one enemy in it.
+  const laners = players.filter((p) => positions.get(p.position) === me.lane)
   const [self] = targets
-  const enemy = mids.find((p) => p.team_key !== me.side)
+  const enemy = laners.find((p) => p.team_key !== me.side)
   if (
     targets.length !== 1 ||
     !self ||
     self.team_key !== me.side ||
     self.champion_id !== 238 ||
-    self.position !== 'MID' ||
-    mids.length !== 2 ||
+    !laners.includes(self) ||
+    laners.length !== 2 ||
     !enemy ||
     new Set(players.map((p) => p.champion_id)).size !== 10
   )

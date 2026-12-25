@@ -6,10 +6,11 @@ import {
   ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES,
   type OngoingGameDraftHistory,
   type OngoingGameDraftQueueId,
+  describeDraftRequestFailure,
   validDraftGames
 } from '@shared/shards/ongoing-game'
 import { isAbortError } from '@shared/utils/queue-keeper'
-import { compareStructural, runInAction } from 'mobx'
+import { compareStructural, makeAutoObservable, observableRef, runInAction } from 'mobx'
 
 import { ONGOING_GAME_MAIN_NAMESPACE, type OngoingGameMainContext } from './context'
 import type { OngoingHistoryPages } from './history-pages'
@@ -22,6 +23,25 @@ type DraftHistoryContext = {
   source: 'sgp' | 'lcu'
   ready: boolean
   players: string[]
+}
+
+/**
+ * [lolps] 「这些也是我的号」：用户亲手勾选的本人其他账号。
+ *
+ * 选人助手把这些账号的排位战绩和登录账号的一起读，算作本人的英雄池。这里只是一张名单：
+ * 由选人记录（draft-journal）在用户勾选或取消时写入，默认是空的。没有被勾选的账号永远不会
+ * 出现在这里，也就不会被读取；名单里和当前登录大区不同的账号同样不读。
+ */
+export class DraftOwnAccountLinks {
+  accounts: ReadonlyArray<{ puuid: string; sgpServerId: string }> = []
+
+  set(accounts: ReadonlyArray<{ puuid: string; sgpServerId: string }>) {
+    this.accounts = accounts
+  }
+
+  constructor() {
+    makeAutoObservable(this, { accounts: observableRef })
+  }
 }
 
 /** A mode-specific scouting sample, independent of the match-card filter and load count. */
@@ -100,6 +120,24 @@ export class OngoingGameDraftHistoryLoader {
         ...session.myTeam.filter((member) => member.puuid !== self).map((member) => member.puuid)
       ].filter((puuid) => publicIds.includes(puuid))
     }
+    // [lolps] The user's own other accounts, ticked by the user, on the server logged in to.
+    // They are read exactly like the logged-in account. An account that sits in this very
+    // champion select is being played by somebody else right now and is left alone.
+    const server = sgp.state.availability?.sgpServerId
+    const seated = new Set([...session.myTeam, ...session.theirTeam].map((member) => member.puuid))
+    const linked =
+      self && server
+        ? (this._context.draftOwnAccountLinks?.accounts ?? [])
+            .filter(
+              (account) =>
+                account.sgpServerId === server &&
+                Boolean(account.puuid) &&
+                account.puuid !== self &&
+                !seated.has(account.puuid)
+            )
+            .map((account) => account.puuid)
+        : []
+    players = [...new Set([...players, ...linked.toSorted()])]
     const source = state.apiShouldUse
     const auth = leagueClient.state.auth
     return {
@@ -275,8 +313,12 @@ export class OngoingGameDraftHistoryLoader {
       if (!isCurrent()) return
       // Explicit retries retain any pages already read; never label transport errors as no history.
       this._setStatus(puuid, 'error')
+      // [lolps] The source, the queue and how the request failed. Not whose history it was, and
+      // not the error itself: its address names the account.
       if (!isAbortError(error))
-        logger.warn('Draft history query failed', context.source, puuid, error)
+        logger.warn(
+          `Draft history query failed: source=${context.source} queue=${context.queueId} ${describeDraftRequestFailure(error)}`
+        )
     } finally {
       clearTimeout(timeout)
       if (this._requests.get(puuid) === token) this._requests.delete(puuid)

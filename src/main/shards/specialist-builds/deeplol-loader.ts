@@ -1,4 +1,4 @@
-import type { SpecialistGame } from '@shared/shards/specialist-builds'
+import type { SpecialistGame, SpecialistLane } from '@shared/shards/specialist-builds'
 import { z } from 'zod'
 
 import {
@@ -13,6 +13,14 @@ import {
 import { SourceError, type SpecialistFetch, request } from './transport'
 
 const host = 'https://b2c-api-cdn.deeplol.gg'
+// This provider's names for the five positions.
+const positions = new Map<string, SpecialistLane>([
+  ['Top', 'top'],
+  ['Jungle', 'jungle'],
+  ['Middle', 'middle'],
+  ['Bot', 'bottom'],
+  ['Supporter', 'utility']
+])
 const gameId = z.string().regex(/^KR_\d{6,16}$/)
 const profile = z.object({
   summoner_basic_info_dict: z.object({
@@ -103,19 +111,20 @@ export function readDeepGame(
   const ownIndex = seats.findIndex((p) => p.puu_id === puuid)
   if (ownIndex < 0 || !isSpecialist('deeplol', puuid)) throw new SourceError()
   const own = seats[ownIndex]
-  if (own.champion_id !== 238 || own.position !== 'Middle') return null
+  // His lane in that game. Both position fields have to agree on who held it.
+  const held = own.position
+  const lane = positions.get(held)
+  if (own.champion_id !== 238 || !lane) return null
   // Older pages omit stats_position for every participant. In that format require
   // a complete, unambiguous 1:1 lane assignment for both teams.
   if (seats.every((p) => p.stats_position == null)) {
-    const lanes = ['Top', 'Jungle', 'Middle', 'Bot', 'Supporter']
     for (const side of ['BLUE', 'RED']) {
       const roles = new Set(seats.filter((p) => p.side === side).map((p) => p.position))
-      if (!lanes.every((lane) => roles.has(lane))) return null
+      if (![...positions.keys()].every((name) => roles.has(name))) return null
     }
   } else if (
     seats.some(
-      (p) =>
-        p.stats_position == null || (p.position === 'Middle') !== (p.stats_position === 'Middle')
+      (p) => p.stats_position == null || (p.position === held) !== (p.stats_position === held)
     )
   )
     return null
@@ -126,9 +135,9 @@ export function readDeepGame(
     seats.some((p) => p.is_win !== (p.side === 'BLUE' ? b.blue_win : !b.blue_win))
   )
     return null
-  const mids = seats.filter((p) => p.position === 'Middle' || p.stats_position === 'Middle')
-  const enemy = mids.find((p) => p.side !== own.side)
-  if (mids.length !== 2 || !enemy || enemy.position !== 'Middle') return null
+  const laners = seats.filter((p) => p.position === held || p.stats_position === held)
+  const enemy = laners.find((p) => p.side !== own.side)
+  if (laners.length !== 2 || !enemy || enemy.position !== held) return null
   const p = player.parse(roster[ownIndex])
   if (p.is_runaway || p.riot_id_name !== 'Zed' || p.riot_id_tag_line !== '99KR1') return null
   const r = p.rune_detail_dict
@@ -146,6 +155,7 @@ export function readDeepGame(
     duration: b.game_duration,
     patch: b.game_version,
     source: 'deeplol',
+    lane,
     opponentId: enemy.champion_id,
     side: p.side,
     won: p.is_win,

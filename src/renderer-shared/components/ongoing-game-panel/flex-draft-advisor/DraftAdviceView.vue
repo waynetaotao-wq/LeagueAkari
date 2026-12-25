@@ -21,7 +21,7 @@
                     visible: context.enemies.length,
                     mode: modeName
                   })
-            }}
+            }}<span v-if="linkedLine"> · {{ linkedLine }}</span>
           </div>
         </div>
       </div>
@@ -61,6 +61,12 @@
             )
           "
           @update:value="emit('update:selectedOpponent', $event)"
+        />
+        <DraftOwnAccounts
+          v-if="ownAccounts?.length"
+          :accounts="ownAccounts"
+          :hide-names="hideAccountNames"
+          @link="(puuid, linked) => emit('linkAccount', puuid, linked)"
         />
         <NButton size="small" secondary :aria-expanded="expanded" @click="expanded = !expanded">
           {{ t(expanded ? 'ongoingGame.flexDraft.collapse' : 'ongoingGame.flexDraft.details') }}
@@ -306,6 +312,13 @@
       }}</NButton>
     </div>
 
+    <DraftScoreboard
+      v-if="scoreboard"
+      :scoreboard="scoreboard"
+      :champion-names="championNames"
+      :initially-open="scoreboardOpen"
+    />
+
     <div v-if="expanded" class="draft-details">
       <div class="draft-pool-editor">
         <span>{{ t('ongoingGame.flexDraft.myPool') }}</span>
@@ -448,10 +461,15 @@
 
 <script setup lang="ts">
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
+import type { DraftOwnAccount } from '@shared/shards/draft-journal'
+import type { DraftScoreboard as DraftScoreboardData } from '@shared/shards/draft-journal/scoreboard'
 import { TranslationComponent, useTranslation } from 'i18next-vue'
 import { NButton, NSelect, useThemeVars } from 'naive-ui'
 import { computed, ref, watch } from 'vue'
 
+import DraftOwnAccounts from './DraftOwnAccounts.vue'
+import DraftScoreboard from './DraftScoreboard.vue'
+import { guessLaneOpponent, pickVersus } from './advice-journal'
 import { type BlindBanAdvice, championOpponent } from './blind-model'
 import {
   DRAFT_ROLES,
@@ -497,6 +515,18 @@ const props = defineProps<{
   loadedPlayers: number
   historyStatuses: Record<string, DraftHistoryStatus>
   historyScans: Record<string, { source: 'sgp' | 'lcu'; scannedCount: number }>
+  /** [lolps] The user's other accounts on this server ("these are mine too"); none = no control. */
+  ownAccounts?: DraftOwnAccount[]
+  hideAccountNames?: boolean
+  /**
+   * What the ticked accounts add to the own pool: how many of them added games and how many
+   * games, how many added only champion mastery, out of how many ticked. Null = nothing to say
+   * (nothing ticked, or still being read).
+   */
+  linkedEvidence?: { ticked: number; accounts: number; games: number; masteryOnly: number } | null
+  /** What the stored champion selects add up to; absent = not shown. */
+  scoreboard?: DraftScoreboardData | null
+  scoreboardOpen?: boolean
 }>()
 const emit = defineEmits<{
   'update:selectedRole': [value: DraftRole | null]
@@ -504,6 +534,7 @@ const emit = defineEmits<{
   'update:comfortable': [value: number[] | null]
   retry: []
   retryHistories: []
+  linkAccount: [puuid: string, linked: boolean]
 }>()
 const { t } = useTranslation()
 const MODE_KEYS: Record<DraftContext['queueId'], string> = {
@@ -527,6 +558,29 @@ function historyLabel(puuid: string) {
     : modeName.value
 }
 const ownGames = computed(() => props.histories[props.context.self.puuid]?.games ?? 0)
+/**
+ * How much of the own pool came from the user's ticked other accounts, said in one line: the
+ * games they added; that an account added nothing but champion mastery; or that it added nothing.
+ */
+const linkedLine = computed(() => {
+  const evidence = props.linkedEvidence
+  if (!evidence) return ''
+  if (evidence.games > 0)
+    return t(
+      evidence.masteryOnly
+        ? 'ongoingGame.flexDraft.linkedEvidenceWithMastery'
+        : 'ongoingGame.flexDraft.linkedEvidence',
+      evidence
+    )
+  return t(
+    evidence.masteryOnly
+      ? 'ongoingGame.flexDraft.linkedEvidenceMasteryOnly'
+      : 'ongoingGame.flexDraft.linkedEvidenceNone',
+    evidence
+  )
+})
+/** The same guess the record and the other windows get: see advice-journal. */
+const opponentGuess = computed(() => guessLaneOpponent(props.context, props.target))
 /** "NA Gold" / "Worldwide Gold": whose games the lanes' statistics describe. */
 const laneSource = computed(() => {
   const statistics = props.laneStatistics
@@ -691,12 +745,8 @@ const championOptions = computed(() =>
 )
 const targetLabel = computed(() => {
   if (isBlind.value) {
-    const lockedIds = new Set(props.context.enemies.map((slot) => slot.lockedChampionId))
     // The likely lane opponents among the champions the other side has locked in.
-    const likely = props.target.champions.filter((row) => lockedIds.has(row.championId))
-    const named = likely.filter((row) => row.weight >= 0.1).slice(0, 2)
-    // Locked champions that hardly belong in this lane leave it as open as before.
-    const source = props.target.source === 'mixed' && !named.length ? 'lane' : props.target.source
+    const { likely, named, source } = opponentGuess.value
     return t(`ongoingGame.flexDraft.blindTargetSources.${source}`, {
       champion: likely.length ? championName(likely[0].championId) : '',
       rate: likely.length ? percent(likely[0].weight) : 0,
@@ -717,14 +767,7 @@ const targetLabel = computed(() => {
  * The champion the other side has locked into the local player's lane, once that is settled:
  * from then on a card can say the matchup's own numbers instead of a general leaning.
  */
-const settledOpponent = computed(() => {
-  const top = props.target.champions[0]
-  return top &&
-    top.weight >= 0.9 &&
-    props.context.enemies.some((slot) => slot.lockedChampionId === top.championId)
-    ? top.championId
-    : 0
-})
+const settledOpponent = computed(() => opponentGuess.value.settled)
 /** The place of a card among the ranked ones: unranked cards carry no number and use none. */
 function rankOf(index: number) {
   return props.picks.slice(0, index + 1).filter((pick) => pick.score !== null).length
@@ -737,14 +780,12 @@ function outlookLabel(pick: PickAdvice) {
         ? 'ongoingGame.flexDraft.loading'
         : 'ongoingGame.flexDraft.insufficient'
     )
-  const row = settledOpponent.value
-    ? pick.rows.find((item) => item.championId === settledOpponent.value)
-    : undefined
-  if (row && row.winRate !== null && row.games)
+  const versus = pickVersus(pick, settledOpponent.value)
+  if (versus)
     return t('ongoingGame.flexDraft.versus', {
-      champion: championName(row.championId),
-      rate: (row.winRate * 100).toFixed(1),
-      count: row.games
+      champion: championName(versus.championId),
+      rate: (versus.winRate * 100).toFixed(1),
+      count: versus.games
     })
   return t(`ongoingGame.flexDraft.outlook.${pick.outlook}`)
 }

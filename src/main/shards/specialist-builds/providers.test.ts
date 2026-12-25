@@ -194,9 +194,16 @@ describe('KR matchup identification and shop sequence', () => {
       }
     ],
     [
-      'Zed top',
+      'two position fields that disagree on his own lane',
       (f: ReturnType<typeof fixture>) => {
         f.player.position = 'Top'
+      }
+    ],
+    [
+      'a position that is not a lane',
+      (f: ReturnType<typeof fixture>) => {
+        f.player.position = 'Roam'
+        f.player.stats_position = 'Roam'
       }
     ],
     [
@@ -241,6 +248,28 @@ describe('KR matchup identification and shop sequence', () => {
     change(f)
     expect(readDeepGame(f.raw, ref, puuid)).toBeNull()
   })
+
+  it.each([
+    ['Top', 'top', 6],
+    ['Jungle', 'jungle', 10],
+    ['Bot', 'bottom', 7],
+    ['Supporter', 'utility', 9]
+  ] as const)(
+    'accepts Zed outside mid (%s) with the lane he held and the one enemy of that lane',
+    (position, lane, enemy) => {
+      testIdentity()
+      expect(readDeepGame(fixture().raw, ref, puuid)?.lane).toBe('middle')
+      const f = fixture()
+      // He trades places with the ally who held that position.
+      const ally = f.seats.slice(1, 5).find((p) => p.position === position)!
+      ally.position = ally.stats_position = 'Middle'
+      f.player.position = f.player.stats_position = position
+      expect(readDeepGame(f.raw, ref, puuid)).toMatchObject({ lane, opponentId: enemy })
+      // A second enemy claiming that lane leaves no single opponent.
+      f.seats[7].stats_position = position
+      expect(readDeepGame(f.raw, ref, puuid)).toBeNull()
+    }
+  )
 
   it('accepts older records only with complete 5v5 positions and consistent index identity', () => {
     testIdentity()
@@ -369,7 +398,54 @@ describe('KR matchup identification and shop sequence', () => {
 })
 
 describe('OP.GG public MCP', () => {
-  it('negotiates the public protocol, filters to mid Zed and refuses to guess absent build fields', async () => {
+  it('joins a game outside mid only through the one enemy of the same position', () => {
+    testIdentity()
+    const jungle = { ...listed, participants: [{ ...self, position: 'JUNGLE', spells: [11, 4] }] }
+    const [entry] = readOpggHistory({ data: { game_history: [jungle] } })
+    expect(entry.summary).toMatchObject({ lane: 'jungle', spells: [11, 4] })
+    const seat = (team_key: string, champion_id: number, position: string, is_target = false) => ({
+      team_key,
+      champion_id,
+      position,
+      is_target
+    })
+    const teams = [
+      {
+        key: 'BLUE',
+        participants: [
+          seat('BLUE', 238, 'JUNGLE', true),
+          seat('BLUE', 2, 'TOP'),
+          seat('BLUE', 3, 'MID'),
+          seat('BLUE', 4, 'ADC'),
+          seat('BLUE', 5, 'SUPPORT')
+        ]
+      },
+      {
+        key: 'RED',
+        participants: [
+          seat('RED', 64, 'JUNGLE'),
+          seat('RED', 7, 'TOP'),
+          seat('RED', 13, 'MID'),
+          seat('RED', 9, 'ADC'),
+          seat('RED', 10, 'SUPPORT')
+        ]
+      }
+    ]
+    const detail = { data: { game_detail: { ...meta, teams } } }
+    expect(readOpggGame(detail, entry)).toMatchObject({
+      lane: 'jungle',
+      opponentId: 64,
+      source: 'opgg'
+    })
+    // The detail places him in another position, or two enemies in his: no opponent is named.
+    teams[0].participants[0].position = 'MID'
+    expect(readOpggGame(detail, entry)).toBeNull()
+    teams[0].participants[0].position = 'JUNGLE'
+    teams[1].participants[1].position = 'JUNGLE'
+    expect(readOpggGame(detail, entry)).toBeNull()
+  })
+
+  it('negotiates the public protocol, filters to Zed in a known position and refuses to guess absent build fields', async () => {
     testIdentity()
     const teams = ['BLUE', 'RED'].map((key, i) => ({
       key,
@@ -402,7 +478,24 @@ describe('OP.GG public MCP', () => {
           data: {
             game_history: [
               listed,
-              { ...listed, participants: [{ ...self, position: 'TOP' }] },
+              {
+                ...listed,
+                id: 'top=',
+                created_at: '2026-12-13T01:00:00+09:00',
+                participants: [{ ...self, position: 'TOP' }]
+              },
+              {
+                ...listed,
+                id: 'none=',
+                created_at: '2026-12-12T23:00:00+09:00',
+                participants: [{ ...self, position: 'NONE' }]
+              },
+              {
+                ...listed,
+                id: 'other=',
+                created_at: '2026-12-12T21:00:00+09:00',
+                participants: [{ ...self, champion_id: 84 }]
+              },
               { ...listed, game_type: 'FLEXRANKED' }
             ]
           }
@@ -420,8 +513,9 @@ describe('OP.GG public MCP', () => {
       '1.0'
     )
     const history = await loader.history()
-    expect(history).toHaveLength(1)
+    expect(history.map((entry) => entry.summary.lane)).toEqual(['middle', 'top'])
     expect(await loader.game(history[0])).toMatchObject({
+      lane: 'middle',
       opponentId: 13,
       runes: null,
       purchases: null,

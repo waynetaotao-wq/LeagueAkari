@@ -12,12 +12,18 @@ import {
   type StorageMainContext
 } from './context'
 import { StorageDatabaseLifecycle } from './database-lifecycle'
+import { DraftAdviceRecordEntity } from './entities/DraftAdviceRecord'
+import { DraftOwnAccountEntity } from './entities/DraftOwnAccount'
 import { EncounteredGame } from './entities/EncounteredGame'
 import { Metadata } from './entities/Metadata'
 import { RankLogEntry } from './entities/RankLogEntry'
 import { SavedPlayer } from './entities/SavedPlayers'
 import { Setting } from './entities/Settings'
-import { StorageLolpsSchemaLifecycle } from './lolps-schema-lifecycle'
+import {
+  LOLPS_DRAFT_JOURNAL_SCHEMA_VERSION,
+  LOLPS_RANK_LOG_SCHEMA_VERSION,
+  StorageLolpsSchemaLifecycle
+} from './lolps-schema-lifecycle'
 import { StorageState } from './state'
 
 /**
@@ -36,7 +42,7 @@ export class StorageMain implements IAkariShardInitDispose {
   private readonly _context: StorageMainContext
   private readonly _databaseLifecycle: StorageDatabaseLifecycle
   private readonly _lolpsSchemaLifecycle: StorageLolpsSchemaLifecycle
-  private _isLolpsSchemaReady = false
+  private _lolpsSchemaVersion = 0
 
   public readonly state = new StorageState()
 
@@ -44,9 +50,14 @@ export class StorageMain implements IAkariShardInitDispose {
     return this._dataSource
   }
 
-  /** [lolps] 定制版自己的表（上分日志等）是否已建好可用 */
+  /** [lolps] 上分日志的表是否已建好可用（后来版本的表升级失败不影响它） */
   get isLolpsSchemaReady() {
-    return this._isLolpsSchemaReady
+    return this._lolpsSchemaVersion >= LOLPS_RANK_LOG_SCHEMA_VERSION
+  }
+
+  /** [lolps] 选人记录的两张表（定制表结构第 3 版）是否已建好可用 */
+  get isDraftJournalSchemaReady() {
+    return this._lolpsSchemaVersion >= LOLPS_DRAFT_JOURNAL_SCHEMA_VERSION
   }
 
   constructor(
@@ -59,7 +70,15 @@ export class StorageMain implements IAkariShardInitDispose {
       type: 'better-sqlite3',
       database: join(app.getPath('userData'), StorageMain.LEAGUE_AKARI_DB_FILENAME),
       synchronize: false,
-      entities: [Metadata, SavedPlayer, Setting, EncounteredGame, RankLogEntry]
+      entities: [
+        Metadata,
+        SavedPlayer,
+        Setting,
+        EncounteredGame,
+        RankLogEntry,
+        DraftOwnAccountEntity,
+        DraftAdviceRecordEntity
+      ]
     })
 
     this._context = {
@@ -75,7 +94,8 @@ export class StorageMain implements IAkariShardInitDispose {
   async onInit() {
     this._mobxUtils.propSync(StorageMain.id, 'state', this.state, ['usingHigherVersionDb'])
     await this._databaseLifecycle.initialize(this._dataSource)
-    this._isLolpsSchemaReady = await this._lolpsSchemaLifecycle.initialize(this._dataSource)
+    await this._lolpsSchemaLifecycle.initialize(this._dataSource)
+    this._lolpsSchemaVersion = this._lolpsSchemaLifecycle.version
   }
 
   async onDispose() {

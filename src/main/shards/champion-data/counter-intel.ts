@@ -7,6 +7,8 @@ import type {
   CounterIntelRow,
   MatchupBuildParams,
   MatchupBuildResult,
+  MatchupPopulation,
+  MatchupWidenReason,
   RolePriors
 } from '@shared/types/counter-intel'
 import type { PositionType, RegionType, TierType } from '@shared/types/opgg'
@@ -23,14 +25,18 @@ import {
   fetchLaneKillRates
 } from './counter-intel-web'
 import {
-  type UnanchoredMatchupEstimate,
-  buildVerifiedMatchupOverlay,
   estimateBuildSampleGames,
-  estimateUnanchoredMatchup,
-  isPlausibleMatchupBuild,
-  resolveComparableMatchupGames,
-  smallestListedCounterGames
+  isCompleteMatchupLoadout,
+  smallestListedCounterGames,
+  verifyMatchupBuild
 } from './matchup-build'
+import {
+  MATCHUP_WIDEN_MIN_GAMES,
+  isUsableWidenedBuild,
+  matchupWideningLadder,
+  previousMatchupPatch,
+  resolveMatchupLadderRung
+} from './matchup-population'
 
 /**
  * 对位克制助手（Counter Intel）
@@ -50,6 +56,15 @@ const MATCHUP_CACHE_TTL = 10 * 60 * 1000
 /** 未通过校验的对位结果记这么久：期间同一请求原样返回，不再打外网，也不重复记日志。 */
 const MATCHUP_REJECT_TTL = 60 * 1000
 const PRIORS_CACHE_TTL = 10 * 60 * 1000
+/** 改看上个补丁前要看一眼版本列表（每个大区各一份）；列表只在出新补丁时才变，记这么久。 */
+const MATCHUP_VERSIONS_CACHE_TTL = 10 * 60 * 1000
+/** 对位结果最多记这么多份。一组对位会占两到三份（所选人群加一到两档别的人群）。 */
+const MATCHUP_CACHE_LIMIT = 120
+/**
+ * 改看别的人群整段最多等这么久（通常一两秒）。选人时自动写入在等这次答复，来源变慢时不能陪着等：
+ * 到点就按所选人群自己的答复处理，没发完的请求照常收尾并进缓存，下次直接可用。
+ */
+const MATCHUP_WIDEN_DEADLINE = 6 * 1000
 const SLUG_CACHE_TTL = 6 * 60 * 60 * 1000
 /** 单杀率阶段（slug 映射 + 逐个对手抓网页）整体最多等这么久；到点用已取到的，胜率表不再陪着等。 */
 const LANE_KILL_STAGE_DEADLINE = 10 * 1000
@@ -75,6 +90,32 @@ interface CacheEntry<T> {
   value: T
 }
 
+/** 到点后让等待中的一方放手；被放下的请求自己收尾，结果和错误都不再有人接。 */
+function createDeadline(ms: number, message: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms)
+  })
+  expired.catch(() => {})
+  return {
+    race<T>(work: Promise<T>): Promise<T> {
+      work.catch(() => {})
+      return Promise.race([work, expired])
+    },
+    clear: () => clearTimeout(timer)
+  }
+}
+
+/** 一组对位是谁打谁、在哪一路；与取哪个人群的数据无关。 */
+type MatchupIdentity = Pick<MatchupBuildParams, 'myChampionId' | 'opponentChampionId' | 'position'>
+
+/** 请求里的一个人群；version 为 null 表示来源的最新补丁。 */
+interface RequestedMatchupPopulation {
+  region: string
+  tier: string | number
+  version: string | null
+}
+
 export class ChampionDataCounterIntel {
   private _slugCache: CacheEntry<Map<number, ChampionSlugInfo>> | null = null
   private _priorsCache = new Map<string, CacheEntry<RolePriors>>()
@@ -84,6 +125,14 @@ export class ChampionDataCounterIntel {
     CacheEntry<MatchupBuildResult> & { rejectLoggedAt?: number }
   >()
   private _matchupInflight = new Map<string, Promise<MatchupBuildResult>>()
+  /**
+   * 走过一遍人群阶梯后的结论：换来的那份结果，或 null（没有一档够格 / 半路断了）。期间同一请求
+   * 不再重走阶梯；所选人群仍然每次先问，它自己有了六项齐全的构筑就用它。
+   */
+  private _widenMemo = new Map<string, CacheEntry<MatchupBuildResult | null>>()
+  private _widenInflight = new Map<string, Promise<MatchupBuildResult>>()
+  private _versionsCache = new Map<string, CacheEntry<string[]>>()
+  private _versionsInflight = new Map<string, Promise<string[]>>()
   private _inflight = new Map<number, AbortController>()
   private _disposed = false
 
@@ -427,15 +476,40 @@ export class ChampionDataCounterIntel {
    */
   async getMatchupBuild(params: MatchupBuildParams): Promise<MatchupBuildResult> {
     const requestedVersion = params.version?.trim() || null
-    const key = `${params.myChampionId}|${params.opponentChampionId}|${params.position}|${params.region}|${params.tier}|${requestedVersion ?? 'latest'}`
+    const selected = await this._getPopulationMatchupBuild(
+      params,
+      { region: params.region, tier: params.tier, version: requestedVersion },
+      params.force === true
+    )
+    // 没有要求放宽的调用方（复盘教练按本人段位取数，并把人群写进资料；对位面板关掉了开关）只要
+    // 所选人群自己的答复，一个多余的请求都不发。
+    if (!params.widen) return selected
+    // 所选人群自己的构筑能直接交给自动配置（通过校验且六项齐全）就用它，同样不再多发请求。
+    if (selected.targetVerified && isCompleteMatchupLoadout(selected.parsedSections)) {
+      return selected
+    }
+    return this._widenMatchupBuild(params, requestedVersion, selected)
+  }
+
+  private _matchupKey(identity: MatchupIdentity, population: RequestedMatchupPopulation) {
+    return `${identity.myChampionId}|${identity.opponentChampionId}|${identity.position}|${population.region}|${population.tier}|${population.version ?? 'latest'}`
+  }
+
+  /** 一个人群自己的答复：10 分钟 / 60 秒的缓存和并发合并都按人群记。 */
+  private _getPopulationMatchupBuild(
+    identity: MatchupIdentity,
+    population: RequestedMatchupPopulation,
+    force: boolean
+  ): Promise<MatchupBuildResult> {
+    const key = this._matchupKey(identity, population)
     const cached = this._matchupCache.get(key)
-    if (!params.force && cached && cached.expiresAt > Date.now()) {
-      return cached.value
+    if (!force && cached && cached.expiresAt > Date.now()) {
+      return Promise.resolve(cached.value)
     }
     // 同一口径同时来的请求共用一次外网往返（选人阶段会有几处同时问同一个对位）。
     let pending = this._matchupInflight.get(key)
     if (!pending) {
-      pending = this._loadMatchupBuild(params, requestedVersion, key).finally(() => {
+      pending = this._loadMatchupBuild(identity, population, key).finally(() => {
         this._matchupInflight.delete(key)
       })
       this._matchupInflight.set(key, pending)
@@ -443,28 +517,185 @@ export class ChampionDataCounterIntel {
     return pending
   }
 
-  /** 实际取数与校验；并发合并与缓存读取在 getMatchupBuild。 */
-  private async _loadMatchupBuild(
+  /**
+   * [lolps] 所选人群给不出能直接交给自动配置的对位构筑（没有已验证的样本，或通过了校验但六项
+   * 不全）：按 matchup-population.ts 的阶梯改问别的人群。每一档走与所选人群相同的取数和校验
+   * （_loadMatchupBuild），结果整份取自一个人群并标明是哪个、为什么；只用够格的一档（六项齐全
+   * 且不少于 MATCHUP_WIDEN_MIN_GAMES 场，先遇到的那一档），没有够格的就仍是所选人群自己的答复。
+   * 任何一步出错（断网、来源答非所问）立即停下，不重试、不往下试。
+   */
+  private _widenMatchupBuild(
     params: MatchupBuildParams,
     requestedVersion: string | null,
+    selected: MatchupBuildResult
+  ): Promise<MatchupBuildResult> {
+    const key = this._matchupKey(params, {
+      region: params.region,
+      tier: params.tier,
+      version: requestedVersion
+    })
+    // 原因按这一次所选人群的答复写：记下来的那份可能是它还被拒绝时换来的，现在它已有了半套。
+    const reason: MatchupWidenReason = selected.targetVerified ? 'incomplete' : 'refused'
+    const labelled = (chosen: MatchupBuildResult) =>
+      chosen.widenedBecause === reason ? chosen : { ...chosen, widenedBecause: reason }
+    const memo = this._widenMemo.get(key)
+    if (!params.force && memo && memo.expiresAt > Date.now()) {
+      return Promise.resolve(memo.value ? labelled(memo.value) : selected)
+    }
+    let pending = this._widenInflight.get(key)
+    if (!pending) {
+      pending = this._walkMatchupLadder(params, requestedVersion, selected, key).finally(() => {
+        this._widenInflight.delete(key)
+      })
+      this._widenInflight.set(key, pending)
+    }
+    return pending.then((result) => (result.population ? labelled(result) : selected))
+  }
+
+  private async _walkMatchupLadder(
+    params: MatchupBuildParams,
+    requestedVersion: string | null,
+    selected: MatchupBuildResult,
     key: string
   ): Promise<MatchupBuildResult> {
+    // 所选人群实际答的补丁；阶梯上的「上个补丁」以它为准，不会悄悄换成别的补丁。
+    const currentVersion = selected.sourceVersion
+    if (!currentVersion) return selected
+    const reason: MatchupWidenReason = selected.targetVerified ? 'incomplete' : 'refused'
+    let chosen: MatchupBuildResult | null = null
+    /** 通过了校验却不够格（没凑齐六项，或场次不到下限）的各档，只进日志。 */
+    const passedOver: string[] = []
+    const deadline = createDeadline(
+      MATCHUP_WIDEN_DEADLINE,
+      `超过 ${MATCHUP_WIDEN_DEADLINE / 1000} 秒未答复`
+    )
+    for (const rung of matchupWideningLadder(params)) {
+      let population: MatchupPopulation | null
+      let result: MatchupBuildResult
+      try {
+        population = resolveMatchupLadderRung(
+          rung,
+          currentVersion,
+          rung.patch === 'previous'
+            ? await deadline.race(this._getPreviousMatchupPatch(rung.region, currentVersion))
+            : null
+        )
+        if (!population) continue
+        result = await deadline.race(
+          this._getPopulationMatchupBuild(params, population, params.force === true)
+        )
+      } catch (error: any) {
+        this._deps.logger.warn(
+          `[MatchupBuild] 改看 region=${rung.region} tier=${rung.tier}（${rung.patch === 'same' ? '同补丁' : '上个补丁'}）时出错，本次不再往下试: my=${params.myChampionId} opp=${params.opponentChampionId} lane=${params.position}: ${error?.message ?? error}`
+        )
+        break
+      }
+      if (!result.targetVerified) continue
+      // 半套构筑或样本太少的不拿来顶替：窗口会把其余区块清空，而自动写入仍用通用构筑。
+      if (!isUsableWidenedBuild(result)) {
+        passedOver.push(
+          `region=${population.region} tier=${population.tier} version=${result.sourceVersion ?? '?'}（${result.parsedSections.length} 项，${result.meta?.play ?? '?'} 场）`
+        )
+        continue
+      }
+      chosen = {
+        ...result,
+        // 身份三项仍是请求的口径；数据实际属于哪个人群写在 population 里。
+        region: params.region,
+        tier: params.tier,
+        version: requestedVersion,
+        population: {
+          region: population.region,
+          tier: population.tier,
+          version: result.sourceVersion
+        },
+        widenedBecause: reason
+      }
+      break
+    }
+    deadline.clear()
+
+    if (chosen?.population) {
+      this._deps.logger.info(
+        `[MatchupBuild] ${params.myChampionId} vs ${params.opponentChampionId}@${params.position} 所选人群 region=${params.region} tier=${params.tier} version=${currentVersion} ${reason === 'refused' ? '无已验证对位构筑' : `的对位构筑不全（${selected.parsedSections.length} 项）`}，改用 region=${chosen.population.region} tier=${chosen.population.tier} version=${chosen.population.version ?? '?'}: sections=[${chosen.parsedSections.join(', ')}]`
+      )
+    } else if (passedOver.length > 0) {
+      this._deps.logger.info(
+        `[MatchupBuild] ${params.myChampionId} vs ${params.opponentChampionId}@${params.position} 别的人群的答复不够格（需六项齐全且不少于 ${MATCHUP_WIDEN_MIN_GAMES} 场），仍按所选人群处理: ${passedOver.join('；')}`
+      )
+    }
+    // 够格的结果和普通结果一样只用到它取回后 10 分钟；没有够格的（或半路出错）记 60 秒，
+    // 期间不再重走阶梯，过后重新来过。
+    const now = Date.now()
+    const loadedAt = chosen ? Date.parse(chosen.updatedAt) : Number.NaN
+    this._widenMemo.set(key, {
+      expiresAt: chosen
+        ? (Number.isFinite(loadedAt) ? Math.min(loadedAt, now) : now) + MATCHUP_CACHE_TTL
+        : now + MATCHUP_REJECT_TTL,
+      value: chosen
+    })
+    if (this._widenMemo.size > MATCHUP_CACHE_LIMIT) {
+      const oldest = this._widenMemo.keys().next().value
+      if (oldest !== undefined) this._widenMemo.delete(oldest)
+    }
+    return chosen ?? selected
+  }
+
+  /** 某大区排位数据里紧挨着 current 的上个补丁（同赛季）；没有返回 null。版本列表记 10 分钟。 */
+  private async _getPreviousMatchupPatch(region: string, current: string): Promise<string | null> {
+    const cached = this._versionsCache.get(region)
+    if (cached && cached.expiresAt > Date.now()) {
+      return previousMatchupPatch(cached.value, current)
+    }
+    let pending = this._versionsInflight.get(region)
+    if (!pending) {
+      pending = this._deps.opggApi
+        .getVersions(this._toApiRegion(region), 'ranked')
+        .then((response) => {
+          const listed: unknown = response.data?.data
+          const versions = Array.isArray(listed)
+            ? listed.filter((item): item is string => typeof item === 'string')
+            : []
+          // 空列表不是答复，不记；下次需要时再问。
+          if (versions.length > 0) {
+            this._versionsCache.set(region, {
+              expiresAt: Date.now() + MATCHUP_VERSIONS_CACHE_TTL,
+              value: versions
+            })
+          }
+          return versions
+        })
+        .finally(() => {
+          this._versionsInflight.delete(region)
+        })
+      this._versionsInflight.set(region, pending)
+    }
+    return previousMatchupPatch(await pending, current)
+  }
+
+  /** 一个人群的实际取数与校验；并发合并与缓存读取在 _getPopulationMatchupBuild。 */
+  private async _loadMatchupBuild(
+    params: MatchupIdentity,
+    population: RequestedMatchupPopulation,
+    key: string
+  ): Promise<MatchupBuildResult> {
+    const requestedVersion = population.version
     const apiPosition = UNIFIED_TO_OPGG_POSITION[params.position]
     const commonOptions = {
-      tier: this._toApiTier(params.tier),
+      tier: this._toApiTier(population.tier),
       version: requestedVersion ?? undefined
     }
     // target 响应本身不回显目标 id；同口径取一份无 target 基线，防止服务端忽略参数却仍 200。
     const [response, genericResponse] = await Promise.all([
       this._deps.opggApi.getChampion(
-        this._toApiRegion(params.region),
+        this._toApiRegion(population.region),
         'ranked',
         params.myChampionId,
         apiPosition,
         { ...commonOptions, targetChampion: params.opponentChampionId }
       ),
       this._deps.opggApi.getChampion(
-        this._toApiRegion(params.region),
+        this._toApiRegion(population.region),
         'ranked',
         params.myChampionId,
         apiPosition,
@@ -497,48 +728,16 @@ export class ChampionDataCounterIntel {
       )
     }
 
-    const readCounters = (source: typeof data) => {
-      const positionCounters = source.summary.positions?.find(
-        (position) => position.name.toLowerCase() === apiPosition.toLowerCase()
-      )?.counters
-      return source.counters?.length ? source.counters : (positionCounters ?? [])
-    }
-    // counters[].win 始终是“被请求的基准英雄”胜场；这里基准就是我方英雄，不能取补。
-    const readMatchupMeta = (source: typeof data): MatchupBuildResult['meta'] => {
-      const hit = readCounters(source).find(
-        (item) => item.champion_id === params.opponentChampionId
-      )
-      return hit && hit.play > 0 && hit.win >= 0 && hit.win <= hit.play
-        ? { play: hit.play, win: hit.win }
-        : null
-    }
-    const meta = readMatchupMeta(data)
-    const genericMeta = readMatchupMeta(genericData)
-    let matchupGames =
-      meta && genericMeta ? resolveComparableMatchupGames(meta.play, genericMeta.play) : null
-
-    // 对手不在两份 counters 里（OP.GG 只收前 60 个对手，冷门对位天然无锚点）：
-    // 改用"区块母体互证"——各区母体彼此对齐且相对通用显著缩小，同样能证明 target 生效；
-    // 估计场次还不能超过基线 counters 榜上最少的一项（榜外的对手不该比榜上的多）。
-    let unanchored: UnanchoredMatchupEstimate | null = null
-    if (!meta && !genericMeta) {
-      unanchored = estimateUnanchoredMatchup(data, genericData, readCounters(genericData))
-      if (unanchored) matchupGames = unanchored.games
-    }
-
-    let overlay: MatchupBuildResult['overlay'] = null
-    let parsedSections: string[] = []
-    let targetVerified = false
-    if (matchupGames && isPlausibleMatchupBuild(data, matchupGames)) {
-      const built = buildVerifiedMatchupOverlay(data, genericData, matchupGames)
-      parsedSections = built.parsedSections
-      targetVerified = parsedSections.length >= 2
-      overlay = targetVerified ? (built.overlay as unknown as Record<string, unknown>) : null
-    }
+    // 样本校验的全部规则在 matchup-build.ts；所选人群和放宽后的每一档人群走的都是这一处。
+    const verification = verifyMatchupBuild(data, genericData, {
+      opponentChampionId: params.opponentChampionId,
+      apiPosition
+    })
+    const { parsedSections, targetVerified, unanchored } = verification
 
     if (targetVerified) {
       this._deps.logger.info(
-        `[MatchupBuild] ${params.myChampionId} vs ${params.opponentChampionId}@${params.position} region=${params.region} tier=${params.tier} version=${sourceVersion ?? 'latest'}: sections=[${parsedSections.join(', ')}]${unanchored ? ` (冷门对位，无 counters 锚点，母体互证约 ${Math.round(unanchored.games)} 场)` : ''}`
+        `[MatchupBuild] ${params.myChampionId} vs ${params.opponentChampionId}@${params.position} region=${population.region} tier=${population.tier} version=${sourceVersion ?? 'latest'}: sections=[${parsedSections.join(', ')}]${unanchored ? ` (冷门对位，无 counters 锚点，母体互证约 ${Math.round(unanchored.games)} 场)` : ''}`
       )
     }
 
@@ -546,13 +745,12 @@ export class ChampionDataCounterIntel {
       myChampionId: params.myChampionId,
       opponentChampionId: params.opponentChampionId,
       position: params.position,
-      region: params.region,
-      tier: params.tier,
+      region: population.region,
+      tier: population.tier,
       version: requestedVersion,
       sourceVersion,
-      // 冷门对位无 counters 胜负时，用召唤师技能区块的汇总胜负作为对位元信息（同一母体的划分）
-      meta: meta ?? (targetVerified ? (unanchored?.meta ?? null) : null),
-      overlay,
+      meta: verification.meta,
+      overlay: verification.overlay as unknown as Record<string, unknown> | null,
       parsedSections,
       targetVerified,
       updatedAt: new Date().toISOString()
@@ -570,7 +768,7 @@ export class ChampionDataCounterIntel {
         const games = (value: number | null | undefined) =>
           value == null ? '无' : String(Math.round(value))
         this._deps.logger.info(
-          `[MatchupBuild] 拒绝未验证对位数据（counters 锚点不可比、不足两区与通用 cohort 显著分离，或冷门对位估计场次超过 counters 榜最少的一项）: my=${params.myChampionId} opp=${params.opponentChampionId} lane=${params.position} region=${params.region} tier=${params.tier} version=${sourceVersion ?? 'latest'} games=${games(meta?.play)} baselineGames=${games(genericMeta?.play)} estimate=${games(estimateBuildSampleGames(data))} baselineEstimate=${games(estimateBuildSampleGames(genericData))} listedMin=${games(smallestListedCounterGames(readCounters(genericData)))}`
+          `[MatchupBuild] 拒绝未验证对位数据（counters 锚点不可比、不足两区与通用 cohort 显著分离，或冷门对位估计场次超过 counters 榜最少的一项）: my=${params.myChampionId} opp=${params.opponentChampionId} lane=${params.position} region=${population.region} tier=${population.tier} version=${sourceVersion ?? 'latest'} games=${games(verification.targetAnchor?.play)} baselineGames=${games(verification.baselineAnchor?.play)} estimate=${games(estimateBuildSampleGames(data))} baselineEstimate=${games(estimateBuildSampleGames(genericData))} listedMin=${games(smallestListedCounterGames(verification.baselineCounters))}`
         )
       }
       this._matchupCache.set(key, {
@@ -579,7 +777,7 @@ export class ChampionDataCounterIntel {
         rejectLoggedAt: logNow ? now : lastLoggedAt
       })
     }
-    if (this._matchupCache.size > 40) {
+    if (this._matchupCache.size > MATCHUP_CACHE_LIMIT) {
       const oldest = this._matchupCache.keys().next().value
       if (oldest !== undefined) {
         this._matchupCache.delete(oldest)

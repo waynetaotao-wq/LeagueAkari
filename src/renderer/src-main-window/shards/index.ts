@@ -11,6 +11,7 @@ import { AutoSelectRenderer } from '@renderer-shared/shards/auto-select'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { ClientInstallationRenderer } from '@renderer-shared/shards/client-installation'
 import { DesktopFocusRenderer } from '@renderer-shared/shards/desktop-focus'
+import { DraftJournalRenderer } from '@renderer-shared/shards/draft-journal'
 import { ExtraAssetsRenderer } from '@renderer-shared/shards/extra-assets'
 import { FeatureGatingRenderer } from '@renderer-shared/shards/feature-gating'
 import { FriendRequestTestRenderer } from '@renderer-shared/shards/friend-request-test'
@@ -78,6 +79,8 @@ manager.use(RendererDebugRenderer)
 manager.use(RespawnTimerRenderer)
 manager.use(GameRefocusRenderer)
 manager.use(DesktopFocusRenderer)
+// [lolps] 选人助手在主窗口常驻运行：记录每次选人，并把建议转给英雄数据窗口
+manager.use(DraftJournalRenderer, { hostAdvisor: true })
 manager.use(MatchRatingRenderer)
 manager.use(RankLogRenderer)
 manager.use(RiotClientRenderer)

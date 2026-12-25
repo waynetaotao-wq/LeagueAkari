@@ -16,7 +16,9 @@ import {
   clientPatch,
   pageName,
   runePage,
-  spellPair
+  runesFromGame,
+  spellPair,
+  spellsFromGame
 } from './import-rules'
 
 type Pair = Pick<MySelection, 'spell1Id' | 'spell2Id'>
@@ -167,6 +169,7 @@ export async function importLoadout(
     return result.confirmed && !(await validDraft()) ? { outcome: 'changed' } : result
   }
   const applySpells = async (writing: () => void): Promise<SlotResult> => {
+    if (!spellsFromGame(game, target.lane)) return { outcome: 'otherLane' }
     const read = async () => {
       const { data } = await http.get<MySelection>(selectionPath, options)
       return data.cellId === target.cell &&
@@ -185,7 +188,8 @@ export async function importLoadout(
       request.level,
       flow.map,
       selection,
-      request.flash
+      request.flash,
+      target
     )
     if (!desired) return { outcome: 'invalid' }
     const confirmed = spellKey(desired)
@@ -206,6 +210,7 @@ export async function importLoadout(
   }
 
   const applyRunes = async (writing: () => void): Promise<SlotResult> => {
+    if (!runesFromGame(game, target.lane)) return { outcome: 'otherLane' }
     const build = runePage(game, request.styles)
     if (flow.map?.properties?.suppressRunesMasteriesPerks || !build) return { outcome: 'invalid' }
     const desired = pageKey(build)

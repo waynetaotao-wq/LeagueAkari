@@ -1,10 +1,12 @@
 import { useOngoingGameProvider } from '@renderer-shared/providers/ongoing-game'
+import type { OngoingGameProviderValue } from '@renderer-shared/providers/ongoing-game/types'
 import { useInstance } from '@renderer-shared/shards'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { opggPopulation } from '@renderer-shared/utils/opgg-population'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
+import { pickKind } from './advice-journal'
 import {
   type DraftMeta,
   blindCandidates,
@@ -15,16 +17,21 @@ import {
 } from './blind-model'
 import { DraftMatchupLoader, type DraftMatchups } from './matchup-loader'
 import {
+  type ChampionMastery,
   DRAFT_HISTORY_QUEUES,
+  type DraftContext,
   type DraftRankingOptions,
   type DraftRole,
+  type PlayerHistory,
   buildTargetPool,
+  combineMastery,
   getDraftContext,
   inferRole,
   pickCandidates,
   pickCounterExposure,
   rankBans,
   rankPicks,
+  readOwnHistory,
   readPlayerHistory
 } from './model'
 
@@ -42,8 +49,23 @@ const NO_MATCHUPS: DraftMatchups = {
   failed: []
 }
 
-export function useDraftAdvisor() {
-  const game = useOngoingGameProvider()
+/** The user's other accounts they ticked as their own, and what the client says they mastered. */
+export interface DraftOwnAccountsSource {
+  linked: readonly string[]
+  mastery: Readonly<Record<string, Readonly<Record<number, ChampionMastery>> | undefined>>
+}
+
+export interface DraftAdvisorOptions {
+  /** The ongoing game data; injected from the surrounding provider when left out. */
+  game?: OngoingGameProviderValue
+  /** [lolps] "These are mine too": read on every use, so ticking and unticking apply at once. */
+  ownAccounts?: () => DraftOwnAccountsSource | null | undefined
+}
+
+export type DraftAdvisor = ReturnType<typeof useDraftAdvisor>
+
+export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
+  const game = options.game ?? useOngoingGameProvider()
   const leagueClient = useLeagueClientStore()
   const loader = new DraftMatchupLoader(useInstance(ChampionDataRenderer))
   const selectedRole = ref<DraftRole | null>(null)
@@ -107,28 +129,66 @@ export function useDraftAdvisor() {
     },
     { flush: 'sync' }
   )
-  const histories = computed(() => {
+  // [lolps] The user's own other accounts, ticked by the user. One that sits in this very
+  // champion select is being played by somebody else right now and is not the user's record.
+  const linkedAccounts = computed(() => {
     const current = context.value
+    if (!current) return []
+    // Compared with the seats the client itself lists (flex shows the teammates); the main
+    // process applies the same rule before it reads anything.
+    const session = leagueClient.champSelect.session
+    const seated = new Set(
+      [...(session?.myTeam ?? []), ...(session?.theirTeam ?? [])].map((member) => member.puuid)
+    )
+    return [...new Set(options.ownAccounts?.()?.linked ?? [])]
+      .filter((puuid) => puuid && puuid !== current.self.puuid && !seated.has(puuid))
+      .sort()
+  })
+  /** The games read for a player in this draft's queue; undefined until they are in. */
+  const draftGames = (puuid: string) => {
+    const entry = game.draftMatchHistory[puuid]
+    return entry?.queueId === context.value?.queueId ? entry.data : undefined
+  }
+  const histories = computed<Record<string, PlayerHistory>>(() => {
+    const current = context.value
+    if (!current) return {}
+    const queues = DRAFT_HISTORY_QUEUES[current.queueId]
+    const now = Date.now()
     return Object.fromEntries(
-      current
-        ? historyPlayers.value.map((player) => [
-            player.puuid,
-            readPlayerHistory(
-              player.puuid,
-              game.draftMatchHistory[player.puuid]?.queueId === current.queueId
-                ? game.draftMatchHistory[player.puuid].data
-                : undefined,
-              Date.now(),
-              DRAFT_HISTORY_QUEUES[current.queueId]
+      historyPlayers.value.map((player) => [
+        player.puuid,
+        player.puuid === current.self.puuid && linkedAccounts.value.length
+          ? readOwnHistory(
+              [current.self.puuid, ...linkedAccounts.value].map((puuid) => ({
+                puuid,
+                history: draftGames(puuid)
+              })),
+              now,
+              queues
             )
-          ])
-        : []
+          : readPlayerHistory(player.puuid, draftGames(player.puuid), now, queues)
+      ])
+    )
+  })
+  // Which lane this account plays is asked of the account itself first: a one-trick's other
+  // account says what the person plays most, not where this account is put.
+  const ownAccountRole = computed(() => {
+    const current = context.value
+    if (!current || !linkedAccounts.value.length) return null
+    return inferRole(
+      readPlayerHistory(
+        current.self.puuid,
+        draftGames(current.self.puuid),
+        Date.now(),
+        DRAFT_HISTORY_QUEUES[current.queueId]
+      )
     )
   })
   const role = computed(
     () =>
       selectedRole.value ??
       context.value?.self.position ??
+      ownAccountRole.value ??
       inferRole(histories.value[context.value?.self.puuid ?? ''])
   )
   const target = computed(() => {
@@ -159,27 +219,64 @@ export function useDraftAdvisor() {
   const ownHistorySettled = computed(() => {
     const current = context.value
     if (!current) return false
-    const state = game.draftMatchHistoryLoadingState[current.self.puuid]
-    return (
-      state === 'error' ||
-      (state !== 'loading' &&
-        state !== 'waiting' &&
-        game.draftMatchHistory[current.self.puuid]?.queueId === current.queueId)
-    )
+    // The ticked accounts belong to the same record: it is settled when all of them are.
+    return [current.self.puuid, ...linkedAccounts.value].every((puuid) => {
+      const state = game.draftMatchHistoryLoadingState[puuid]
+      return (
+        state === 'error' ||
+        (state !== 'loading' &&
+          state !== 'waiting' &&
+          game.draftMatchHistory[puuid]?.queueId === current.queueId)
+      )
+    })
   })
-  /** [lolps] The local player's champion mastery: practice the recent ranked games do not show. */
-  const ownMastery = computed(() =>
-    game.selfPuuid ? (game.championMastery[game.selfPuuid] ?? null) : null
-  )
-  const candidates = computed(() => {
+  /**
+   * [lolps] The local player's champion mastery: practice the recent ranked games do not show.
+   * With ticked accounts it is the person's mastery over all of them (see combineMastery); it
+   * counts as known once the logged-in account's has arrived.
+   */
+  const ownMastery = computed(() => {
+    const own = game.selfPuuid ? (game.championMastery[game.selfPuuid] ?? null) : null
+    if (!own || !linkedAccounts.value.length) return own
+    const mastery = options.ownAccounts?.()?.mastery ?? {}
+    return combineMastery([own, ...linkedAccounts.value.map((puuid) => mastery[puuid])])
+  })
+  /** Every account's mastery is in: nothing that is added now is replaced a second later. */
+  const ownMasterySettled = computed(() => {
+    const mastery = options.ownAccounts?.()?.mastery ?? {}
+    return Boolean(ownMastery.value) && linkedAccounts.value.every((puuid) => mastery[puuid])
+  })
+  /**
+   * [lolps] How much of the own pool the ticked accounts add, for the line under the title: how
+   * many of them added games, how many games, and how many added nothing but champion mastery.
+   * Null when nothing is ticked.
+   */
+  const linkedEvidence = computed(() => {
     const current = context.value
-    if (!current) return []
+    if (!current || !linkedAccounts.value.length) return null
+    const linked = histories.value[current.self.puuid]?.linked
+    const mastery = options.ownAccounts?.()?.mastery ?? {}
+    // The other accounts' mastery only counts once the logged-in account's own is known.
+    const combined = ownMastery.value !== null
+    return {
+      ticked: linkedAccounts.value.length,
+      accounts: linked?.accounts ?? 0,
+      games: linked?.games ?? 0,
+      masteryOnly: linkedAccounts.value.filter(
+        (puuid, index) =>
+          combined &&
+          !(linked?.byAccount[index] ?? 0) &&
+          Object.values(mastery[puuid] ?? {}).some((entry) => entry.championPoints > 0)
+      ).length
+    }
+  })
+  const candidatesFor = (current: DraftContext) => {
     const own = histories.value[current.self.puuid]
     // Older mains and lane suggestions fill in for a small pool. While the record or the
     // mastery is still being read the pool only looks small, and what is added now would be
     // replaced a second later; the mastery gets the same short wait as the rank.
     const lanes =
-      ownHistorySettled.value && (ownMastery.value || rankWaited.value) ? meta.value : null
+      ownHistorySettled.value && (ownMasterySettled.value || rankWaited.value) ? meta.value : null
     return current.mode === 'blind'
       ? blindCandidates(
           current,
@@ -210,6 +307,22 @@ export function useDraftAdvisor() {
           Date.now(),
           false
         )
+  }
+  const candidates = computed(() => (context.value ? candidatesFor(context.value) : []))
+  /**
+   * [lolps] The champion I am showing without having locked it in (hover / declared intent),
+   * and what it would be on the list if I were not showing it: one of my own, an older main, a
+   * suggestion of the lane's statistics — or nothing ('shown'): then it is a card only because
+   * I put it there, which says what I mean to pick and not what is advised.
+   */
+  const shownCandidate = computed(() => {
+    const current = context.value
+    const championId = current?.self.hoverChampionId ?? 0
+    if (!current || !championId || current.self.lockedChampionId > 0) return null
+    const twin = candidatesFor({ ...current, self: { ...current.self, hoverChampionId: 0 } }).find(
+      (candidate) => candidate.championId === championId
+    )
+    return { championId, kind: twin ? pickKind(twin) : ('shown' as const) }
   })
   const samples = computed(() =>
     resultScope.value === currentScope.value ? result.value.samples : {}
@@ -355,20 +468,31 @@ export function useDraftAdvisor() {
       : (context.value?.enemies.filter((p) => histories.value[p.puuid]?.games > 0).length ?? 0)
   )
   const historyLoading = computed(() =>
-    historyPlayers.value.some((p) => game.draftMatchHistoryLoadingState[p.puuid] === 'loading')
+    [...historyPlayers.value.map((p) => p.puuid), ...linkedAccounts.value].some(
+      (puuid) => game.draftMatchHistoryLoadingState[puuid] === 'loading'
+    )
   )
   const historyStatuses = computed<Record<string, DraftHistoryStatus>>(() =>
     Object.fromEntries(
       historyPlayers.value.map((player) => {
-        const loadingState = game.draftMatchHistoryLoadingState[player.puuid]
+        // The local player's record is the logged-in account together with the ticked ones.
+        const accounts =
+          player.puuid === context.value?.self.puuid
+            ? [player.puuid, ...linkedAccounts.value]
+            : [player.puuid]
+        const states = accounts.map((puuid) => game.draftMatchHistoryLoadingState[puuid])
+        const busy = (['loading', 'waiting', 'error'] as const).find((state) =>
+          states.includes(state)
+        )
         const status: DraftHistoryStatus =
-          loadingState === 'loading' || loadingState === 'error' || loadingState === 'waiting'
-            ? loadingState
-            : game.draftMatchHistory[player.puuid]?.queueId === context.value?.queueId
-              ? histories.value[player.puuid]?.games > 0
-                ? 'ready'
-                : 'empty'
-              : 'pending'
+          busy ??
+          (accounts.every(
+            (puuid) => game.draftMatchHistory[puuid]?.queueId === context.value?.queueId
+          )
+            ? histories.value[player.puuid]?.games > 0
+              ? 'ready'
+              : 'empty'
+            : 'pending')
         return [player.puuid, status]
       })
     )
@@ -547,6 +671,10 @@ export function useDraftAdvisor() {
     metaFailed,
     population,
     loadedPlayers,
+    linkedAccounts,
+    linkedEvidence,
+    shownCandidate,
+    ownHistorySettled,
     historyLoading,
     historyStatuses,
     historyScans,

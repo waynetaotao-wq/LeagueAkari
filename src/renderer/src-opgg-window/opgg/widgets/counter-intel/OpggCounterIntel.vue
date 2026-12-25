@@ -43,6 +43,16 @@
       </span>
     </div>
 
+    <!-- 对位数据不是来自所选人群时始终标明（折叠时也在）：胜率、场次和构筑都属于这里写的人群。 -->
+    <MatchupPopulationNote
+      v-if="matchupPopulation"
+      class="mt-1.5"
+      :population="matchupPopulation"
+      :selected="{ region, tier, version: opggVersion }"
+      :reason="matchupWidenReason"
+      :unchecked="matchupIdsUnverified"
+    />
+
     <template v-if="expanded">
       <!-- 控制行 -->
       <div class="mt-2 flex flex-wrap items-center gap-1.5">
@@ -85,6 +95,26 @@
         </NSwitch>
         <span class="ml-auto min-w-0 truncate text-[#666666] dark:text-[#bebebe]">
           {{ displayMatchupStatus }}
+        </span>
+      </div>
+
+      <!-- [lolps] 所选人群的对位数据不够（样本不足，或六项不全）时改用别的人群；关掉就只用所选
+           人群自己的数据，不多发任何请求。设置是保存的（champion-data，与大区、段位在一起）。 -->
+      <div class="mt-1.5 flex items-start gap-1.5 text-xs">
+        <NSwitch
+          size="small"
+          class="shrink-0"
+          :value="widenOn"
+          :round="false"
+          :aria-label="t('opgg.matchup.widenSwitch')"
+          :rail-style="({ checked }: any) => ({ backgroundColor: checked ? '#2a947d' : '#dc2626' })"
+          @update:value="setWidenOn"
+        >
+          <template #checked>开</template>
+          <template #unchecked>关</template>
+        </NSwitch>
+        <span class="min-w-0 leading-snug text-[#666666] dark:text-[#b2b2b2]">
+          {{ t('opgg.matchup.widenSwitch') }}
         </span>
       </div>
 
@@ -322,6 +352,7 @@ import { useInstance } from '@renderer-shared/shards'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
 import { CHAMPION_DATA_MAIN_NAMESPACE } from '@renderer-shared/shards/champion-data/context'
+import { useChampionDataStore } from '@renderer-shared/shards/champion-data/store'
 import { AkariIpcRenderer } from '@renderer-shared/shards/ipc'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import type {
@@ -329,16 +360,21 @@ import type {
   BzMatchupRow,
   CounterIntelResult,
   MatchupBuildResult,
+  MatchupPopulation,
+  MatchupWidenReason,
   RolePriors
 } from '@shared/types/counter-intel'
 import { type LaneName, resolveLaneOpponent } from '@shared/utils/lane-assignment'
 import { RefreshSharp } from '@vicons/ionicons5'
+import { useTranslation } from 'i18next-vue'
 import { NButton, NIcon, NScrollbar, NSelect, NSpin, NSwitch } from 'naive-ui'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useOpgg } from '../../context'
 import { publishDraftObservation } from '../specialist-builds/draft'
 import { type BzRuneFilterStatus, mergeBzIntoOverlay } from '../../bz-overlay'
+import { formatMatchupPopulation } from '../../matchup-population'
+import MatchupPopulationNote from './MatchupPopulationNote.vue'
 import {
   MATCHUP_AUTO_APPLY_MIN_PROBABILITY,
   areSameMatchupSession,
@@ -358,6 +394,7 @@ import {
 } from '../../matchup-lifecycle'
 import {
   type MatchupOverlayIdentity,
+  findUnknownLoadoutIds,
   hasCompleteMatchupLoadout,
   matchesMatchupOverlayIdentity,
   opggPositionToMatchupLane,
@@ -374,11 +411,13 @@ const LANE_LABELS: Record<LaneName, string> = {
   utility: '辅助'
 }
 
+const { t } = useTranslation()
 const lcs = useLeagueClientStore()
 const resources = useAkariResourceProvider()
 const ipc = useInstance(AkariIpcRenderer)
 const lc = useInstance(LeagueClientRenderer)
 const championData = useInstance(ChampionDataRenderer)
+const championDataStore = useChampionDataStore()
 const {
   region,
   tier,
@@ -721,7 +760,21 @@ const {
 const expanded = ref(false)
 
 const matchupOn = ref(true)
+/**
+ * [lolps] 所选人群的对位数据不够（样本不足，或通过了校验但六项不全）时，是否让主进程按固定阶梯
+ * 改用别的人群。默认开；关掉后请求里不带 widen，与没有这项功能时完全一样。设置存在 champion-data
+ * （与大区、段位在一起），经主进程写入后同步回来。
+ */
+const widenOn = computed(() => championDataStore.settings.widenMatchupPopulation !== false)
+function setWidenOn(enabled: boolean) {
+  void championData.setWidenMatchupPopulation(enabled)
+}
 const matchupStatus = ref('')
+/**
+ * 上个补丁的构筑里有客户端当前资料查不到的符文或装备：只展示，不交给自动配置。原因写在人群标注
+ * 那一行下面（状态行是单行、会被截断，写在末尾看不到）。
+ */
+const matchupIdsUnverified = computed(() => matchupOverlay.value?.__matchupIdsUnverified === true)
 const displayMatchupStatus = computed(() => {
   const fallback = matchupOverlay.value && !hasCompleteMatchupLoadout(matchupOverlay.value)
   return `${matchupStatus.value}${fallback ? ' · 自动配置暂用通用构筑' : ''}`
@@ -748,6 +801,13 @@ const ALL_SECTIONS = [
 ]
 /** 本次对位实际替换成功的区块（含 Bz 并入项） */
 const matchupSections = ref<string[]>([])
+/**
+ * 当前对位数据实际属于的人群；只在主进程改用了别的人群时有值（所选人群样本不足或数据不全，
+ * 用了它自己的上个补丁或全球同段位的上个补丁）。为 null 就是筛选框里所选的人群。
+ */
+const matchupPopulation = ref<MatchupPopulation | null>(null)
+/** 与 matchupPopulation 配套：所选人群自己的答复为什么没用上（标注里的两种说法）。 */
+const matchupWidenReason = ref<MatchupWidenReason>('refused')
 const missingSections = computed(() =>
   matchupSections.value.length ? ALL_SECTIONS.filter((k) => !matchupSections.value.includes(k)) : []
 )
@@ -933,6 +993,7 @@ function clearMatchupOverlay(status = '') {
   bzSourceUnavailable.value = false
   bzRuneFilterStatus.value = 'not-requested'
   matchupSections.value = []
+  matchupPopulation.value = null
   setMatchupLoadoutPending(false)
   setMatchupOverlay(null)
   syncAutomaticLoadout()
@@ -1002,7 +1063,10 @@ async function loadMatchupForIdentity(
             region: options.query.region,
             tier: options.query.tier,
             version: options.query.version,
-            force: options.force
+            force: options.force,
+            // 所选人群的对位数据不够时由主进程按固定阶梯改用别的人群，实际人群在下面标出来；
+            // 开关关着就不带这一项，请求与没有这项功能时一模一样。
+            ...(widenOn.value ? { widen: true } : {})
           })
           .then((result) => ({ result, error: null }))
           .catch((error: unknown) => ({ result: null, error }))
@@ -1064,18 +1128,41 @@ async function loadMatchupForIdentity(
   matchupSections.value = [...new Set([...(result?.parsedSections ?? []), ...merged.sections])]
 
   if (merged.overlay) {
-    const metaText =
+    // 主进程改用了别的人群时，这份结果的胜率、场次和每个区块都属于那个人群。
+    const population = result?.overlay ? (result.population ?? null) : null
+    const sampleText =
       result?.meta && result.meta.play > 0
         ? `${result.meta.play} 场 · 胜率 ${((result.meta.win / result.meta.play) * 100).toFixed(1)}%`
         : ''
+    // 不挨着人群标注的状态文字（overlay 的 label）把人群写在数字前面；本面板的状态行旁边就是
+    // 那行黄字标注，不再重复，免得场次和胜率被挤出窗口宽度（见下面的 opggText）。
+    const labelText = [
+      population ? formatMatchupPopulation(t, population, options.query.version) : '',
+      sampleText
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    // 取自上个补丁的构筑：符文、装备、召唤师技能的编号要在客户端当前资料里都查得到，才交给
+    // 自动配置；查不到（或资料还没到）就只展示。
+    const idsUnverified =
+      !!population &&
+      population.version !== options.query.version &&
+      findUnknownLoadoutIds(merged.overlay, lcs.gameData).length > 0
     setMatchupOverlay(
-      { ...merged.overlay, __matchupPreviewOnly: draftPreviewOnly.value },
-      metaText,
+      {
+        ...merged.overlay,
+        __matchupPreviewOnly: draftPreviewOnly.value,
+        ...(idsUnverified ? { __matchupIdsUnverified: true } : {})
+      },
+      labelText,
       identity,
       result?.meta ? { ...result.meta, sourceVersion: result.sourceVersion } : null,
       resolveMatchupLoadoutSource(!!result?.overlay, !!bz && (!bz.stale || !!bz.imageReference)) ??
-        'OP.GG'
+        'OP.GG',
+      population
     )
+    matchupPopulation.value = population
+    matchupWidenReason.value = (population && result?.widenedBecause) || 'refused'
     const previousLock = matchupLock.value
     matchupLock.value = {
       owner: { ...options.requestToken.owner },
@@ -1100,7 +1187,7 @@ async function loadMatchupForIdentity(
       options.query.source !== 'opgg'
         ? '当前数据源无对位构筑'
         : result?.overlay
-          ? `OP.GG${metaText ? ` · ${metaText}` : ''} · ${sectionText}`
+          ? `OP.GG${sampleText ? ` · ${sampleText}` : ''} · ${sectionText}`
           : resultError
             ? 'OP.GG 获取失败，已降级'
             : 'OP.GG 该对位样本不足'
@@ -1349,6 +1436,12 @@ watch(
 
 // 原版顶部刷新成功后也强制刷新克制表与对位数据，不能只更新通用英雄详情。
 watch(matchupRefreshGeneration, () => refreshAll())
+
+// [lolps] 改了「对位数据不够时改用别的人群」的开关：同一组对位按新的设置再问一次（不强制刷新，
+// 主进程记着的答复照用），屏幕上和自动配置用的随即换成新设置下的那一份。
+watch(widenOn, () => {
+  void refreshMatchupOverlay(false, true)
+})
 
 // 窗口没有展示给用户时不做下面两种后台刷新（窗口关闭了后台节流，隐藏时
 // document.visibilityState 仍是 visible，所以看窗口管理器的状态）；错过的在重新展示时各补一次。

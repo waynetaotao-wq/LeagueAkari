@@ -16,12 +16,22 @@ export class ChampionDataSettings {
     tier: 'emerald_plus'
   }
 
+  /**
+   * [lolps] 所选人群（上面的大区 + 段位）拿不到能直接交给自动配置的对位构筑时，是否允许按固定阶梯
+   * 改用别的人群（counter-intel.ts 的 widen）。关掉就只用所选人群自己的答复，一个多余的请求都不发。
+   */
+  widenMatchupPopulation = true
+
   setPreferredSource(source: ChampionDataSourceId) {
     this.preferredSource = source
   }
 
   setPreferences(preferences: ChampionDataPreferences) {
     this.preferences = preferences
+  }
+
+  setWidenMatchupPopulation(enabled: boolean) {
+    this.widenMatchupPopulation = enabled
   }
 
   constructor() {

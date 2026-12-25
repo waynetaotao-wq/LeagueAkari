@@ -19,7 +19,7 @@
         <span class="truncate font-semibold">{{
           t('opgg.specialist.versus', { champion: opponent })
         }}</span>
-        <span class="muted shrink-0 text-xs">{{ t('opgg.specialist.reason.' + reason) }}</span>
+        <span class="muted shrink-0 text-xs">{{ reasonLabel }}</span>
       </div>
     </template>
     <div class="detail-colors flex flex-col gap-2 text-xs" :lang="resources.runtime.locale">
@@ -72,16 +72,21 @@
       >
         <div class="flex flex-col gap-3 pr-1">
           <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span class="badge">{{ t('opgg.specialist.solo') }}</span>
+            <span class="badge">{{
+              t('opgg.specialist.solo', { lane: laneName(game.lane) })
+            }}</span>
             <span class="muted">{{ t('opgg.specialist.side.' + game.side) }}</span>
             <span class="tabular-nums">{{ duration }}</span>
             <span class="muted">{{ t('opgg.specialist.source.' + game.source) }}</span>
           </div>
           <div
-            v-if="disputed || games.length === 1 || older || !game.purchases || !game.runes"
+            v-if="
+              disputed || otherLane || games.length === 1 || older || !game.purchases || !game.runes
+            "
             class="notice"
           >
             <div v-if="disputed" class="sale">{{ t('opgg.specialist.live.conflict') }}</div>
+            <div v-if="otherLane">{{ otherLane }}</div>
             <div v-if="games.length === 1">{{ t('opgg.specialist.single') }}</div>
             <div v-if="older">{{ t('opgg.specialist.oldPatch') }}</div>
             <div v-if="!game.purchases || !game.runes">{{ t('opgg.specialist.incomplete') }}</div>
@@ -273,7 +278,11 @@
 <script setup lang="ts">
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
 import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resource'
-import type { SpecialistCatalogue, SpecialistGame } from '@shared/shards/specialist-builds'
+import type {
+  SpecialistCatalogue,
+  SpecialistGame,
+  SpecialistLane
+} from '@shared/shards/specialist-builds'
 import { useTranslation } from 'i18next-vue'
 import { NButton, NModal, NScrollbar, NSelect, NTab, NTabs } from 'naive-ui'
 import { computed, ref, shallowRef } from 'vue'
@@ -293,6 +302,9 @@ const props = defineProps<{
   featured: SpecialistGame
   opponent: string
   reason: SpecialistOpponent['reason']
+  reasonLabel: string
+  /** The lane the player is known to hold, to say when a game was played in another one. */
+  lane: SpecialistLane | null
   inGame?: boolean
   pinned?: boolean
   draftReference?: number | null
@@ -322,6 +334,15 @@ const saved = computed(
   () => !!props.draftReference && Math.abs(game.value.startedAt - props.draftReference) <= 2
 )
 const disputed = computed(() => props.conflicts?.includes(game.value.startedAt))
+const laneName = (lane: SpecialistLane) => t('opgg.specialist.lanes.' + lane)
+const otherLane = computed(() =>
+  props.lane && game.value.lane !== props.lane
+    ? t('opgg.specialist.otherLane', {
+        lane: laneName(game.value.lane),
+        mine: laneName(props.lane)
+      })
+    : ''
+)
 const older = computed(
   () =>
     game.value.patch && props.catalogue && !props.catalogue.patch.startsWith(game.value.patch + '.')
@@ -335,6 +356,7 @@ const options = computed(() =>
     value: row.startedAt,
     label: t('opgg.specialist.gameOption', {
       when: dateTime(row.startedAt),
+      lane: laneName(row.lane),
       patch: row.patch ?? '—',
       result: t(row.won ? 'opgg.specialist.win' : 'opgg.specialist.loss'),
       score: `${row.kills}/${row.deaths}/${row.assists}`,

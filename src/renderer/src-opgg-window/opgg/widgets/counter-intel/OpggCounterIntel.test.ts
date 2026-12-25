@@ -9,14 +9,26 @@ import { createRenderer, nextTick, reactive, ref, ssrContextKey } from 'vue'
 import {
   hasCompleteMatchupLoadout,
   matchupOverlay,
-  matchupOverlayIdentity
+  matchupOverlayIdentity,
+  matchupOverlayLabel,
+  matchupOverlayMeta,
+  matchupOverlayPopulation
 } from '../../matchup-overlay'
+import MatchupPopulationNote from './MatchupPopulationNote.vue'
+import populationNoteSource from './MatchupPopulationNote.vue?raw'
 import OpggCounterIntel from './OpggCounterIntel.vue'
 import source from './OpggCounterIntel.vue?raw'
-import { draftBuild, draftPriors, draftSession } from './fixtures'
+import {
+  draftBuild,
+  draftCatalogue,
+  draftPartialBuild,
+  draftPriors,
+  draftSession
+} from './fixtures'
 
 const mocks = vi.hoisted(() => ({
   store: vi.fn(),
+  championDataStore: vi.fn(),
   context: vi.fn(),
   call: vi.fn(),
   sync: vi.fn(),
@@ -24,10 +36,14 @@ const mocks = vi.hoisted(() => ({
   lane: vi.fn(),
   overview: vi.fn(),
   action: vi.fn(),
+  setWiden: vi.fn(),
   events: {} as Record<string, () => void>
 }))
 vi.mock('@renderer-shared/shards/league-client/store', () => ({
   useLeagueClientStore: mocks.store
+}))
+vi.mock('@renderer-shared/shards/champion-data/store', () => ({
+  useChampionDataStore: mocks.championDataStore
 }))
 vi.mock('../../context', () => ({ useOpgg: mocks.context }))
 vi.mock('@renderer-shared/shards', () => ({
@@ -38,6 +54,7 @@ vi.mock('@renderer-shared/shards', () => ({
       return () => {}
     },
     loadOverview: mocks.overview,
+    setWidenMatchupPopulation: mocks.setWiden,
     api: { champSelect: { action: mocks.action } }
   })
 }))
@@ -54,6 +71,29 @@ vi.mock('@renderer-shared/components/bz-guide/BzImageLoadout.vue', () => ({
   default: { render: () => null }
 }))
 vi.mock('@vicons/ionicons5', () => ({ RefreshSharp: { render: () => null } }))
+vi.mock('i18next-vue', () => {
+  // The texts the population note is built from, as the zh-CN locale has them.
+  const texts: Record<string, string> = {
+    'opgg.filters.regions.kr': '韩国',
+    'opgg.filters.regions.global': '全球',
+    'opgg.filters.tiers.emerald_plus': '翡翠 +',
+    'opgg.matchup.population': '{{region}} · {{tier}}',
+    'opgg.matchup.populationOnPatch': '{{region}} · {{tier}} · {{patch}}',
+    'opgg.matchup.patch': '{{patch}} 版本',
+    'opgg.matchup.widened': '{{selected}} 本版本的该对位样本不足，对位数据取自 {{population}}',
+    'opgg.matchup.widenedIncomplete':
+      '{{selected}} 本版本的该对位数据不全，对位数据取自 {{population}}',
+    'opgg.matchup.widenSwitch':
+      '对位数据不够时，自动改用同段位上个版本的完整对位构筑（会标明来源）',
+    'opgg.matchup.unchecked': '其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。'
+  }
+  const t = (key: string, options: Record<string, unknown> = {}) =>
+    (texts[key] ?? String(options.defaultValue ?? key)).replace(
+      /\{\{(\w+)\}\}/g,
+      (_, name: string) => String(options[name])
+    )
+  return { useTranslation: () => ({ t }) }
+})
 vi.mock('naive-ui', async () => {
   const { defineComponent, h } = await import('vue')
   return Object.fromEntries(
@@ -72,18 +112,22 @@ vi.mock('naive-ui', async () => {
 
 // Mount real setup/watchers and template on a Vue host. IPC is simulated; these tests
 // verify draft-to-preview/write eligibility and stale responses, not actual LCU writes or layout.
-const { descriptor } = parse(source)
-OpggCounterIntel.render = new Function(
-  'Vue',
-  transpileModule(
-    compile(descriptor.template!.content, {
-      mode: 'function',
-      prefixIdentifiers: true,
-      bindingMetadata: compileScript(descriptor, { id: 'counter-intel-test' }).bindings
-    }).code,
-    { compilerOptions: { target: ScriptTarget.ESNext, module: ModuleKind.None } }
-  ).outputText
-)(Vue)
+function useRealTemplate(component: { render?: unknown }, sfc: string, id: string) {
+  const { descriptor } = parse(sfc)
+  component.render = new Function(
+    'Vue',
+    transpileModule(
+      compile(descriptor.template!.content, {
+        mode: 'function',
+        prefixIdentifiers: true,
+        bindingMetadata: compileScript(descriptor, { id }).bindings
+      }).code,
+      { compilerOptions: { target: ScriptTarget.ESNext, module: ModuleKind.None } }
+    ).outputText
+  )(Vue)
+}
+useRealTemplate(OpggCounterIntel, source, 'counter-intel-test')
+useRealTemplate(MatchupPopulationNote, populationNoteSource, 'population-note-test')
 
 interface HostNode {
   type: string
@@ -129,7 +173,9 @@ let app: ReturnType<typeof renderer.createApp> | null = null
 
 function mount(
   draft: number[] | ReturnType<typeof draftSession> = [],
-  priors: RolePriors = draftPriors
+  priors: RolePriors = draftPriors,
+  /** `widen`: the stored switch for using another population when the matchup data falls short. */
+  saved: { widen: boolean } = { widen: true }
 ) {
   vi.useFakeTimers()
   const state = reactive({
@@ -138,9 +184,17 @@ function mount(
       currentPickableChampionIds: new Set<number>()
     },
     gameflow: { phase: 'ChampSelect', session: null as any },
-    summoner: { me: null as any }
+    summoner: { me: null as any },
+    gameData: draftCatalogue()
   })
   mocks.store.mockReturnValue(state)
+  // The champion-data settings as the main process syncs them; a change made here comes back
+  // through that sync.
+  const championData = reactive({ settings: { widenMatchupPopulation: saved.widen } })
+  mocks.championDataStore.mockReturnValue(championData)
+  mocks.setWiden.mockImplementation(async (value: boolean) => {
+    championData.settings.widenMatchupPopulation = value
+  })
   const context = {
     region: ref('kr'),
     tier: ref('emerald_plus'),
@@ -552,6 +606,211 @@ describe('requests and status', () => {
     view.context.windowShown.value = true
     await settle()
     expect(requests('counterIntel/matchupBuild')).toHaveLength(3)
+  })
+})
+
+describe('matchup data from a wider population', () => {
+  /**
+   * The stand-in main process. The selected population's own answer is not one the automatic
+   * loadout can use: no verifiable sample (`refused`), or a verified build of three sections
+   * (`incomplete`). Asked to widen, it answers with the complete build of `population` instead.
+   */
+  function answerFrom(
+    population: { region: string; tier: string; version: string },
+    reason: 'refused' | 'incomplete' = 'refused'
+  ) {
+    const normal = mocks.call.getMockImplementation()!
+    mocks.call.mockImplementation(async (namespace, method, query) => {
+      if (method !== 'counterIntel/matchupBuild') return normal(namespace, method, query)
+      if (query.widen) return draftBuild(query, population, reason)
+      const own = draftPartialBuild(query)
+      return reason === 'incomplete'
+        ? own
+        : { ...own, targetVerified: false, overlay: null, parsedSections: [], meta: null }
+    })
+    return normal
+  }
+
+  /** What is on screen, with the non-breaking spaces of the population written as plain ones. */
+  const shown = (view: { root: HostNode }) => label(view.root).replace(/\u00A0/g, ' ')
+  const WIDEN_SWITCH = '对位数据不够时，自动改用同段位上个版本的完整对位构筑（会标明来源）'
+  /** The switch for all widening; it sits with the other matchup controls of the open section. */
+  const widenSwitch = async (view: { root: HostNode }) => {
+    setExpanded(view.root, true)
+    await nextTick()
+    return nodes(view.root).find(
+      (n) => n.type === 'NSwitch' && n.props['aria-label'] === WIDEN_SWITCH
+    )!
+  }
+
+  it('asks to widen, names the population in the note and keeps the numbers readable', async () => {
+    const view = mount([22, 41, 86])
+    const population = { region: 'global', tier: 'emerald_plus', version: '16.17' }
+    answerFrom(population)
+    await settle()
+
+    // The request is still about the selected population; widening is the main process’s job.
+    expect(requests('counterIntel/matchupBuild')[0][2]).toMatchObject({
+      region: 'kr',
+      tier: 'emerald_plus',
+      version: '16.18',
+      widen: true
+    })
+    // Collapsed, as the section is by default, the note is on screen and names the population.
+    expect(shown(view)).toContain(
+      '韩国 · 翡翠 + 本版本的该对位样本不足，对位数据取自 全球 · 翡翠 + · 16.17 版本'
+    )
+    // The status line next to it does not repeat the population, so the game count and the win
+    // rate are not pushed out of the window's width.
+    expect(shown(view)).toContain(
+      '已切换完整对位构筑 vs 英雄 41（OP.GG · 168 场 · 胜率 48.2% · 7/7 项）'
+    )
+    // A status text that has no note next to it keeps the population in front of the numbers.
+    expect(matchupOverlayLabel.value.replace(/\u00A0/g, ' ')).toBe(
+      '全球 · 翡翠 + · 16.17 版本 · 168 场 · 胜率 48.2%'
+    )
+    // Region, rank and patch are one piece each: a line can break between them, never inside.
+    expect(label(view.root)).toContain('全球 · 翡翠\u00A0+ · 16.17\u00A0版本')
+    // The champion card reads the same population next to the same win record.
+    expect(matchupOverlayPopulation.value).toEqual(population)
+    expect(matchupOverlayMeta.value).toMatchObject({ play: 168, win: 81 })
+    // The overlay stays bound to the selected filters, and automatic writes may use it.
+    expect(matchupOverlayIdentity.value).toMatchObject({
+      opponentChampionId: 41,
+      region: 'kr',
+      tier: 'emerald_plus',
+      version: '16.18'
+    })
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+  })
+
+  it('leaves the patch out when the wider population is on the selected patch', async () => {
+    const view = mount([22, 41, 86])
+    answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.18' })
+    await settle()
+
+    expect(shown(view)).toContain('对位数据取自 全球 · 翡翠 +')
+    expect(shown(view)).toContain('（OP.GG · 168 场')
+    // No patch number anywhere: the population is on the selected patch.
+    expect(shown(view)).not.toMatch(/\d+\.\d+ 版本/)
+  })
+
+  it('says the data of this patch is incomplete when that is why another population is used', async () => {
+    const view = mount([22, 41, 86])
+    // The selected population has a verified build for this matchup, but without the sections the
+    // automatic loadout needs; its own previous patch has all of them.
+    const population = { region: 'kr', tier: 'emerald_plus', version: '16.17' }
+    answerFrom(population, 'incomplete')
+    await settle()
+
+    expect(shown(view)).toContain(
+      '韩国 · 翡翠 + 本版本的该对位数据不全，对位数据取自 韩国 · 翡翠 + · 16.17 版本'
+    )
+    expect(shown(view)).not.toContain('样本不足')
+    // One result from one population: the complete build, its own numbers, and it may be written.
+    expect(shown(view)).toContain(
+      '已切换完整对位构筑 vs 英雄 41（OP.GG · 168 场 · 胜率 48.2% · 7/7 项）'
+    )
+    expect(matchupOverlayPopulation.value).toEqual(population)
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+  })
+
+  it('with the switch off, asks for the selected population only and shows what it has', async () => {
+    const view = mount([22, 41, 86], draftPriors, { widen: false })
+    answerFrom({ region: 'kr', tier: 'emerald_plus', version: '16.17' }, 'incomplete')
+    await settle()
+
+    // The request is the one from before widening existed: no such key at all.
+    const sent = requests('counterIntel/matchupBuild').map(([, , query]) => query)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).not.toHaveProperty('widen')
+    // The selected population's own three sections are shown; the general build gets written.
+    expect(shown(view)).toContain('已切换部分对位构筑（3/7 项） vs 英雄 41（OP.GG · 83 场')
+    expect(shown(view)).toContain('自动配置暂用通用构筑')
+    expect(shown(view)).not.toContain('对位数据取自')
+    expect(matchupOverlayPopulation.value).toBeNull()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    // The switch shows what is stored, with its label next to it.
+    expect((await widenSwitch(view)).props.value).toBe(false)
+    expect(shown(view)).toContain(WIDEN_SWITCH)
+  })
+
+  it('turning the switch off stores the choice and goes back to the selected population’s own data', async () => {
+    const view = mount([22, 41, 86])
+    answerFrom({ region: 'kr', tier: 'emerald_plus', version: '16.17' }, 'incomplete')
+    await settle()
+    expect(shown(view)).toContain('对位数据取自 韩国 · 翡翠 + · 16.17 版本')
+    expect((await widenSwitch(view)).props.value).toBe(true)
+
+    ;(await widenSwitch(view)).props['onUpdate:value'](false)
+    await settle()
+
+    // Stored through the champion-data settings, next to the selected region and rank.
+    expect(mocks.setWiden).toHaveBeenCalledWith(false)
+    const sent = requests('counterIntel/matchupBuild').map(([, , query]) => query)
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).not.toHaveProperty('widen')
+    // Asked again without forcing: what the main process remembers is good enough.
+    expect(sent[1].force).toBeFalsy()
+    expect(shown(view)).not.toContain('对位数据取自')
+    expect(shown(view)).toContain('已切换部分对位构筑（3/7 项）')
+    expect(matchupOverlayPopulation.value).toBeNull()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+
+    // And back on: the complete build of the other population returns, labelled.
+    expect((await widenSwitch(view)).props.value).toBe(false)
+    ;(await widenSwitch(view)).props['onUpdate:value'](true)
+    await settle()
+    expect(mocks.setWiden).toHaveBeenLastCalledWith(true)
+    expect(requests('counterIntel/matchupBuild').at(-1)![2]).toMatchObject({ widen: true })
+    expect(shown(view)).toContain('对位数据取自 韩国 · 翡翠 + · 16.17 版本')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+  })
+
+  it('shows a previous-patch build but keeps it from the automatic loadout when the client lacks one of its ids', async () => {
+    const view = mount([22, 41, 86])
+    // The client's current catalogue no longer has the build's core item.
+    delete view.state.gameData.items[3142]
+    answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.17' })
+    await settle()
+
+    // The build is on screen, labelled; the automatic loadout stays with the general build, and
+    // the note (always in view, unlike the end of the one-line status) says why.
+    expect(matchupOverlay.value?.core_items).toEqual([expect.objectContaining({ ids: [3142] })])
+    expect(shown(view)).toContain('对位数据取自 全球 · 翡翠 + · 16.17 版本')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(shown(view)).toContain(
+      '其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。'
+    )
+    expect(shown(view)).toContain('7/7 项） · 自动配置暂用通用构筑')
+  })
+
+  it('does not check a build of the selected patch against the catalogue', async () => {
+    const view = mount([22, 41, 86])
+    delete view.state.gameData.items[3142]
+    answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.18' })
+    await settle()
+
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(shown(view)).not.toContain('查不到')
+  })
+
+  it('drops the note as soon as the data on screen is the selected population’s own', async () => {
+    const view = mount([22, 41, 86])
+    const normal = answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.17' })
+    await settle()
+    expect(label(view.root)).toContain('对位数据取自')
+
+    // The client assigns another lane opponent, and the selected population has enough games.
+    mocks.call.mockImplementation(normal)
+    const assigned = draftSession([22, 41, 86])
+    assigned.theirTeam[0].assignedPosition = 'middle'
+    view.state.champSelect.session = assigned
+    await settle()
+    expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(22)
+    expect(label(view.root)).not.toContain('对位数据取自')
+    expect(label(view.root)).toContain('（OP.GG · 10 场 · 胜率 50.0% · 7/7 项）')
+    expect(matchupOverlayPopulation.value).toBeNull()
   })
 })
 

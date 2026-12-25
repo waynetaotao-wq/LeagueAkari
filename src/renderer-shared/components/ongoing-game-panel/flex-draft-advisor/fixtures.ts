@@ -1,5 +1,11 @@
 import type { OngoingGameProviderValue } from '@renderer-shared/providers/ongoing-game/types'
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
+import {
+  type DraftAdviceRecordDto,
+  type DraftAdviceSummary,
+  type DraftOwnAccount,
+  sanitizeDraftAdviceSnapshot
+} from '@shared/shards/draft-journal'
 import { createDefaultOngoingGamePanelPlayerCardTagSettings } from '@shared/shards/ongoing-game/settings'
 import type { ChampSelectSession, ChampSelectTeam } from '@shared/types/league-client/champ-select'
 import type { RankedStats } from '@shared/types/league-client/ranked'
@@ -423,4 +429,101 @@ export function historyFixture(
         }
       }) as LcuOrSgpGameSummary
   )
+}
+
+/** Made-up other accounts of the made-up player, for the "these are mine too" control. */
+export function createOwnAccountsFixture(now = Date.now()): DraftOwnAccount[] {
+  return [
+    { puuid: 'own-b', displayName: '小号一#NA1', lastSeenAt: now - 2 * 86_400_000, linked: true },
+    { puuid: 'own-c', displayName: '小号二#NA1', lastSeenAt: now - 9 * 86_400_000, linked: false }
+  ]
+}
+
+/**
+ * Made-up champion select records for the scoreboard preview: `count` mid lane selects in which
+ * the guess, the pick and the result follow a fixed pattern. Not anybody's games.
+ */
+export function createRecordsFixture(count: number, now = Date.now()): DraftAdviceRecordDto[] {
+  return Array.from({ length: count }, (_, index): DraftAdviceRecordDto => {
+    const actual = [4, 103, 84, 112][index % 4]
+    const guess = index % 5 === 4 ? 517 : actual
+    const pick = index % 3 === 2 ? 61 : [238, 103][index % 2]
+    const finished = index > 0
+    const result = index % 7 === 6 ? 'remake' : index % 5 < 3 ? 'win' : 'loss'
+    return {
+      id: index + 1,
+      createdAt: now - index * 5 * 3_600_000,
+      queueId: index % 6 === 5 ? 440 : 420,
+      gameId: 9000 + index,
+      status: finished ? 'done' : 'pending',
+      advice: sanitizeDraftAdviceSnapshot({
+        queueId: index % 6 === 5 ? 440 : 420,
+        mode: 'blind',
+        role: 'middle',
+        ban: {
+          final: [4, 84, 55].map((championId) => ({ championId, reason: 'lane', score: 1 })),
+          own: [index % 2 ? 84 : 126],
+          ownSeen: [[4, 84, 55].map((championId) => ({ championId, reason: 'lane', score: 1 }))],
+          done: true
+        },
+        pick: {
+          atTurn: [238, 103, 517].map((championId) => ({ championId, kind: 'own', score: 0.02 })),
+          own: pick
+        },
+        opponent: {
+          // Every fourth select I locked in before the lane opponent had shown.
+          atLock:
+            index % 4 === 3 ? null : { championId: guess, source: 'locked', probability: 0.9 },
+          final: { championId: index % 9 === 8 ? 517 : actual, source: 'locked', probability: 0.95 }
+        },
+        enemyPicks: [54, 64, actual, 202, 111],
+        allBans: [126, 64, 53, 39, 117, 81, 111, 517, 54, index % 2 ? 84 : 1]
+      })!,
+      outcome: finished
+        ? {
+            result,
+            ownChampionId: pick,
+            playedRole: 'middle',
+            laneOpponentChampionId: actual,
+            enemyChampionIds: [54, 64, actual, 202, 111]
+          }
+        : null
+    }
+  })
+}
+
+/** What the short strip shows in the ban phase and once the lane opponent has locked in. */
+export function createSummaryFixture(
+  phase: 'ban' | 'pick' | 'locked' | 'loading'
+): DraftAdviceSummary {
+  const picking = phase === 'pick' || phase === 'locked'
+  return {
+    queueId: 420,
+    mode: 'blind',
+    role: 'middle',
+    banState: picking ? 'finished' : 'active',
+    bans:
+      phase === 'loading'
+        ? null
+        : picking
+          ? []
+          : [
+              { championId: 4, reason: 'lane', laneShare: 0.118, winRate: 0.516 },
+              { championId: 84, reason: 'lane', laneShare: 0.093, winRate: 0.496 },
+              { championId: 55, reason: 'strength', laneShare: 0.047, winRate: 0.524 }
+            ],
+    picks: (phase === 'locked' ? [103] : [103, 238, 517]).map((championId, index) => ({
+      championId,
+      kind: index === 2 ? ('mastery' as const) : ('own' as const),
+      ranked: phase !== 'loading',
+      outlook: (['favorable', 'even', 'unfavorable'] as const)[index],
+      versus: picking
+        ? { championId: 4, winRate: [0.507, 0.496, 0.47][index], games: [2509, 1611, 1700][index] }
+        : null
+    })),
+    ownPick: phase === 'locked' ? 103 : 0,
+    opponents: picking ? [{ championId: 4, probability: 0.93 }] : [],
+    opponentSource: picking ? 'locked' : 'lane',
+    statistics: phase === 'loading' ? 'loading' : 'ready'
+  }
 }

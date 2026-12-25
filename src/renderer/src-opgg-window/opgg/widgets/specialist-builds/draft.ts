@@ -1,3 +1,8 @@
+import {
+  SPECIALIST_FALLBACK_LANE,
+  type SpecialistLane,
+  specialistLane
+} from '@shared/shards/specialist-builds'
 import type { RolePriors } from '@shared/types/counter-intel'
 import type { ChampSelectSession } from '@shared/types/league-client/champ-select'
 import type { Queue } from '@shared/types/league-client/gameflow'
@@ -14,6 +19,7 @@ import {
 
 import {
   type MatchupTargetResolution,
+  areSameMatchupSession,
   matchupSessionIdentityKey,
   resolveAssignedLaneOpponent,
   resolveMatchupSessionIdentity,
@@ -66,6 +72,12 @@ type DraftSession = Pick<
   >[]
 }
 
+/**
+ * Zed on Summoner's Rift, in any lane. The opponent is the enemy of the player's own lane:
+ * the lane the matchup panel uses (it follows a manual lane switch there), else the lane the
+ * client assigned. When neither names one, the guess falls back to SPECIALIST_FALLBACK_LANE
+ * and `assumedLane` marks every opponent found that way as a guess.
+ */
 export function zedDraft(
   phase: string | null,
   session: DraftSession | null,
@@ -90,7 +102,9 @@ export function zedDraft(
   const me = session.myTeam.find((member) => member.cellId === session.localPlayerCellId)
   if (!me) return null
   const shared = observed?.key === key ? observed : null
-  if ((shared?.lane || me.assignedPosition)?.toLowerCase() !== 'middle') return null
+  const seatLane = specialistLane(me.assignedPosition)
+  const knownLane = specialistLane(shared?.lane) ?? seatLane
+  const lane = knownLane ?? SPECIALIST_FALLBACK_LANE
   const picks = session.actions.flat().filter((action) => action.type === 'pick')
   const mine = picks.filter((action) => action.actorCellId === me.cellId)
   // A seat reflects swaps. Never let an earlier completed pick override the current champion.
@@ -110,24 +124,16 @@ export function zedDraft(
       seats.map((p) => p.championId).filter((id) => Number.isInteger(id) && id > 0 && id !== 238)
     )
   ]
-  const assigned = resolveAssignedLaneOpponent(seats, 'middle')
-  // Once a mid seat is known, wait for its lock. Never substitute a different lane
-  // just because the real opponent is still hovering or the seat claims conflict.
-  const lane = (value: string) =>
-    String(value ?? '')
-      .trim()
-      .toLowerCase()
-  const midSeats = seats.filter((p) => lane(p.assignedPosition) === 'middle')
-  const pendingMid = midSeats.length === 1 && !midSeats[0].championId
-  const eligible = midSeats.length
+  const assigned = resolveAssignedLaneOpponent(seats, lane)
+  // Once an enemy seat in my lane is known, wait for its lock. Never substitute a different
+  // lane just because the real opponent is still hovering or the seat claims conflict.
+  const laners = seats.filter((p) => specialistLane(p.assignedPosition) === lane)
+  const pendingLane = laners.length === 1 && !laners[0].championId
+  const eligible = laners.length
     ? []
     : ids.filter(
         (id) =>
-          !seats.some(
-            (p) =>
-              p.championId === id &&
-              ['top', 'jungle', 'bottom', 'utility'].includes(lane(p.assignedPosition))
-          )
+          !seats.some((p) => p.championId === id && specialistLane(p.assignedPosition) !== null)
       )
   const observedTarget = shared?.target
   const known =
@@ -140,7 +146,11 @@ export function zedDraft(
     identity,
     ids,
     eligible,
-    pendingMid,
+    lane,
+    assumedLane: !knownLane,
+    /** The lane of the player's own seat as the client names it, if it names one. */
+    seatLane,
+    pendingLane,
     assigned: assigned && ids.includes(assigned) ? assigned : null,
     known,
     shared
@@ -149,6 +159,28 @@ export function zedDraft(
 
 export type ZedDraft = NonNullable<ReturnType<typeof zedDraft>>
 export type Opponent = { id: number; reason: 'manual' | 'assigned' | 'predicted' | 'preview' }
+
+/**
+ * What the user set by hand in the matchup panel between two readings of one champion select:
+ * the opponent, the lane, or neither. A new automatic guess, the panel merely starting to show
+ * the client's own seat, and a seat the client names later are none of that.
+ */
+export function chosenByHand(previous: ZedDraft | null | undefined, next: ZedDraft | null) {
+  const chosen = { opponent: false, lane: false }
+  if (!previous || !next || !areSameMatchupSession(previous.identity, next.identity)) return chosen
+  const named = (draft: ZedDraft) => (draft.known?.source === 'manual' ? draft.known.championId : 0)
+  chosen.opponent = named(next) > 0 && named(next) !== named(previous)
+  // The panel shows the client's seat until the user picks a lane there. So its lane is the
+  // user's own choice wherever the seat does not explain it, and when it returns to the seat.
+  const lane = specialistLane(next.shared?.lane)
+  const before = specialistLane(previous.shared?.lane)
+  chosen.lane =
+    !!lane &&
+    lane !== before &&
+    next.seatLane === previous.seatLane &&
+    (lane !== next.seatLane || before !== null)
+  return chosen
+}
 
 export function resolvePrediction(draft: ZedDraft, priors: RolePriors | null) {
   const rates = draft.shared ? draft.shared.priors : priors
@@ -160,7 +192,7 @@ export function resolvePrediction(draft: ZedDraft, priors: RolePriors | null) {
     currentSession: draft.identity,
     manualTarget: null,
     enemyChampionIds: draft.eligible,
-    automaticResolution: resolveLaneOpponent(inputs, 'middle')
+    automaticResolution: resolveLaneOpponent(inputs, draft.lane)
   })
 }
 
@@ -171,8 +203,25 @@ export function selectOpponent(
 ): Opponent | null {
   if (draft.ids.includes(manual)) return { id: manual, reason: 'preview' }
   if (draft.known?.source === 'manual') return { id: draft.known.championId, reason: 'manual' }
-  if (draft.assigned) return { id: draft.assigned, reason: 'assigned' }
+  // A seat can only be "the client's lane" for a lane the player is known to hold.
+  if (draft.assigned)
+    return { id: draft.assigned, reason: draft.assumedLane ? 'predicted' : 'assigned' }
   if (draft.known) return { id: draft.known.championId, reason: 'predicted' }
   const target = resolvePrediction(draft, priors)
   return target ? { id: target.championId, reason: 'predicted' } : null
+}
+
+/** One line for the log. Game and champion numbers only. */
+export function describeCard(
+  draft: ZedDraft | null,
+  target: Opponent | null,
+  records: { lane: SpecialistLane }[]
+) {
+  if (!draft) return ''
+  const reason = target?.reason ?? (draft.pendingLane ? 'pending' : 'none')
+  const sameLane = records.filter((game) => game.lane === draft.lane).length
+  return (
+    `Card: game=${draft.identity.gameId ?? 'unknown'} lane=${draft.lane}${draft.assumedLane ? '(assumed)' : ''} ` +
+    `opponent=${target?.id ?? 'none'} reason=${reason} records=${records.length} sameLane=${sameLane}`
+  )
 }

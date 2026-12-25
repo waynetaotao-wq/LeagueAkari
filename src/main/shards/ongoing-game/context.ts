@@ -9,6 +9,7 @@ import type { MobxUtilsMain } from '../mobx-utils'
 import type { SavedPlayerMain } from '../saved-player'
 import type { SetterSettingService } from '../setting-factory/setter-setting-service'
 import type { SgpMain } from '../sgp'
+import type { DraftOwnAccountLinks } from './draft-history-loader'
 import type { OngoingGameEventAudience } from './event-audience'
 import type { OngoingGameSettings, OngoingGameState } from './state'
 
@@ -77,6 +78,8 @@ export interface OngoingGameMainContext {
   ipc: AkariIpcMain
   /** The windows that asked for the analysis data and so get its events. */
   eventAudience?: OngoingGameEventAudience
+  /** [lolps] The user's own other accounts they ticked; the draft history loader reads them too. */
+  draftOwnAccountLinks?: DraftOwnAccountLinks
   mobxUtils: MobxUtilsMain
   settingService: SetterSettingService<OngoingGameSettings>
   leagueClient: LeagueClientMain

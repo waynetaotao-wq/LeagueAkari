@@ -21,7 +21,7 @@ import {
   type OngoingGameMainContext,
   ongoingPlayerScope
 } from './context'
-import { OngoingGameDraftHistoryLoader } from './draft-history-loader'
+import { DraftOwnAccountLinks, OngoingGameDraftHistoryLoader } from './draft-history-loader'
 import { OngoingGameEventAudience, scopeEventsToAudience } from './event-audience'
 import { OngoingHistoryPages } from './history-pages'
 import { OngoingGameIpcHandlers } from './ipc-handlers'
@@ -44,6 +44,8 @@ export class OngoingGameMain implements IAkariShardInitDispose {
 
   public readonly settings: OngoingGameSettings
   public readonly state: OngoingGameState
+  /** [lolps] 「这些也是我的号」的名单：由选人记录（draft-journal）写入，选人战绩读取据此多读几个本人账号。 */
+  public readonly draftOwnAccountLinks = new DraftOwnAccountLinks()
 
   private readonly _queueKeeper = new QueueKeeper([{ id: 'match-history' }, { id: 'misc' }])
   private readonly _context: OngoingGameMainContext
@@ -161,6 +163,7 @@ export class OngoingGameMain implements IAkariShardInitDispose {
       logger: this._logger,
       ipc: scopeEventsToAudience(this._ipc, eventAudience),
       eventAudience,
+      draftOwnAccountLinks: this.draftOwnAccountLinks,
       mobxUtils: this._mobxUtils,
       settingService: this._settingService,
       leagueClient: this._leagueClient,

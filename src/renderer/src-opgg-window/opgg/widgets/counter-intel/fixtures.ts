@@ -1,4 +1,9 @@
-import type { MatchupBuildResult, RolePriors } from '@shared/types/counter-intel'
+import type {
+  MatchupBuildResult,
+  MatchupPopulation,
+  MatchupWidenReason,
+  RolePriors
+} from '@shared/types/counter-intel'
 import type { Action } from '@shared/types/league-client/champ-select'
 
 // Deliberate draft scenarios, not measured champion statistics.
@@ -27,15 +32,42 @@ export function draftSession(ids: number[], gameId = 101) {
   }
 }
 
-export function draftBuild(query: {
+/**
+ * The League client's own current data, as far as a build is checked against it: every rune, rune
+ * tree, item and summoner spell the draft builds below use (and the two keystones tests swap in).
+ */
+export function draftCatalogue() {
+  const known = (ids: number[]) =>
+    Object.fromEntries(ids.map((id) => [id, { id }])) as Record<number, { id: number }>
+  return {
+    items: known([1055, 2003, 3158, 3142, 6692, 6694]),
+    perks: known([8112, 8128, 8139, 8143, 8106, 8226, 8210, 5008, 5011]),
+    perkstyles: { schemaVersion: 0, styles: known([8100, 8200]) },
+    summonerSpells: known([4, 14])
+  }
+}
+
+interface DraftQuery {
   myChampionId: number
   opponentChampionId: number
   position: 'middle'
   region: 'kr'
   tier: 'emerald_plus'
   version: string | null
-}): MatchupBuildResult {
-  const pick = (ids: number[]) => ({ ids, play: 10, win: 5, pick_rate: 1 })
+}
+
+const pick = (ids: number[]) => ({ ids, play: 10, win: 5, pick_rate: 1 })
+
+/**
+ * A verified, complete matchup build. With `population` it is the answer of another population,
+ * used because the selected one had no verifiable sample (`refused`) or a verified build without
+ * all six sections the automatic loadout needs (`incomplete`): the identity stays the query's.
+ */
+export function draftBuild(
+  query: DraftQuery,
+  population?: MatchupPopulation,
+  reason: MatchupWidenReason = 'refused'
+): MatchupBuildResult {
   const overlay = {
     summoner_spells: [pick([4, 14])],
     runes: [
@@ -56,11 +88,32 @@ export function draftBuild(query: {
   }
   return {
     ...query,
-    sourceVersion: '16.18',
+    sourceVersion: population?.version ?? '16.18',
     targetVerified: true,
     overlay,
     parsedSections: Object.keys(overlay),
-    meta: { play: 10, win: 5 },
+    meta: population ? { play: 168, win: 81 } : { play: 10, win: 5 },
+    ...(population ? { population, widenedBecause: reason } : {}),
     updatedAt: new Date().toISOString()
+  }
+}
+
+/**
+ * What the selected population usually has for a matchup while a patch is running: a verified
+ * build with runes, boots and core items only. The other sections are empty, not general data.
+ */
+export function draftPartialBuild(query: DraftQuery): MatchupBuildResult {
+  const complete = draftBuild(query)
+  const kept = ['runes', 'boots', 'core_items']
+  return {
+    ...complete,
+    overlay: Object.fromEntries(
+      Object.entries(complete.overlay!).map(([section, rows]) => [
+        section,
+        kept.includes(section) ? rows : []
+      ])
+    ),
+    parsedSections: kept,
+    meta: { play: 83, win: 38 }
   }
 }

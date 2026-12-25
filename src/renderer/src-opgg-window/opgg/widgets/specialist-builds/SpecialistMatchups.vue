@@ -6,7 +6,9 @@
     :failed="failed"
     :enemy-ids="ids"
     :target="target"
-    :pending-mid="pendingMid"
+    :lane="lane"
+    :assumed-lane="assumedLane"
+    :pending-lane="pendingLane"
     :manual="manual"
     :matchup="matchup"
     :draft-reference="pinned"
@@ -29,13 +31,7 @@
         >
           {{ t('opgg.specialist.auto.noFlash') }}
         </span>
-        <span
-          v-if="feedback"
-          class="min-w-0 flex-auto break-words"
-          :class="feedbackClass"
-          role="status"
-          >{{ feedback }}</span
-        >
+        <ImportStatus :display="display" />
         <NDropdown
           v-if="display.choices?.length"
           trigger="click"
@@ -82,9 +78,9 @@ import { NButton, NDropdown, NModal, NTooltip } from 'naive-ui'
 import { computed, shallowRef, watch } from 'vue'
 
 import ImportControls from './ImportControls.vue'
+import ImportStatus from './ImportStatus.vue'
 import InGameAccess from './InGameAccess.vue'
 import type { PageChoice } from './import-executor'
-import { slots } from './import-rules'
 import { useSpecialist } from './use-specialist'
 
 const {
@@ -95,7 +91,9 @@ const {
   ids,
   target,
   manual,
-  pendingMid,
+  lane,
+  assumedLane,
+  pendingLane,
   pin,
   pinned,
   matchup,
@@ -126,45 +124,9 @@ watch(
     choice.value = null
   }
 )
-const feedback = computed(() => {
-  const { reason, report } = display.value
-  if (reason) return t('opgg.specialist.auto.' + reason)
-  const status = (outcome: string) =>
-    t(
-      'opgg.specialist.auto.' +
-        (outcome === 'noRoom' && display.value.choices?.length ? 'full' : outcome)
-    )
-  const outcomes = Object.values(report)
-  if (!outcomes.length) return ''
-  if (outcomes.every((v) => v === outcomes[0])) return status(outcomes[0])
-  if (outcomes.every((v) => v === 'same' || v === 'applied'))
-    return t('opgg.specialist.auto.applied')
-  return slots
-    .filter((slot) => report[slot])
-    .map((slot) =>
-      t('opgg.specialist.auto.result', {
-        name: t('opgg.specialist.auto.' + (slot === 'spells' ? 'shortSpells' : slot)),
-        status: status(report[slot]!)
-      })
-    )
-    .join(' · ')
-})
-const feedbackClass = computed(() => {
-  const values = Object.values(display.value.report)
-  if (values.length && values.every((v) => v === 'same' || v === 'applied')) return 'accent'
-  if (
-    display.value.reason === 'conflict' ||
-    values.some((v) => !['pending', 'resources', 'personal', 'applied', 'same'].includes(v))
-  )
-    return 'caution'
-  return 'muted'
-})
 </script>
 
 <style scoped>
-.accent {
-  color: var(--accent);
-}
 .muted {
   color: var(--muted);
 }

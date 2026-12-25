@@ -5,17 +5,27 @@ import type {
   ChampionDataLoadResult,
   ChampionDataOverview
 } from '@shared/data-adapter/champion-data'
+import {
+  type DraftAdviceRecordDto,
+  type DraftAdviceSnapshot,
+  type DraftManualChoices,
+  sanitizeDraftManualChoices
+} from '@shared/shards/draft-journal'
+import { computeDraftScoreboard } from '@shared/shards/draft-journal/scoreboard'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type EffectScope, effectScope, nextTick, reactive } from 'vue'
 
+import { guessLaneOpponent, pickVersus, useDraftAdviceJournal } from './advice-journal'
+import { championOpponent } from './blind-model'
 import {
   createDraftFixture,
   createMatchupFixture,
   createMetaFixture,
   historyFixture
 } from './fixtures'
-import { DRAFT_ROLES } from './model'
+import { type ChampionMastery, DRAFT_ROLES } from './model'
+import { useSharedDraftChoices } from './shared-choices'
 import { useDraftAdvisor } from './use-draft-advisor'
 
 let game: OngoingGameProviderValue
@@ -1188,5 +1198,567 @@ describe('solo/duo and flex: advice without anyone’s identity', () => {
     expect(advisor.result.value.samples).toEqual({})
     expect(advisor.selectedRole.value).toBeNull()
     expect(advisor.comfortable.value).toBeNull()
+  })
+})
+
+describe('the user’s own other accounts, the record and what other windows are told', () => {
+  const OWN_GAMES = [...Array(22).fill(238), ...Array(9).fill(103), ...Array(4).fill(517)]
+  /** What the user ticked; a test changes it the way the accounts control would. */
+  let own: { linked: string[]; mastery: Record<string, Record<number, ChampionMastery>> }
+
+  function table(championId: number, patch: string): ChampionDataLoadResult<ChampionDataDetails> {
+    return {
+      status: 'success',
+      preferredSource: 'opgg',
+      effectiveSource: 'opgg',
+      fallbackReason: null,
+      attempts: [],
+      data: {
+        championId,
+        metadata: { source: 'opgg', mode: 'ranked', patch },
+        summary: { championId, position: 'middle' },
+        sections: {
+          positions: [{ position: 'middle' }],
+          matchups: createMatchupFixture([championId])[championId].map((row) => ({
+            championId: row.championId,
+            relationship: 'unknown',
+            performance: { games: row.games, wins: row.wins }
+          }))
+        }
+      } as ChampionDataDetails
+    }
+  }
+
+  /** A second account's ranked games: Orianna and Ahri in the mid lane, with ids of their own. */
+  function otherAccountGames(puuid: string, queueId: 420 | 440) {
+    return {
+      source: 'sgp' as const,
+      queueId,
+      scannedCount: 10,
+      scanLimit: 100,
+      data: historyFixture(puuid, [...Array(6).fill(61), ...Array(4).fill(103)], 'middle').map(
+        (entry) => {
+          if (entry.source !== 'sgp') return entry
+          const json = { ...entry.data.json, gameId: entry.gameId + 7000, queueId: 420 }
+          return { ...entry, gameId: json.gameId, data: { ...entry.data, json } }
+        }
+      )
+    }
+  }
+
+  function enter(queueId: 420 | 440 = 420) {
+    own = reactive({ linked: [], mastery: {} })
+    const fixture = createDraftFixture(queueId)
+    Object.assign(game, fixture.game)
+    game.draftMatchHistory['player-2'] = {
+      source: 'sgp',
+      queueId,
+      scannedCount: OWN_GAMES.length,
+      scanLimit: 100,
+      data: historyFixture('player-2', OWN_GAMES, 'middle', Date.now(), 420)
+    }
+    game.draftMatchHistoryLoadingState['player-2'] = 'loaded'
+    const store = useLeagueClientStore()
+    store.champSelect.session = fixture.session
+    const everyone = Object.values(createMetaFixture().lanes).flatMap((lane) =>
+      lane.map((champion) => champion.championId)
+    )
+    store.champSelect.currentPickableChampionIds = new Set(everyone)
+    store.champSelect.currentBannableChampionIds = new Set(everyone)
+    source.loadDetails.mockImplementation(async (query, id) => table(id, query.patch))
+    const advisor = scope.run(() => useDraftAdvisor({ ownAccounts: () => own }))!
+    return { store, advisor }
+  }
+
+  function advance(store: ReturnType<typeof useLeagueClientStore>, locks: Array<[number, number]>) {
+    const session = store.champSelect.session!
+    for (const action of session.actions[0]) {
+      action.completed = true
+      action.isInProgress = false
+    }
+    for (const [cellId, championId] of locks) {
+      const member = [...session.myTeam, ...session.theirTeam].find((p) => p.cellId === cellId)!
+      member.championId = championId
+      for (const action of session.actions.flat())
+        if (action.type === 'pick' && action.actorCellId === cellId) {
+          action.completed = true
+          action.championId = championId
+        }
+    }
+    store.champSelect.session = { ...session }
+  }
+
+  it('adds a ticked account to the own pool, says how much came from it, and drops it at once', async () => {
+    const { advisor } = enter()
+    game.draftMatchHistory['own-b'] = otherAccountGames('own-b', 420)
+    game.draftMatchHistoryLoadingState['own-b'] = 'loaded'
+    await vi.advanceTimersByTimeAsync(300)
+    // Read, but not ticked: it is nobody's record yet.
+    expect(Object.keys(advisor.histories.value)).toEqual(['player-2'])
+    expect(advisor.histories.value['player-2']).toMatchObject({ games: 35 })
+    expect(advisor.histories.value['player-2'].linked).toBeUndefined()
+    expect(advisor.picks.value.map((pick) => pick.championId)).not.toContain(61)
+
+    own.linked = ['own-b']
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.linkedAccounts.value).toEqual(['own-b'])
+    expect(advisor.histories.value['player-2']).toMatchObject({
+      games: 45,
+      linked: { accounts: 1, games: 10 }
+    })
+    // The other account's champion is a candidate now, as one of the player's own.
+    const orianna = advisor.picks.value.find((pick) => pick.championId === 61)
+    expect(orianna).toMatchObject({ games: 6 })
+    expect(orianna?.suggested).toBeFalsy()
+    expect(advisor.historyStatuses.value).toEqual({ 'player-2': 'ready' })
+    // Nothing about any account goes to the statistics source.
+    const sent = JSON.stringify([
+      source.loadPatches.mock.calls,
+      source.loadOverview.mock.calls.map(([query]) => query),
+      source.loadDetails.mock.calls.map(([query, id]) => [query, id])
+    ])
+    expect(sent).not.toMatch(/own-b|player-/)
+
+    own.linked = []
+    expect(advisor.histories.value['player-2']).toMatchObject({ games: 35 })
+    expect(advisor.histories.value['player-2'].linked).toBeUndefined()
+    expect(advisor.picks.value.map((pick) => pick.championId)).not.toContain(61)
+  })
+
+  it('waits for a ticked account’s record, and leaves alone an account seated in this draft', async () => {
+    const { advisor } = enter(440)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.ownHistorySettled.value).toBe(true)
+
+    // Flex shows who the teammates are: a ticked account among them is somebody else today.
+    own.linked = ['player-0']
+    expect(advisor.linkedAccounts.value).toEqual([])
+    expect(advisor.histories.value['player-2'].linked).toBeUndefined()
+
+    own.linked = ['own-b']
+    expect(advisor.linkedAccounts.value).toEqual(['own-b'])
+    expect(advisor.ownHistorySettled.value).toBe(false)
+    expect(advisor.historyStatuses.value['player-2']).toBe('pending')
+    game.draftMatchHistoryLoadingState['own-b'] = 'loading'
+    expect(advisor.historyStatuses.value['player-2']).toBe('loading')
+    expect(advisor.historyLoading.value).toBe(true)
+    game.draftMatchHistory['own-b'] = otherAccountGames('own-b', 440)
+    game.draftMatchHistoryLoadingState['own-b'] = 'loaded'
+    expect(advisor.ownHistorySettled.value).toBe(true)
+    expect(advisor.historyStatuses.value['player-2']).toBe('ready')
+  })
+
+  it('counts a ticked account’s champion mastery as the same person’s practice', async () => {
+    const { advisor } = enter()
+    game.championMastery['player-2'] = {
+      4: { championId: 4, championPoints: 9000, lastPlayTime: Date.now() } as never
+    }
+    await vi.advanceTimersByTimeAsync(1500)
+    // 9,000 points alone are below what makes an older main.
+    expect(advisor.picks.value.map((pick) => pick.championId)).not.toContain(4)
+
+    game.draftMatchHistory['own-b'] = { ...otherAccountGames('own-b', 420), data: [] }
+    game.draftMatchHistoryLoadingState['own-b'] = 'loaded'
+    own.mastery = { 'own-b': { 4: { championPoints: 30_000, lastPlayTime: Date.now() } } }
+    own.linked = ['own-b']
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.picks.value.find((pick) => pick.championId === 4)).toMatchObject({
+      fromMastery: true,
+      masteryPoints: 39_000
+    })
+  })
+
+  it('tells other windows exactly the first cards of the panel and records the select as it goes', async () => {
+    const { advisor, store } = enter()
+    const sink = { report: vi.fn(), publish: vi.fn() }
+    scope.run(() => useDraftAdviceJournal(advisor, () => store.champSelect.session, sink))
+    const summary = () => sink.publish.mock.calls.at(-1)![0]
+    const record = () => sink.report.mock.calls.at(-1)![1]
+    const ids = (rows: Array<{ championId: number }>) => rows.map((row) => row.championId)
+
+    // The ban phase: everybody bans at once, so it is my turn from the start.
+    await vi.advanceTimersByTimeAsync(4500)
+    await nextTick()
+    expect(advisor.blindBans.value.length).toBeGreaterThanOrEqual(3)
+    expect(ids(summary().bans)).toEqual(ids(advisor.blindBans.value.slice(0, 3)))
+    expect(ids(summary().picks)).toEqual(ids(advisor.picks.value.slice(0, 3)))
+    expect(summary()).toMatchObject({ queueId: 420, mode: 'blind', role: 'middle', opponents: [] })
+    expect(sink.report.mock.calls.at(-1)![0]).toBe('420:draft-101')
+    expect(ids(record().ban.atTurn)).toEqual(ids(advisor.blindBans.value.slice(0, 3)))
+    expect(record()).toMatchObject({
+      queueId: 420,
+      role: 'middle',
+      population: { region: 'global', tier: 'emerald', bracket: 'emerald_plus' },
+      statistics: { lanes: 'ready', matchups: 'ready' },
+      pick: { own: 0, atTurn: null },
+      opponent: { atLock: null, final: null }
+    })
+    const shownAtTurn = ids(record().ban.atTurn)
+
+    // My ban is in, the other side locks Ahri and Wukong: the lane opponent is on the table.
+    store.champSelect.session!.actions[0][2].championId = shownAtTurn[1]
+    advance(store, [
+      [5, 103],
+      [6, 62]
+    ])
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+    const guess = guessLaneOpponent(advisor.context.value!, advisor.target.value!)
+    expect(guess.settled).toBe(103)
+    expect(summary()).toMatchObject({
+      banState: 'finished',
+      bans: [],
+      opponents: [{ championId: 103, probability: guess.named[0].weight }],
+      opponentSource: 'locked'
+    })
+    // The matchup numbers on the strip are the ones on the panel's cards.
+    expect(summary().picks.map((pick: { versus: unknown }) => pick.versus)).toEqual(
+      advisor.picks.value.slice(0, 3).map((pick) => pickVersus(pick, 103))
+    )
+    expect(summary().picks.some((pick: { versus: unknown }) => pick.versus !== null)).toBe(true)
+    expect(record().ban).toMatchObject({ done: true, own: [shownAtTurn[1]] })
+    expect(ids(record().ban.atTurn)).toEqual(shownAtTurn)
+    expect(record().enemyPicks).toEqual([103, 62])
+
+    // I lock Zed: the guess of that moment is kept with the record.
+    advance(store, [[2, 238]])
+    await vi.advanceTimersByTimeAsync(300)
+    await nextTick()
+    expect(record().pick).toMatchObject({ own: 238 })
+    expect(record().opponent).toMatchObject({
+      atLock: { championId: 103, source: 'locked' },
+      final: { championId: 103 }
+    })
+    expect(summary().ownPick).toBe(238)
+    // Nothing in the record or the summary names a player.
+    expect(JSON.stringify([sink.report.mock.calls, sink.publish.mock.calls])).not.toMatch(
+      /player-|obfuscated|enemy-slot|ally-slot/
+    )
+
+    // Leaving the champion select takes the advice away from the other windows.
+    Object.assign(game, {
+      queryStage: { phase: 'lobby', gameInfo: { queueId: 420, queueType: 'RANKED_SOLO_5x5' } }
+    })
+    await nextTick()
+    expect(summary()).toBeNull()
+  })
+
+  const touch = (store: ReturnType<typeof useLeagueClientStore>) => {
+    store.champSelect.session = { ...store.champSelect.session! }
+  }
+  /** The bans are over (my own one, when given, on that champion) and it is my turn to pick. */
+  function beginMyPick(store: ReturnType<typeof useLeagueClientStore>, ownBan = 0) {
+    const session = store.champSelect.session!
+    for (const action of session.actions[0]) {
+      if (action.actorCellId === session.localPlayerCellId && ownBan) action.championId = ownBan
+      action.completed = true
+      action.isInProgress = false
+    }
+    for (const action of session.actions.flat())
+      if (action.type === 'pick' && action.actorCellId === session.localPlayerCellId)
+        action.isInProgress = true
+    touch(store)
+  }
+  /** Follows an advisor the way the hosting window does. */
+  function follow(
+    advisor: ReturnType<typeof useDraftAdvisor>,
+    store: ReturnType<typeof useLeagueClientStore>
+  ) {
+    const sink = { report: vi.fn(), publish: vi.fn() }
+    scope.run(() => useDraftAdviceJournal(advisor, () => store.champSelect.session, sink))
+    return {
+      sink,
+      record: () => sink.report.mock.calls.at(-1)![1] as DraftAdviceSnapshot,
+      summary: () => sink.publish.mock.calls.at(-1)![0]
+    }
+  }
+  /** The record as the scoreboard gets it once the game has been played. */
+  const played = (advice: DraftAdviceSnapshot): DraftAdviceRecordDto => ({
+    id: 1,
+    createdAt: 1,
+    queueId: advice.queueId,
+    gameId: 1,
+    status: 'done',
+    advice,
+    outcome: {
+      result: 'win',
+      ownChampionId: advice.pick.own,
+      playedRole: advice.role,
+      laneOpponentChampionId: null,
+      enemyChampionIds: []
+    }
+  })
+  const settle = async (ms = 600) => {
+    await vi.advanceTimersByTimeAsync(ms)
+    await nextTick()
+  }
+
+  it('does not call a champion suggested that is on the list only because I am showing it', async () => {
+    const { advisor, store } = enter()
+    const { record } = follow(advisor, store)
+    await settle(4500)
+    // I declare Twisted Fate, a champion I have no ranked games on, before my turn begins.
+    store.champSelect.session!.myTeam[2].championPickIntent = 4
+    beginMyPick(store, 84)
+    await settle()
+    expect(advisor.picks.value.map((pick) => pick.championId)).toContain(4)
+    expect(record().pick.showingAtTurn).toBe(4)
+    expect(record().pick.atTurn!.filter((pick) => pick.kind === 'shown')).toEqual([
+      expect.objectContaining({ championId: 4 })
+    ])
+    advance(store, [[2, 4]])
+    await settle()
+    expect(computeDraftScoreboard([played(record())]).recent[0]).toMatchObject({
+      ownPick: 4,
+      pickInList: false
+    })
+  })
+
+  it('keeps a champion of my own pool a suggestion while I am showing it', async () => {
+    const { advisor, store } = enter()
+    const { record } = follow(advisor, store)
+    await settle(4500)
+    store.champSelect.session!.myTeam[2].championPickIntent = 238
+    beginMyPick(store, 84)
+    await settle()
+    expect(record().pick.showingAtTurn).toBe(238)
+    expect(record().pick.atTurn!.find((pick) => pick.championId === 238)).toMatchObject({
+      kind: 'own'
+    })
+    advance(store, [[2, 238]])
+    await settle()
+    expect(computeDraftScoreboard([played(record())]).recent[0]).toMatchObject({
+      ownPick: 238,
+      pickInList: true
+    })
+  })
+
+  it('keeps a champion the lane’s statistics suggest a suggestion while I am showing it', async () => {
+    const { advisor, store } = enter()
+    // Autofilled to support: nothing of my own there, so the lane's strong picks are listed.
+    const session = store.champSelect.session!
+    session.myTeam[2].assignedPosition = 'utility'
+    session.myTeam[4].assignedPosition = 'middle'
+    touch(store)
+    const { record } = follow(advisor, store)
+    await settle(4500)
+    expect(
+      advisor.picks.value.filter((pick) => pick.suggested).map((pick) => pick.championId)
+    ).toContain(12)
+    store.champSelect.session!.myTeam[2].championPickIntent = 12
+    beginMyPick(store)
+    await settle()
+    expect(record().pick.showingAtTurn).toBe(12)
+    expect(record().pick.atTurn!.find((pick) => pick.championId === 12)).toMatchObject({
+      kind: 'suggested'
+    })
+  })
+
+  it('keeps the lists of my turns when the client connection drops for a moment', async () => {
+    const { advisor, store } = enter()
+    const { record, sink } = follow(advisor, store)
+    await settle(4500)
+    const shown = record().ban.atTurn!.map((ban) => ban.championId)
+    store.champSelect.session!.actions[0][2].championId = shown[0]
+    advance(store, [])
+    await settle(300)
+    expect(record().ban).toMatchObject({ own: [shown[0]], done: true })
+
+    // The connection is lost and comes back: the same champion select, the same key.
+    Object.assign(game, { isConnected: false })
+    await settle(300)
+    Object.assign(game, { isConnected: true })
+    await settle(300)
+    expect(sink.report.mock.calls.at(-1)![0]).toBe('420:draft-101')
+    expect(record().ban.turnAt).not.toBeNull()
+    expect(record().ban.atTurn!.map((ban) => ban.championId)).toEqual(shown)
+    expect(record().ban.ownSeen[0]!.map((ban) => ban.championId)).toEqual(shown)
+    expect(record().ban.own).toEqual([shown[0]])
+  })
+
+  it('judges a Clash captain’s first ban against the cards of that ban’s own turn', async () => {
+    const fixture = createDraftFixture(700)
+    fixture.session.localPlayerCellId = 0
+    Object.assign(game, fixture.game, { selfPuuid: 'player-0' })
+    const pools: Record<string, number[]> = {
+      'player-5': [...Array(10).fill(86), ...Array(6).fill(122)],
+      'player-6': [...Array(10).fill(64), ...Array(6).fill(121)],
+      'player-7': [...Array(10).fill(103), ...Array(6).fill(4)],
+      'player-8': [...Array(10).fill(51), ...Array(6).fill(222)],
+      'player-9': [...Array(10).fill(412), ...Array(6).fill(89)],
+      'player-0': Array(6).fill(266)
+    }
+    Object.entries(pools).forEach(([puuid, champions], index) => {
+      game.draftMatchHistory[puuid] = {
+        source: 'sgp',
+        queueId: 700,
+        scannedCount: champions.length,
+        scanLimit: 50,
+        data: historyFixture(puuid, champions, DRAFT_ROLES[index % 5], Date.now(), 700)
+      }
+      game.draftMatchHistoryLoadingState[puuid] = 'loaded'
+    })
+    const store = useLeagueClientStore()
+    store.champSelect.session = fixture.session
+    const everyone = new Set([
+      ...Object.values(createMetaFixture().lanes).flatMap((lane) => lane.map((c) => c.championId)),
+      ...Object.values(pools).flat()
+    ])
+    store.champSelect.currentPickableChampionIds = everyone
+    store.champSelect.currentBannableChampionIds = everyone
+    const advisor = scope.run(() => useDraftAdvisor())!
+    const { record } = follow(advisor, store)
+    /** One turn of the draft is done; the next one begins. */
+    const complete = async (index: number, championId: number) => {
+      const turns = store.champSelect.session!.actions.map((turn) => turn[0])
+      Object.assign(turns[index], { championId, completed: true, isInProgress: false })
+      if (turns[index + 1]) turns[index + 1].isInProgress = true
+      touch(store)
+      await settle(300)
+    }
+    await settle(4500)
+    // The captain bans the first card every time; the other captain bans in between.
+    const followed: number[] = []
+    for (let round = 0; round < 3; round++) {
+      followed.push(advisor.bans.value[0].championId)
+      await complete(round * 2, followed[round])
+      await complete(round * 2 + 1, [1, 2, 3][round])
+    }
+    expect(new Set(followed).size).toBe(3)
+    expect(record().ban.own).toEqual(followed)
+    expect(record().ban.ownSeen.map((list) => list?.[0]?.championId)).toEqual(followed)
+    expect(computeDraftScoreboard([played(record())]).recent[0]).toMatchObject({
+      ownBan: followed[0],
+      banInList: true
+    })
+  })
+
+  it('says so when a ticked account adds nothing but champion mastery', async () => {
+    const { advisor } = enter()
+    expect(advisor.linkedEvidence.value).toBeNull()
+    game.draftMatchHistory['own-b'] = { ...otherAccountGames('own-b', 420), data: [] }
+    game.draftMatchHistoryLoadingState['own-b'] = 'loaded'
+    own.mastery = { 'own-b': { 4: { championPoints: 30_000, lastPlayTime: Date.now() } } }
+    own.linked = ['own-b']
+    await settle(300)
+    expect(advisor.linkedEvidence.value).toEqual({
+      ticked: 1,
+      accounts: 0,
+      games: 0,
+      masteryOnly: 1
+    })
+    game.draftMatchHistory['own-b'] = otherAccountGames('own-b', 420)
+    expect(advisor.linkedEvidence.value).toEqual({
+      ticked: 1,
+      accounts: 1,
+      games: 10,
+      masteryOnly: 0
+    })
+    // Ticked, but nothing of it can be used.
+    game.draftMatchHistory['own-b'] = { ...otherAccountGames('own-b', 420), data: [] }
+    own.mastery = { 'own-b': {} }
+    expect(advisor.linkedEvidence.value).toEqual({
+      ticked: 1,
+      accounts: 0,
+      games: 0,
+      masteryOnly: 0
+    })
+    own.linked = []
+    expect(advisor.linkedEvidence.value).toBeNull()
+  })
+
+  /** What the main process holds; it rebuilds whatever a window sends, as the real one does. */
+  function mainProcess() {
+    const held = reactive({ choices: null as DraftManualChoices | null })
+    const sent: unknown[] = []
+    return {
+      held,
+      sent,
+      channel: {
+        read: () => held.choices,
+        write: (draftKey: string, choices: unknown) => {
+          sent.push(choices)
+          held.choices = sanitizeDraftManualChoices(draftKey, choices)
+        }
+      }
+    }
+  }
+
+  it('shares lane, lane opponent and pool between two windows, whichever one they were chosen in', async () => {
+    const { advisor: main, store } = enter()
+    const other = scope.run(() => useDraftAdvisor({ ownAccounts: () => own }))!
+    const { held, sent, channel } = mainProcess()
+    const session = () => store.champSelect.session
+    scope.run(() => {
+      useSharedDraftChoices(main, session, channel)
+      useSharedDraftChoices(other, session, channel)
+    })
+    const { summary, record } = follow(main, store)
+    await settle(4500)
+    // Nothing chosen: nothing is sent.
+    expect(sent).toEqual([])
+
+    // The lane, changed in the other window: the main window's advisor follows, and with it
+    // the strip and the record.
+    other.selectedRole.value = 'top'
+    expect(main.selectedRole.value).toBe('top')
+    await settle(300)
+    expect(summary().role).toBe('top')
+    expect(record().role).toBe('top')
+    other.selectedRole.value = null
+    expect(main.selectedRole.value).toBeNull()
+
+    // The pool, changed in the main window.
+    main.comfortable.value = [103, 238]
+    expect(other.comfortable.value).toEqual([103, 238])
+
+    // The lane opponent, once the other side has locked in.
+    advance(store, [
+      [5, 103],
+      [6, 62]
+    ])
+    other.selectedOpponent.value = championOpponent(62)
+    expect(main.selectedOpponent.value).toBe('champion:62')
+    expect(held.choices).toEqual({
+      draftKey: '420:draft-101',
+      role: null,
+      opponent: 'champion:62',
+      pool: [103, 238]
+    })
+    await settle(300)
+    expect(summary().opponentSource).toBe('manual')
+
+    // "Restore automatic" in one window restores it in the other.
+    main.comfortable.value = null
+    expect(other.comfortable.value).toBeNull()
+
+    // A window opened later takes over what was chosen before.
+    const late = scope.run(() => useDraftAdvisor())!
+    scope.run(() => useSharedDraftChoices(late, session, channel))
+    expect(late.selectedOpponent.value).toBe('champion:62')
+
+    // Every write went through as lane, champion and pool: nothing else.
+    const writes = sent.length
+    await settle(300)
+    expect(sent).toHaveLength(writes)
+    expect(JSON.stringify(sent)).not.toMatch(/player-|slot/)
+  })
+
+  it('names an identified opponent by seat between windows, never by id', () => {
+    // The five-stack draft of this file's setup: everybody is identified.
+    const store = useLeagueClientStore()
+    const first = scope.run(() => useDraftAdvisor())!
+    const second = scope.run(() => useDraftAdvisor())!
+    const { held, sent, channel } = mainProcess()
+    scope.run(() => {
+      useSharedDraftChoices(first, () => store.champSelect.session, channel)
+      useSharedDraftChoices(second, () => store.champSelect.session, channel)
+    })
+    first.selectedOpponent.value = 'player-7'
+    expect(second.selectedOpponent.value).toBe('player-7')
+    expect(held.choices).toMatchObject({ opponent: 'cell:7' })
+    expect(JSON.stringify(sent)).not.toContain('player-')
+    second.selectedOpponent.value = null
+    expect(first.selectedOpponent.value).toBeNull()
   })
 })

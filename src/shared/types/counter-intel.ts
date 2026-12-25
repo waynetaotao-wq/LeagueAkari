@@ -136,6 +136,34 @@ export interface BzGuideResult {
 
 /* ================= [lolps] 对位构筑（Matchup Build v3） ================= */
 
+/**
+ * 自动写入客户端要求齐全的六个对位区块（技能加点不写进客户端，不在其列）。主进程用它判断
+ * 所选人群自己的构筑、以及别的人群的构筑是否「完整」，窗口用它决定能否自动写入，两边必须是
+ * 同一张表。
+ */
+export const MATCHUP_LOADOUT_SECTIONS = [
+  'summoner_spells',
+  'runes',
+  'starter_items',
+  'boots',
+  'core_items',
+  'last_items'
+] as const
+
+/** 一份对位统计所属的人群：大区、段位档和补丁。一次结果只属于一个人群。 */
+export interface MatchupPopulation {
+  region: string
+  tier: string
+  /** 这份数据实际所在的补丁。 */
+  version: string | null
+}
+
+/**
+ * 所选人群自己的答复为什么没用上：`refused` 没有通过校验的样本；`incomplete` 通过了校验，但凑不齐
+ * 自动配置要的六项（MATCHUP_LOADOUT_SECTIONS）。
+ */
+export type MatchupWidenReason = 'refused' | 'incomplete'
+
 export interface MatchupBuildParams {
   /** 我的英雄 id */
   myChampionId: number
@@ -148,6 +176,12 @@ export interface MatchupBuildParams {
   version: string | null
   /** 手动刷新时绕过 10 分钟缓存。 */
   force?: boolean
+  /**
+   * 所选人群拿不到能直接交给自动配置的对位构筑（没有已验证的样本，或通过了校验但六项不全）时，
+   * 允许按固定顺序改用别的人群（见主进程 matchup-population.ts）。只有会把实际人群标出来的调用方
+   * 才能打开；不传则只答所选人群，一个多余的请求都不发。
+   */
+  widen?: boolean
 }
 
 export interface MatchupBuildResult {
@@ -158,8 +192,15 @@ export interface MatchupBuildResult {
   tier: string | number
   /** 请求绑定的补丁；用于渲染层拒绝异步旧结果。 */
   version: string | null
-  /** OP.GG 实际返回的补丁；指定历史版本时必须与请求一致。 */
+  /** OP.GG 实际返回的补丁；指定历史版本时必须与请求一致。放宽到上个补丁时是那个补丁。 */
   sourceVersion: string | null
+  /**
+   * 只在这份数据不是来自所请求的人群时出现：meta、overlay、parsedSections 全部属于这里写的
+   * 人群（region / tier / version 三个字段仍是请求的口径，供调用方核对身份）。
+   */
+  population?: MatchupPopulation
+  /** 与 population 同时出现：所选人群自己的答复为什么没用上。 */
+  widenedBecause?: MatchupWidenReason
   /** 对位元信息（官方接口 counters 字段：play=对局数, win=我的胜场） */
   meta: { play: number; win: number } | null
   /**

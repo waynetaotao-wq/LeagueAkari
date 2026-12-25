@@ -1,30 +1,51 @@
 import { AKARI_NO_RETRY_HEADER } from '@shared/akari-protocol/namespace'
 import type { SpecialistGame, SpecialistHistory } from '@shared/shards/specialist-builds'
+import type { RolePriors } from '@shared/types/counter-intel'
 import type { ChampSelectSession } from '@shared/types/league-client/champ-select'
 import type { Style, SummonerSpell } from '@shared/types/league-client/game-data'
 import type { GameflowSession } from '@shared/types/league-client/gameflow'
 import type { PerkPage } from '@shared/types/league-client/perks'
-import axios from 'axios'
+import axios, { type InternalAxiosRequestConfig } from 'axios'
+import i18next from 'i18next'
+import fs from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { effectScope, reactive, shallowRef } from 'vue'
+import YAML from 'yaml'
 
 import { selectOpponent, zedDraft } from './draft'
-import { type ImportRequest, importLoadout } from './import-executor'
+import { type ImportRequest, type PageChoice, importLoadout } from './import-executor'
 import {
+  type HandBack,
+  type ImportOutcome,
   allowedPatch,
   canWriteDraft,
   clientPatch,
+  handBack,
   importTarget,
   pageName,
   reliableOpponent,
+  revokedByHand,
   runePage,
-  spellPair
+  runesFromGame,
+  spellPair,
+  spellsFromGame,
+  suppliesRoleStatistics
 } from './import-rules'
-import { useSpecialistImport } from './use-import'
+import { statusText, statusTone } from './import-status'
+import { type ImportDisplay, useSpecialistImport } from './use-import'
 
-const stores = vi.hoisted(() => ({ instance: vi.fn(), settings: vi.fn(), league: vi.fn() }))
+const stores = vi.hoisted(() => ({
+  instance: vi.fn(),
+  settings: vi.fn(),
+  league: vi.fn(),
+  // What the Zed99 card tells the general auto-config about the slots it has handed back.
+  handBack: vi.fn(),
+  // The queue Zed99's imports share with the general writes. By default it is free.
+  queue: vi.fn((task: () => Promise<unknown>) => task())
+}))
 vi.mock('@renderer-shared/shards', () => ({ useInstance: stores.instance }))
 vi.mock('@renderer-shared/shards/league-client', () => ({ LeagueClientRenderer: class {} }))
+vi.mock('@renderer-shared/shards/logger', () => ({ LoggerRenderer: class {} }))
 vi.mock('@renderer-shared/shards/league-client/store', () => ({
   useLeagueClientStore: stores.league
 }))
@@ -38,14 +59,16 @@ vi.mock('@renderer-shared/shards/window-manager/store', () => ({
 vi.mock('../../context', () => ({
   useHasAutoChampConfig: () => () => null,
   useOpgg: () => ({
-    runLoadoutTask: (task: () => Promise<unknown>) => task(),
-    flashPosition: { value: 'f' }
+    runLoadoutTask: stores.queue,
+    flashPosition: { value: 'f' },
+    handBackZed99: stores.handBack
   })
 }))
 
 const game: SpecialistGame = {
   startedAt: 1797081843,
   duration: 1264,
+  lane: 'middle',
   opponentId: 4,
   side: 'RED',
   won: false,
@@ -122,7 +145,9 @@ function session() {
 }
 function resolve(s: ChampSelectSession) {
   const draft = zedDraft('ChampSelect', s, flow.gameData.queue)!
-  return importTarget(draft, selectOpponent(draft, 0, null)!, s, 'self')!
+  // Without enemy lanes there is no target yet; only the executor tests need one.
+  const opponent = selectOpponent(draft, 0, null)
+  return (opponent && importTarget(draft, opponent, s, 'self'))!
 }
 
 describe('Zed99 import eligibility', () => {
@@ -206,7 +231,11 @@ describe('Zed99 import eligibility', () => {
       pref: ImportRequest['flash'] = 'auto',
       level = 20,
       map = flow.map
-    ) => spellPair({ ...game, spells: ids }, spells, level, map, current, pref)
+    ) =>
+      spellPair({ ...game, spells: ids }, spells, level, map, current, pref, {
+        lane: 'middle',
+        seat: 'middle'
+      })
     expect(pair([1, 12], 'f')).toEqual({ spell1Id: 1, spell2Id: 12 })
     expect(pair([12, 4], 'recorded')).toEqual({ spell1Id: 12, spell2Id: 4 })
     expect(pair([12, 4])).toEqual({ spell1Id: 4, spell2Id: 12 })
@@ -236,9 +265,161 @@ describe('Zed99 import eligibility', () => {
   })
 })
 
-// Use Axios's real body serialization with a local stand-in for the LCU transport.
-function client() {
+// Enemy seats in order: 4, 64, 22, 86, 89 on cells 5 to 9.
+function laneDraft(myLane: string, enemyLanes: string[] = []) {
   const s = session()
+  s.myTeam[0].assignedPosition = myLane
+  s.theirTeam.forEach((p, i) => (p.assignedPosition = enemyLanes[i] ?? ''))
+  return s
+}
+const clientLanes = ['middle', 'jungle', 'bottom', 'top', 'utility']
+const lanePriors = {
+  4: { middle: 0.97 },
+  64: { jungle: 0.99 },
+  22: { bottom: 1 },
+  86: { top: 1 },
+  89: { utility: 1 }
+}
+
+describe('Zed99 import eligibility outside mid', () => {
+  it('imports for the one enemy seat the client places in my lane and stops when either seat changes', () => {
+    const s = laneDraft('top', clientLanes)
+    const draft = () => zedDraft('ChampSelect', s, flow.gameData.queue)!
+    const opponent = selectOpponent(draft(), 0, null)!
+    expect(opponent).toEqual({ id: 86, reason: 'assigned' })
+    expect(reliableOpponent(draft(), opponent, null)).toBe(true)
+    const target = importTarget(draft(), opponent, s, 'self')!
+    expect(target).toMatchObject({ lane: 'top', seat: 'top', enemyCell: 8 })
+    expect(canWriteDraft(s, flow, target)).toBe(true)
+    // The enemy mid is never a target for a top laner, however certain it is.
+    expect(reliableOpponent(draft(), { id: 4, reason: 'assigned' }, lanePriors)).toBe(false)
+    s.theirTeam[0].assignedPosition = 'top'
+    expect(canWriteDraft(s, flow, target)).toBe(false)
+    s.theirTeam[0].assignedPosition = 'middle'
+    s.myTeam[0].assignedPosition = 'middle'
+    expect(canWriteDraft(s, flow, target)).toBe(false)
+    s.myTeam[0].assignedPosition = 'top'
+    expect(canWriteDraft(s, flow, target)).toBe(true)
+    // The top seat goes back to hovering: wait, and never fall back to a guess.
+    s.actions[0][4].completed = false
+    expect(canWriteDraft(s, flow, target)).toBe(false)
+    expect(selectOpponent(draft(), 0, lanePriors)).toBeNull()
+  })
+
+  it('imports a prediction only for my own lane, with all five locked and the statistics behind it', () => {
+    const s = laneDraft('top')
+    const draft = () => zedDraft('ChampSelect', s, flow.gameData.queue)!
+    const target = { id: 86, reason: 'predicted' as const }
+    expect(selectOpponent(draft(), 0, lanePriors)).toEqual(target)
+    expect(reliableOpponent(draft(), target, lanePriors)).toBe(true)
+    // The enemy mid is the likeliest mid laner, which says nothing about my lane.
+    expect(reliableOpponent(draft(), { id: 4, reason: 'predicted' }, lanePriors)).toBe(false)
+    expect(reliableOpponent(draft(), target, { ...lanePriors, 86: { middle: 1 } })).toBe(false)
+    expect(
+      reliableOpponent(draft(), target, {
+        ...lanePriors,
+        86: { top: 0.5, middle: 0.5 },
+        4: { top: 0.5, middle: 0.5 }
+      })
+    ).toBe(false)
+    const expected = importTarget(draft(), target, s, 'self')!
+    expect(canWriteDraft(s, flow, expected)).toBe(true)
+    // The client names a top seat after all, or places the predicted seat elsewhere.
+    s.theirTeam[1].assignedPosition = 'top'
+    expect(canWriteDraft(s, flow, expected)).toBe(false)
+    s.theirTeam[1].assignedPosition = ''
+    s.theirTeam[3].assignedPosition = 'jungle'
+    expect(canWriteDraft(s, flow, expected)).toBe(false)
+    s.theirTeam[3].assignedPosition = ''
+    s.actions[0][2].completed = false
+    expect(reliableOpponent(draft(), target, lanePriors)).toBe(false)
+    expect(canWriteDraft(s, flow, expected)).toBe(false)
+  })
+
+  it('imports for the lane chosen in the matchup panel and still watches the seat the client assigned', () => {
+    const s = laneDraft('top', clientLanes)
+    const key = zedDraft('ChampSelect', s, flow.gameData.queue)!.key
+    const panel = { key, lane: 'middle', target: null, priors: null }
+    const draft = zedDraft('ChampSelect', s, flow.gameData.queue, panel)!
+    const opponent = selectOpponent(draft, 0, null)!
+    expect(opponent).toEqual({ id: 4, reason: 'assigned' })
+    const target = importTarget(draft, opponent, s, 'self')!
+    expect(target).toMatchObject({ lane: 'middle', seat: 'top', enemyCell: 5 })
+    expect(canWriteDraft(s, flow, target)).toBe(true)
+    s.myTeam[0].assignedPosition = 'jungle'
+    expect(canWriteDraft(s, flow, target)).toBe(false)
+  })
+
+  it('never imports for a lane that is only assumed, not even a seat the client calls mid', () => {
+    const s = laneDraft('', clientLanes)
+    const draft = zedDraft('ChampSelect', s, flow.gameData.queue)!
+    const guess = selectOpponent(draft, 0, lanePriors)!
+    expect(guess).toEqual({ id: 4, reason: 'predicted' })
+    expect(reliableOpponent(draft, guess, lanePriors)).toBe(false)
+    expect(importTarget(draft, guess, s, 'self')).toBeNull()
+    expect(importTarget(draft, { id: 4, reason: 'manual' }, s, 'self')).toBeNull()
+  })
+
+  it('writes spells only where the recorded pair is valid for my position and never invents Smite', () => {
+    const current = { spell1Id: 4, spell2Id: 14 }
+    const pair = (
+      ids: number[],
+      lane: 'top' | 'jungle' | 'middle',
+      seat: string = lane,
+      rules: Partial<GameflowSession['map']> = {}
+    ) =>
+      spellPair(
+        { ...game, spells: ids },
+        spells,
+        30,
+        { ...flow.map, ...rules },
+        current,
+        'recorded',
+        {
+          lane,
+          seat
+        }
+      )
+    const jungleRules = {
+      perPositionRequiredSummonerSpells: { JUNGLE: { spells: [11] } },
+      perPositionDisallowedSummonerSpells: Object.fromEntries(
+        ['TOP', 'MIDDLE', 'BOTTOM', 'UTILITY'].map((key) => [key, { spells: [11] }])
+      )
+    }
+    // A jungle seat requires Smite. A mid game has none, so nothing is written.
+    expect(pair([12, 4], 'jungle', 'jungle', jungleRules)).toBeNull()
+    expect(pair([12, 4], 'jungle')).toBeNull()
+    // His own jungle game does carry it.
+    expect(pair([11, 4], 'jungle', 'jungle', jungleRules)).toEqual({ spell1Id: 11, spell2Id: 4 })
+    // Smite stays out of every other seat, listed by the client or not.
+    expect(pair([11, 4], 'top', 'top', jungleRules)).toBeNull()
+    expect(pair([11, 4], 'top')).toBeNull()
+    expect(pair([12, 4], 'top', 'top', jungleRules)).toEqual({ spell1Id: 12, spell2Id: 4 })
+    // Only the rules of my own position count.
+    const midOnly = { perPositionDisallowedSummonerSpells: { MIDDLE: { spells: [12] } } }
+    expect(pair([12, 4], 'top', 'top', midOnly)).toEqual({ spell1Id: 12, spell2Id: 4 })
+    expect(pair([12, 4], 'middle', 'middle', midOnly)).toBeNull()
+    // A lane chosen in the panel does not lift the rules of the seat the client assigned.
+    expect(pair([12, 4], 'middle', 'jungle', jungleRules)).toBeNull()
+    expect(pair([12, 4], 'middle', 'jungle')).toBeNull()
+    expect(pair([11, 4], 'jungle', 'middle')).toBeNull()
+    expect(pair([12, 4], 'top', 'middle', midOnly)).toBeNull()
+  })
+
+  it('takes runes and spells from a game of another lane, but never across the jungle', () => {
+    for (const from of [spellsFromGame, runesFromGame]) {
+      expect(from({ lane: 'middle' }, 'middle')).toBe(true)
+      expect(from({ lane: 'middle' }, 'top')).toBe(true)
+      expect(from({ lane: 'top' }, 'utility')).toBe(true)
+      expect(from({ lane: 'jungle' }, 'jungle')).toBe(true)
+      expect(from({ lane: 'jungle' }, 'middle')).toBe(false)
+      expect(from({ lane: 'middle' }, 'jungle')).toBe(false)
+    }
+  })
+})
+
+// Use Axios's real body serialization with a local stand-in for the LCU transport.
+function client(s = session()) {
   const cancel = new AbortController()
   const request: ImportRequest = {
     target: resolve(s),
@@ -354,6 +535,158 @@ function client() {
   }
 }
 
+// The real composable with the stand-in client, a recording logger and a recording context:
+// `handedBack()` is what the general auto-config was last told about the two slots.
+type PanelTarget = {
+  championId: number
+  source: 'manual' | 'automatic'
+  probability: number | null
+}
+function mount(
+  c: ReturnType<typeof client>,
+  options: {
+    featured?: SpecialistGame | null
+    /** The games on record: the card shows the one against the lane opponent, if there is one. */
+    records?: SpecialistGame[]
+    priors?: RolePriors | null
+    /** The data source has no role statistics: missing ones will not arrive. */
+    noStatistics?: true
+    history?: Partial<SpecialistHistory>
+    /** What the matchup panel shows for this draft: the lane it uses and its target. */
+    panel?: () => { lane: string; target: PanelTarget | null }
+    /** A caller that passes only what the card shows, not the lane opponent beside it. */
+    shownOnly?: true
+  } = {}
+) {
+  const log = vi.fn()
+  stores.handBack.mockClear()
+  stores.instance.mockReturnValue({ httpClient: c.http, info: log })
+  const settings = reactive({ autoZed99Runes: true, autoZed99Spells: true })
+  stores.settings.mockReturnValue({ frontendSettings: settings })
+  const league = reactive({
+    gameflow: { session: flow },
+    summoner: { me: { puuid: 'self', summonerLevel: 50 } },
+    champSelect: { session: c.session, disabledChampionIds: new Set() },
+    gameData: { perkstyles: { styles }, summonerSpells: spells },
+    isConnected: true
+  })
+  stores.league.mockReturnValue(league)
+  const priors = shallowRef<RolePriors | null>(
+    options.priors === undefined ? lanePriors : options.priors
+  )
+  const read = () => {
+    const key = zedDraft('ChampSelect', c.session, flow.gameData.queue)!.key
+    const panel = options.panel?.()
+    return zedDraft(
+      'ChampSelect',
+      c.session,
+      flow.gameData.queue,
+      panel && { key, ...panel, priors: priors.value }
+    )!
+  }
+  const onRecord = (id: number | undefined) =>
+    options.records?.find((row) => row.opponentId === id) ?? null
+  const draft = shallowRef(read())
+  const laneOpponent = shallowRef(selectOpponent(draft.value, 0, priors.value))
+  const laneFeatured = shallowRef(
+    options.featured !== undefined
+      ? options.featured
+      : options.records
+        ? onRecord(laneOpponent.value?.id)
+        : game
+  )
+  const opponent = shallowRef(laneOpponent.value)
+  const featured = shallowRef(laneFeatured.value)
+  let previewing = false
+  const history = shallowRef({
+    conflicts: [],
+    refreshing: false,
+    ...options.history
+  } as SpecialistHistory)
+  const visible = shallowRef(true)
+  const scope = effectScope()
+  const { display, reapply } = scope.run(() =>
+    useSpecialistImport({
+      draft,
+      opponent,
+      featured,
+      ...(options.shownOnly ? {} : { laneOpponent, laneFeatured }),
+      priors,
+      ...(options.noStatistics ? { statisticsExpected: shallowRef(false) } : {}),
+      history,
+      visible
+    })
+  )!
+  type Told = { sessionId: string; gameId: number; runes: boolean; spells: boolean } | null
+  return {
+    display,
+    reapply,
+    scope,
+    history,
+    visible,
+    settings,
+    league,
+    priors,
+    /**
+     * The client pushed the session again, or the panel changed: the draft and the lane opponent
+     * are read again. A preview in the card stays on.
+     */
+    push() {
+      draft.value = read()
+      laneOpponent.value = selectOpponent(draft.value, 0, priors.value)
+      if (options.records) laneFeatured.value = onRecord(laneOpponent.value?.id)
+      if (previewing) return
+      opponent.value = laneOpponent.value
+      featured.value = laneFeatured.value
+    },
+    /** The game the card shows for the lane opponent. */
+    show(next: SpecialistGame | null) {
+      laneFeatured.value = next
+      if (!previewing) featured.value = next
+    },
+    /** The card previews another enemy. The lane opponent and its game stay what they were. */
+    preview(id: number, shown: SpecialistGame | null) {
+      previewing = true
+      opponent.value = { id, reason: 'preview' }
+      featured.value = shown
+    },
+    /** 跟随对位判断: the preview ends. */
+    follow() {
+      previewing = false
+      opponent.value = laneOpponent.value
+      featured.value = laneFeatured.value
+    },
+    lines: () => log.mock.calls.map((call) => String(call[1])),
+    told: () => stores.handBack.mock.calls.map((call) => call[0] as Told),
+    handedBack: () => stores.handBack.mock.calls.at(-1)?.[0] as Told
+  }
+}
+type Mounted = ReturnType<typeof mount>
+
+// Fake timers around one champion select; the composable is always stopped afterwards.
+async function during(build: () => Mounted, body: (m: Mounted) => Promise<void>) {
+  vi.useFakeTimers()
+  let m: Mounted | undefined
+  try {
+    m = build()
+    await body(m)
+  } finally {
+    m?.scope.stop()
+    vi.useRealTimers()
+  }
+}
+const pass = (ms = 1500) => vi.advanceTimersByTimeAsync(ms)
+const reported = (runes: boolean, spells: boolean) => ({
+  sessionId: 'draft',
+  gameId: 7,
+  runes,
+  spells
+})
+const perkWrites = (c: ReturnType<typeof client>) =>
+  c.writes.filter((w) => w.url.startsWith('/lol-perks/')).length
+const spellWrites = (c: ReturnType<typeof client>) =>
+  c.writes.filter((w) => w.url.endsWith('/my-selection')).length
+
 describe('Zed99 import and readback', () => {
   it('does not combine a newer public game with a previous import or override a change on refresh', async () => {
     vi.useFakeTimers()
@@ -361,7 +694,7 @@ describe('Zed99 import and readback', () => {
     try {
       const c = client()
       const settings = reactive({ autoZed99Runes: true, autoZed99Spells: false })
-      stores.instance.mockReturnValue({ httpClient: c.http })
+      stores.instance.mockReturnValue({ httpClient: c.http, info: vi.fn() })
       stores.settings.mockReturnValue({ frontendSettings: settings })
       stores.league.mockReturnValue({
         gameflow: { session: flow },
@@ -431,6 +764,1069 @@ describe('Zed99 import and readback', () => {
       vi.useRealTimers()
     }
   })
+  it('imports a mid game for a top laner, and neither runes nor spells across the jungle', async () => {
+    const c = client(laneDraft('top', clientLanes))
+    c.request.flash = 'recorded'
+    // A jungle game for a lane seat: the page and the pair were built for another job.
+    c.request.game = { ...game, opponentId: 86, lane: 'jungle', spells: [11, 4] }
+    expect(await c.run()).toMatchObject({
+      runes: { outcome: 'otherLane' },
+      spells: { outcome: 'otherLane' }
+    })
+    expect(c.writes).toHaveLength(0)
+    expect(c.pages).toHaveLength(1)
+    c.request.game = { ...game, opponentId: 86 }
+    expect(await c.run()).toMatchObject({
+      runes: { outcome: 'applied' },
+      spells: { outcome: 'applied' }
+    })
+    expect(c.pages[1]).toMatchObject({ current: true, name: pageName })
+    expect(c.selection).toMatchObject({ spell1Id: 1, spell2Id: 12 })
+
+    // A lane game for a jungle seat is refused the same way; his own jungle game is not.
+    const jungle = client(laneDraft('jungle', clientLanes))
+    jungle.request.flash = 'recorded'
+    jungle.request.game = { ...game, opponentId: 64 }
+    expect(await jungle.run()).toMatchObject({
+      runes: { outcome: 'otherLane' },
+      spells: { outcome: 'otherLane' }
+    })
+    expect(jungle.writes).toHaveLength(0)
+    jungle.request.game = { ...game, opponentId: 64, lane: 'jungle', spells: [11, 4] }
+    expect(await jungle.run()).toMatchObject({
+      runes: { outcome: 'applied' },
+      spells: { outcome: 'applied' }
+    })
+    expect(jungle.selection).toMatchObject({ spell1Id: 11, spell2Id: 4 })
+  })
+
+  it('logs each change of the decision once, with game and champion numbers only', async () => {
+    const c = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(c, { featured: { ...game, opponentId: 86 } }),
+      async (m) => {
+        await pass(250)
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        // One line per state the two slots went through, none of them twice.
+        const lines = m.lines()
+        expect(lines[0]).toBe(
+          'Import: game=7 lane=top opponent=86 runes=pending spells=pending record=1797081843/middle'
+        )
+        expect(lines.at(-1)).toBe(
+          'Import: game=7 lane=top opponent=86 runes=applied spells=applied record=1797081843/middle'
+        )
+        expect(new Set(lines).size).toBe(lines.length)
+        // Session pushes that change nothing add no line, and no line names the player.
+        m.push()
+        await pass(5000)
+        expect(m.lines()).toEqual(lines)
+        expect(m.lines().join()).not.toContain('self')
+      }
+    )
+  })
+})
+
+// [lolps] A slot is Zed99's only while Zed99 can still deliver it. `handedBack()` is what the
+// general auto-config is told; the stand-in client records what Zed99 itself wrote.
+describe('Zed99 hands a slot back to the general auto-config', () => {
+  const topGame: SpecialistGame = { ...game, opponentId: 86 }
+
+  it('names the reason from settled facts only', () => {
+    const facts = {
+      assumedLane: false,
+      ready: true,
+      opponent: true,
+      reliable: true,
+      record: true,
+      conflict: false,
+      refreshing: false,
+      enemiesLocked: false,
+      finalization: false,
+      writable: true,
+      awaitingStatistics: false,
+      previewing: false,
+      outcome: null
+    }
+    // Deliverable, in flight, written, kept by hand: Zed99 holds the slot.
+    for (const outcome of [null, 'pending', 'applied', 'same', 'edited', 'unconfirmed'])
+      expect(handBack({ ...facts, outcome: outcome as ImportOutcome | null })).toBeNull()
+    expect(handBack({ ...facts, outcome: 'personal' })).toBeNull()
+    expect(handBack({ ...facts, assumedLane: true })).toBe('lane')
+    // A guess can still firm up until the enemy picks are in.
+    expect(handBack({ ...facts, reliable: false })).toBeNull()
+    expect(handBack({ ...facts, opponent: false })).toBeNull()
+    expect(handBack({ ...facts, reliable: false, enemiesLocked: true })).toBe('prediction')
+    expect(handBack({ ...facts, opponent: false, finalization: true })).toBe('prediction')
+    expect(handBack({ ...facts, reliable: false, record: false })).toBeNull()
+    // The role statistics have not arrived: the guess may be firm in a moment. Only the end
+    // of the picks stops the waiting.
+    const waiting = { ...facts, opponent: false, enemiesLocked: true, awaitingStatistics: true }
+    expect(handBack(waiting)).toBeNull()
+    expect(handBack({ ...waiting, finalization: true })).toBe('prediction')
+    // A slot not yet written, next to one that holds an older game: the newer game is not
+    // imported by itself, so nobody would write it.
+    expect(handBack({ ...facts, outcome: 'newer' })).toBe('newer')
+    // A preview pauses the import. Left on at the end of the picks, it has cost the slot.
+    expect(handBack({ ...facts, previewing: true })).toBeNull()
+    expect(handBack({ ...facts, previewing: true, finalization: true })).toBe('preview')
+    expect(handBack({ ...facts, previewing: true, finalization: true, record: false })).toBe(
+      'noSample'
+    )
+    // No game, or a disputed one, for an opponent that is certain.
+    expect(handBack({ ...facts, record: false })).toBe('noSample')
+    expect(handBack({ ...facts, conflict: true })).toBe('conflict')
+    expect(handBack({ ...facts, record: false, refreshing: true })).toBeNull()
+    expect(handBack({ ...facts, record: false, refreshing: true, finalization: true })).toBe(
+      'noSample'
+    )
+    // Results after which Zed99 does not try again by itself.
+    for (const outcome of [
+      'wrongPatch',
+      'unknownPatch',
+      'invalid',
+      'otherLane',
+      'noRoom',
+      'pageConflict',
+      'failed'
+    ] as const)
+      expect(handBack({ ...facts, outcome })).toBe(outcome)
+    // Still waiting for a lock, the client or local data: only the end of the picks decides.
+    expect(handBack({ ...facts, writable: false })).toBeNull()
+    expect(handBack({ ...facts, writable: false, finalization: true })).toBe('unavailable')
+    expect(handBack({ ...facts, ready: false })).toBeNull()
+    expect(handBack({ ...facts, ready: false, finalization: true })).toBe('unavailable')
+    expect(handBack({ ...facts, outcome: 'resources' })).toBeNull()
+    expect(handBack({ ...facts, outcome: 'changed', finalization: true })).toBe('unavailable')
+  })
+
+  it('says in the status line that a slot was handed back, and nothing else for that slot', () => {
+    const t = (key: string, values?: Record<string, string>) =>
+      key.replace('opgg.specialist.auto.', '') +
+      (values ? `(${values.name}: ${values.status})` : '')
+    const shown = (state: Partial<ImportDisplay>): ImportDisplay => ({
+      report: {},
+      handedBack: {},
+      enabled: ['runes', 'spells'],
+      retry: false,
+      ...state
+    })
+    // Still Zed99's: the usual wording.
+    expect(statusText(shown({ reason: 'prediction' }), t)).toBe('prediction')
+    const given = shown({
+      reason: 'noSample',
+      handedBack: { runes: 'noSample', spells: 'noSample' }
+    })
+    expect(statusText(given, t)).toBe('handBack.noSample')
+    expect(statusTone(given)).toBe('muted')
+    // One slot written and one handed back: each says its own.
+    const mixed = shown({
+      report: { runes: 'applied', spells: 'invalid' },
+      handedBack: { spells: 'invalid' }
+    })
+    expect(statusText(mixed, t)).toBe(
+      'result(runes: applied) · result(shortSpells: handBack.invalid)'
+    )
+    expect(statusTone(mixed)).toBe('muted')
+    const done = shown({ report: { runes: 'applied', spells: 'same' } })
+    expect(statusText(done, t)).toBe('applied')
+    expect(statusTone(done)).toBe('accent')
+    // A problem that is still Zed99's is a warning; once handed back it is only a state.
+    const patch = { runes: 'wrongPatch', spells: 'wrongPatch' } as const
+    expect(statusTone(shown({ report: patch }))).toBe('caution')
+    expect(statusTone(shown({ report: patch, handedBack: patch }))).toBe('muted')
+    // With no switch on, a disputed game is still pointed out.
+    const disputed = shown({ enabled: [], reason: 'conflict' })
+    expect(statusText(disputed, t)).toBe('conflict')
+    expect(statusTone(disputed)).toBe('caution')
+    // A preview left on to the end of the picks: the slots it cost say so, a written one does not.
+    const previewed = shown({
+      reason: 'preview',
+      handedBack: { runes: 'preview', spells: 'preview' }
+    })
+    expect(statusText(previewed, t)).toBe('handBack.preview')
+    expect(statusTone(previewed)).toBe('muted')
+    expect(statusText(shown({ reason: 'preview', handedBack: { spells: 'preview' } }), t)).toBe(
+      'result(runes: preview) · result(shortSpells: handBack.preview)'
+    )
+    // A newer game next to a written slot: that slot keeps what it has, the other is handed back.
+    const stale = shown({
+      report: { runes: 'newer', spells: 'newer' },
+      handedBack: { spells: 'newer' },
+      retry: true
+    })
+    expect(statusText(stale, t)).toBe('result(runes: newer) · result(shortSpells: handBack.newer)')
+    expect(statusTone(stale)).toBe('caution')
+  })
+
+  it('has a phrase in both languages for everything the status line can say', async () => {
+    // Every member of the three unions has to be listed here, or this file does not compile.
+    const reasons: Record<HandBack, true> = {
+      lane: true,
+      noSample: true,
+      conflict: true,
+      prediction: true,
+      preview: true,
+      unavailable: true,
+      wrongPatch: true,
+      unknownPatch: true,
+      invalid: true,
+      otherLane: true,
+      noRoom: true,
+      pageConflict: true,
+      failed: true,
+      newer: true
+    }
+    const outcomes: Record<ImportOutcome, true> = {
+      applied: true,
+      same: true,
+      personal: true,
+      edited: true,
+      invalid: true,
+      noRoom: true,
+      pageConflict: true,
+      unconfirmed: true,
+      failed: true,
+      wrongPatch: true,
+      unknownPatch: true,
+      changed: true,
+      pending: true,
+      resources: true,
+      newer: true,
+      conflict: true,
+      otherLane: true
+    }
+    const blocks: Record<NonNullable<ImportDisplay['reason']>, true> = {
+      preview: true,
+      prediction: true,
+      lock: true,
+      client: true,
+      noSample: true,
+      conflict: true,
+      lane: true
+    }
+    const phrases = i18next.createInstance()
+    await phrases.init({
+      resources: Object.fromEntries(
+        ['zh-CN', 'en'].map((language) => [
+          language,
+          {
+            translation: YAML.parse(
+              fs.readFileSync(`src/shared/i18n/${language}/renderer/opgg.yaml`, 'utf8')
+            )
+          }
+        ])
+      ),
+      interpolation: { escapeValue: false }
+    })
+    const names = <T extends string>(list: Record<T, true>) => Object.keys(list) as T[]
+    for (const [lng, handedBack] of [
+      ['zh-CN', '交回通用推荐'],
+      ['en', 'handed back to auto-apply']
+    ]) {
+      const say = (state: Partial<ImportDisplay>) =>
+        statusText(
+          { report: {}, handedBack: {}, enabled: ['runes', 'spells'], retry: false, ...state },
+          (key, values) => phrases.t(key, { ...values, lng })
+        )
+      // A missing phrase comes back as its own key.
+      expect(phrases.t('opgg.specialist.auto.handBack.nothing', { lng })).toContain('opgg.')
+      const said = (text: string) => {
+        expect(text).not.toBe('')
+        expect(text).not.toContain('opgg.')
+      }
+      for (const reason of names(reasons)) {
+        const text = say({ handedBack: { runes: reason, spells: reason } })
+        said(text)
+        expect(text).toContain(handedBack)
+      }
+      for (const outcome of names(outcomes)) said(say({ report: { runes: outcome } }))
+      for (const block of names(blocks)) said(say({ reason: block }))
+      // One phrase per slot, each under its own name; and the full-page wording with a choice.
+      said(say({ report: { runes: 'applied', spells: 'failed' } }))
+      said(
+        say({
+          report: { runes: 'noRoom', spells: 'applied' },
+          choices: [{ id: 1, name: 'Page' } as PageChoice]
+        })
+      )
+    }
+  })
+
+  it('lets a choice made by hand in the matchup panel undo only the hand-back it answers', () => {
+    const lane = { lane: true, opponent: false }
+    const opponent = { lane: false, opponent: true }
+    // An unknown lane is settled by choosing the lane, not by naming an opponent.
+    expect(revokedByHand('lane', lane)).toBe(true)
+    expect(revokedByHand('lane', opponent)).toBe(false)
+    // An unsure opponent by naming it, or by another lane whose opponent may be certain.
+    expect(revokedByHand('prediction', opponent)).toBe(true)
+    expect(revokedByHand('prediction', lane)).toBe(true)
+    expect(revokedByHand('prediction', { lane: false, opponent: false })).toBe(false)
+    // Everything else stays with the general auto-config until 重新导入.
+    for (const reason of [
+      'noSample',
+      'conflict',
+      'preview',
+      'unavailable',
+      'wrongPatch',
+      'unknownPatch',
+      'invalid',
+      'otherLane',
+      'noRoom',
+      'pageConflict',
+      'failed',
+      'newer'
+    ] as const)
+      expect(revokedByHand(reason, { lane: true, opponent: true })).toBe(false)
+  })
+
+  it('expects role statistics only from a data source that has them', () => {
+    expect(suppliesRoleStatistics('opgg')).toBe(true)
+    expect(suppliesRoleStatistics('lolps')).toBe(true)
+    // Not known yet while the source is being read.
+    expect(suppliesRoleStatistics(null)).toBe(true)
+    expect(suppliesRoleStatistics('qq101')).toBe(false)
+  })
+
+  it('gives both slots back at once when the lane is only assumed, and says so', async () => {
+    const c = client(laneDraft('', clientLanes))
+    await during(
+      () => mount(c),
+      async (m) => {
+        await pass(250)
+        expect(m.display.value).toMatchObject({ reason: 'lane', retry: false })
+        expect(m.display.value.handedBack).toEqual({})
+        expect(m.handedBack()).toEqual(reported(false, false))
+        await pass()
+        expect(m.display.value.handedBack).toEqual({ runes: 'lane', spells: 'lane' })
+        expect(m.handedBack()).toEqual(reported(true, true))
+        expect(c.writes).toHaveLength(0)
+        expect(m.lines()).toEqual([
+          'Import: game=7 lane=middle(assumed) opponent=4 blocked=lane',
+          'Import: game=7 lane=middle(assumed) opponent=4 blocked=lane handed back=runes:lane,spells:lane'
+        ])
+      }
+    )
+  })
+
+  type Setup = (c: ReturnType<typeof client>) => Parameters<typeof mount>[1]
+  const cases: [string, Setup, Record<string, string>, { perks: number; spells: number }][] = [
+    ['no game against the opponent', () => ({ featured: null }), both('noSample'), none()],
+    [
+      'the two sources disagree about the game',
+      () => ({ featured: topGame, history: { conflicts: [topGame.startedAt] } }),
+      both('conflict'),
+      none()
+    ],
+    [
+      'the game is from a patch that may not be used',
+      (c) => ((c.state.version = '16.26.1'), { featured: topGame }),
+      both('wrongPatch'),
+      none()
+    ],
+    [
+      'the patch cannot be read',
+      (c) => ((c.state.version = 'unknown'), { featured: topGame }),
+      both('unknownPatch'),
+      none()
+    ],
+    [
+      'the page does not fit the current rune data',
+      () => ({
+        featured: { ...topGame, runes: { ...game.runes!, secondary: [9104, 9105] } }
+      }),
+      { runes: 'invalid' },
+      { perks: 0, spells: 1 }
+    ],
+    [
+      'the game was played across the jungle boundary',
+      () => ({ featured: { ...topGame, lane: 'jungle', spells: [11, 4] } }),
+      both('otherLane'),
+      none()
+    ],
+    [
+      'the spells are not allowed in my position',
+      () => ({ featured: { ...topGame, spells: [11, 4] } }),
+      { spells: 'invalid' },
+      { perks: 2, spells: 0 }
+    ],
+    [
+      'no rune page is free',
+      (c) => ((c.state.room = false), { featured: topGame }),
+      { runes: 'noRoom' },
+      { perks: 0, spells: 1 }
+    ],
+    [
+      'the dedicated page is taken',
+      (c) => (
+        (c.pages[0].name = pageName),
+        (c.pages[0].quickPlayChampionIds = [103]),
+        { featured: topGame }
+      ),
+      { runes: 'pageConflict' },
+      { perks: 0, spells: 1 }
+    ],
+    [
+      'the rune pages cannot be read',
+      (c) => (
+        (c.state.onRead = (url) => {
+          if (url.endsWith('/pages')) throw Error('client busy')
+        }),
+        { featured: topGame }
+      ),
+      { runes: 'failed' },
+      { perks: 0, spells: 1 }
+    ]
+  ]
+  function both(reason: string) {
+    return { runes: reason, spells: reason }
+  }
+  function none() {
+    return { perks: 0, spells: 0 }
+  }
+
+  it.each(cases)('when %s', async (_reason, setup, handedBack, wrote) => {
+    const c = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(c, setup(c)),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(handedBack)
+        expect(m.handedBack()).toEqual(reported('runes' in handedBack, 'spells' in handedBack))
+        // Zed99 itself writes only the slot it kept.
+        expect({ perks: perkWrites(c), spells: spellWrites(c) }).toEqual(wrote)
+        expect(m.lines().at(-1)).toContain(
+          'handed back=' +
+            Object.entries(handedBack)
+              .map(([slot, reason]) => `${slot}:${reason}`)
+              .join(',')
+        )
+        // Nothing changes, nothing more is written or reported.
+        const told = m.told().length
+        m.push()
+        await pass(5000)
+        expect({ perks: perkWrites(c), spells: spellWrites(c) }).toEqual(wrote)
+        expect(m.told()).toHaveLength(told)
+      }
+    )
+  })
+
+  it('offers the page choice after handing the runes back, and takes the slot again when used', async () => {
+    const c = client(laneDraft('top', clientLanes))
+    c.state.room = false
+    await during(
+      () => mount(c, { featured: topGame }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual({ runes: 'noRoom' })
+        const [choice] = m.display.value.choices!
+        expect(choice).toMatchObject({ id: 8, name: 'Keep' })
+        m.reapply(choice)
+        await pass()
+        expect(m.display.value.report.runes).toBe('applied')
+        expect(m.display.value.handedBack).toEqual({})
+        expect(m.handedBack()).toEqual(reported(false, false))
+        expect(c.pages[0].name).toBe(pageName)
+      }
+    )
+  })
+
+  it('waits for a history that is still being read before giving up on a missing game', async () => {
+    const c = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(c, { featured: null, history: { refreshing: true } }),
+      async (m) => {
+        await pass(5000)
+        expect(m.display.value.reason).toBe('noSample')
+        expect(m.display.value.handedBack).toEqual({})
+        // The refresh brings the game: Zed99 imports it and nothing was handed back.
+        m.history.value = { ...m.history.value, refreshing: false }
+        m.show(topGame)
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        expect(m.told().every((state) => !state?.runes && !state?.spells)).toBe(true)
+      }
+    )
+    const late = client(laneDraft('top', clientLanes))
+    late.session.timer.phase = 'FINALIZATION'
+    await during(
+      () => mount(late, { featured: null, history: { refreshing: true } }),
+      async (m) => {
+        // The picks are over: waiting any longer would leave the player without runes.
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('noSample'))
+      }
+    )
+  })
+
+  it('gives up at the end of the picks when it still cannot write, for example behind a hidden window', async () => {
+    const c = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(c, { featured: topGame }),
+      async (m) => {
+        m.visible.value = false
+        await pass(5000)
+        expect(m.handedBack()).toEqual(reported(false, false))
+        c.session.timer.phase = 'FINALIZATION'
+        m.push()
+        await pass()
+        expect(m.handedBack()).toEqual(reported(true, true))
+        expect(c.writes).toHaveLength(0)
+        expect(m.lines().at(-1)).toContain('handed back=runes:unavailable,spells:unavailable')
+      }
+    )
+  })
+
+  it('decides for the lane opponent while the card previews another enemy', async () => {
+    // Nothing against the lane opponent: browsing another matchup does not keep the slots.
+    const c = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(c, { featured: null }),
+      async (m) => {
+        m.preview(4, game)
+        await pass()
+        expect(m.display.value).toMatchObject({ reason: 'preview', handedBack: both('noSample') })
+        expect(c.writes).toHaveLength(0)
+      }
+    )
+    // A game against the lane opponent: the preview only pauses the import.
+    const paused = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(paused, { featured: topGame }),
+      async (m) => {
+        m.preview(4, game)
+        await pass(5000)
+        expect(m.display.value.reason).toBe('preview')
+        expect(m.display.value.handedBack).toEqual({})
+        expect(paused.writes).toHaveLength(0)
+        m.follow()
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+      }
+    )
+  })
+
+  it('gives the slots back at the end of the picks when a preview is still on, and never imports for it', async () => {
+    const c = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(c, { featured: topGame }),
+      async (m) => {
+        m.preview(4, game)
+        await pass(5000)
+        expect(m.display.value.handedBack).toEqual({})
+        // The picks end with the preview still on: nobody else would write these slots.
+        c.session.timer.phase = 'FINALIZATION'
+        m.push()
+        await pass()
+        expect(m.display.value.reason).toBe('preview')
+        expect(m.display.value.handedBack).toEqual(both('preview'))
+        expect(m.handedBack()).toEqual(reported(true, true))
+        expect(c.writes).toHaveLength(0)
+        expect(m.lines().at(-1)).toContain('handed back=runes:preview,spells:preview')
+        // Ending the preview afterwards imports nothing by itself. 重新导入 still does.
+        m.follow()
+        await pass(5000)
+        expect(c.writes).toHaveLength(0)
+        expect(m.display.value.retry).toBe(true)
+        m.reapply()
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        expect(m.handedBack()).toEqual(reported(false, false))
+      }
+    )
+    // Ended in time, the preview has cost nothing.
+    const brief = client(laneDraft('top', clientLanes))
+    brief.session.timer.phase = 'FINALIZATION'
+    await during(
+      () => mount(brief, { featured: topGame }),
+      async (m) => {
+        m.preview(4, game)
+        await pass(300)
+        m.follow()
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        expect(m.told().every((state) => !state?.runes && !state?.spells)).toBe(true)
+      }
+    )
+    // A caller that does not say who the lane opponent is still gives the slots back at the end.
+    const bare = client(laneDraft('top', clientLanes))
+    await during(
+      () => mount(bare, { featured: topGame, shownOnly: true }),
+      async (m) => {
+        m.preview(4, game)
+        await pass(5000)
+        expect(m.display.value.handedBack).toEqual({})
+        bare.session.timer.phase = 'FINALIZATION'
+        m.push()
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('preview'))
+        expect(bare.writes).toHaveLength(0)
+      }
+    )
+  })
+
+  // A newer game is never imported by itself next to a slot that holds an older one. The slot
+  // that was not written yet must not be left with nobody.
+  const newer: SpecialistGame = {
+    ...topGame,
+    startedAt: topGame.startedAt + 1800,
+    spells: [12, 4],
+    runes: { ...game.runes!, secondary: [9104, 8017] }
+  }
+  const routes: [
+    string,
+    'runes' | 'spells',
+    (m: Mounted, c: ReturnType<typeof client>) => Promise<void>
+  ][] = [
+    [
+      'the second switch is turned on after a newer game arrived',
+      'spells',
+      async (m) => {
+        m.settings.autoZed99Spells = false
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied' })
+        m.show(newer)
+        await pass()
+        m.settings.autoZed99Spells = true
+      }
+    ],
+    [
+      'the spells waited for local data while the game changed',
+      'spells',
+      async (m) => {
+        m.league.summoner.me = { puuid: 'self', summonerLevel: 0 }
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'resources' })
+        m.show(newer)
+        await pass()
+        m.league.summoner.me = { puuid: 'self', summonerLevel: 50 }
+      }
+    ],
+    [
+      'the spells failed and the game changed before that could count',
+      'spells',
+      async (m, c) => {
+        c.state.onRead = (url) => {
+          if (url.endsWith('/my-selection')) throw Error('client busy')
+        }
+        await pass(300)
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'failed' })
+        m.show(newer)
+        c.state.onRead = () => {}
+      }
+    ],
+    [
+      'the runes waited for local data while the game changed',
+      'runes',
+      async (m) => {
+        m.league.gameData.perkstyles = { styles: {} }
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'resources', spells: 'applied' })
+        m.show(newer)
+        await pass()
+        m.league.gameData.perkstyles = { styles }
+      }
+    ]
+  ]
+  it.each(routes)(
+    'hands back a slot that a newer game keeps from being imported: %s',
+    async (_route, slot, reach) => {
+      const c = client(laneDraft('top', clientLanes))
+      await during(
+        () => mount(c, { featured: topGame }),
+        async (m) => {
+          await reach(m, c)
+          await pass(5000)
+          const written = { perks: perkWrites(c), spells: spellWrites(c) }
+          expect(m.display.value.report).toEqual({ runes: 'newer', spells: 'newer' })
+          expect(m.display.value.handedBack).toEqual({ [slot]: 'newer' })
+          expect(m.handedBack()).toEqual(reported(slot === 'runes', slot === 'spells'))
+          expect(written[slot === 'runes' ? 'perks' : 'spells']).toBe(0)
+          expect(m.lines().at(-1)).toContain(`handed back=${slot}:newer`)
+          // The slot Zed99 wrote stays as it is, and 重新导入 moves both to the newer game.
+          c.session.timer.phase = 'FINALIZATION'
+          m.push()
+          await pass(5000)
+          expect({ perks: perkWrites(c), spells: spellWrites(c) }).toEqual(written)
+          m.reapply()
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+          expect(m.display.value.handedBack).toEqual({})
+          expect(m.handedBack()).toEqual(reported(false, false))
+          expect(c.selection).toMatchObject({ spell1Id: 12, spell2Id: 4 })
+        }
+      )
+    }
+  )
+
+  it('waits for the role statistics before giving up on a prediction, until the picks end', async () => {
+    // Five enemies are locked and the client names no lanes: everything hangs on the statistics.
+    const c = client(laneDraft('top'))
+    await during(
+      () => mount(c, { featured: topGame, priors: null }),
+      async (m) => {
+        await pass(5000)
+        expect(m.display.value.handedBack).toEqual({})
+        expect(m.handedBack()).toEqual(reported(false, false))
+        m.priors.value = lanePriors
+        m.push()
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        expect(m.told().every((state) => !state?.runes && !state?.spells)).toBe(true)
+      }
+    )
+    // They never arrive: the end of the picks stops the waiting.
+    const late = client(laneDraft('top'))
+    await during(
+      () => mount(late, { featured: topGame, priors: null }),
+      async (m) => {
+        await pass(5000)
+        late.session.timer.phase = 'FINALIZATION'
+        m.push()
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('prediction'))
+        expect(late.writes).toHaveLength(0)
+      }
+    )
+    // Statistics that have arrived and do not know an enemy are not "still loading".
+    const unknown = client(laneDraft('top'))
+    await during(
+      () => mount(unknown, { featured: topGame, priors: { ...lanePriors, 89: {} } }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('prediction'))
+      }
+    )
+    // A data source without role statistics: there is nothing to wait for.
+    const none = client(laneDraft('top'))
+    await during(
+      () => mount(none, { featured: topGame, priors: null, noStatistics: true }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('prediction'))
+        expect(m.handedBack()).toEqual(reported(true, true))
+      }
+    )
+  })
+
+  // Under 60% for either lane: 4 is the likelier top laner, 86 the likelier mid laner.
+  const unsure = { ...lanePriors, 4: { top: 0.55, middle: 0.45 }, 86: { top: 0.5, middle: 0.5 } }
+  const byHand = (championId: number): PanelTarget => ({
+    championId,
+    source: 'manual',
+    probability: null
+  })
+
+  it('takes the slots back when the user then names the opponent by hand in the matchup panel', async () => {
+    const c = client(laneDraft('top'))
+    let target: PanelTarget | null = null
+    await during(
+      () =>
+        mount(c, {
+          records: [game, topGame],
+          priors: unsure,
+          panel: () => ({ lane: 'top', target })
+        }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('prediction'))
+        expect(m.handedBack()).toEqual(reported(true, true))
+        // What the status line advised: 在对位面板指定.
+        target = byHand(86)
+        m.push()
+        // At once the general auto-config is told to keep out again.
+        expect(m.handedBack()).toEqual(reported(false, false))
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        expect(m.display.value.handedBack).toEqual({})
+        expect(c.pages.find((page) => page.current)?.name).toBe(pageName)
+        const wrote = c.writes.length
+        m.push()
+        await pass(5000)
+        expect(c.writes).toHaveLength(wrote)
+        expect(m.handedBack()).toEqual(reported(false, false))
+      }
+    )
+  })
+
+  it('takes the slots back when the user then chooses the lane by hand, not when the client names one', async () => {
+    const c = client(laneDraft('', clientLanes))
+    let lane = ''
+    await during(
+      () => mount(c, { records: [game, topGame], panel: () => ({ lane, target: null }) }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('lane'))
+        lane = 'top'
+        m.push()
+        expect(m.handedBack()).toEqual(reported(false, false))
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        expect(m.display.value.handedBack).toEqual({})
+      }
+    )
+    // The lane is chosen by hand, but he has no game against that lane's enemy: Zed99 looks
+    // once more, cannot deliver, and hands the slots back again for that reason.
+    const empty = client(laneDraft('', clientLanes))
+    lane = ''
+    await during(
+      () => mount(empty, { records: [game], panel: () => ({ lane, target: null }) }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('lane'))
+        lane = 'top'
+        m.push()
+        expect(m.handedBack()).toEqual(reported(false, false))
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('noSample'))
+        expect(m.handedBack()).toEqual(reported(true, true))
+        expect(empty.writes).toHaveLength(0)
+      }
+    )
+    // The client names the seat afterwards: that is not a choice of the user.
+    const assigned = client(laneDraft('', clientLanes))
+    await during(
+      () => mount(assigned, { records: [game, topGame] }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('lane'))
+        assigned.session.myTeam[0].assignedPosition = 'top'
+        m.push()
+        await pass(5000)
+        expect(m.display.value.handedBack).toEqual(both('lane'))
+        expect(assigned.writes).toHaveLength(0)
+        expect(m.display.value.retry).toBe(true)
+      }
+    )
+    // Naming an opponent does not make the lane known: the slots are not even taken for a moment.
+    const named = client(laneDraft('', clientLanes))
+    let target: PanelTarget | null = null
+    await during(
+      () => mount(named, { records: [game, topGame], panel: () => ({ lane: '', target }) }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('lane'))
+        const told = m.told().length
+        target = byHand(86)
+        m.push()
+        await pass(5000)
+        expect(m.told().slice(told)).toEqual([])
+        expect(m.display.value.handedBack).toEqual(both('lane'))
+        expect(named.writes).toHaveLength(0)
+      }
+    )
+  })
+
+  it('takes the slots back for an unsure opponent when the user chooses another lane by hand', async () => {
+    // Top and jungle could be either of two enemies; the enemy mid is beyond doubt.
+    const flex = {
+      ...lanePriors,
+      4: { middle: 1 },
+      86: { top: 0.5, jungle: 0.5 },
+      64: { jungle: 0.5, top: 0.5 }
+    }
+    // My seat is mid, but the panel was switched to top by hand: no certain opponent there.
+    const c = client(laneDraft('middle'))
+    let lane = 'top'
+    await during(
+      () =>
+        mount(c, { records: [game, topGame], priors: flex, panel: () => ({ lane, target: null }) }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('prediction'))
+        // Back to my own seat's lane, by hand: the enemy mid is certain and he has met it.
+        lane = 'middle'
+        m.push()
+        expect(m.handedBack()).toEqual(reported(false, false))
+        await pass()
+        expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        expect(m.display.value.handedBack).toEqual({})
+      }
+    )
+  })
+
+  it('does not take a slot back for a new automatic guess, nor for a reason other than lane or opponent', async () => {
+    // The statistics change and the guess becomes firm by itself.
+    const c = client(laneDraft('top'))
+    await during(
+      () => mount(c, { records: [game, topGame], priors: unsure }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('prediction'))
+        m.priors.value = lanePriors
+        m.push()
+        await pass(5000)
+        expect(m.display.value.handedBack).toEqual(both('prediction'))
+        expect(c.writes).toHaveLength(0)
+        expect(m.display.value.retry).toBe(true)
+      }
+    )
+    // No game against the certain opponent, then another enemy is named by hand.
+    const d = client(laneDraft('top', clientLanes))
+    let target: PanelTarget | null = null
+    await during(
+      () => mount(d, { records: [game], panel: () => ({ lane: 'top', target }) }),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('noSample'))
+        target = byHand(4)
+        m.push()
+        await pass(5000)
+        expect(m.display.value.handedBack).toEqual(both('noSample'))
+        expect(d.writes).toHaveLength(0)
+        expect(m.handedBack()).toEqual(reported(true, true))
+      }
+    )
+  })
+
+  it('ends an import the client does not answer after its time limit, and hands that slot back', async () => {
+    const c = client(laneDraft('top', clientLanes))
+    // The page list is never answered: the request ends only when its signal says so.
+    const unanswered = (config: InternalAxiosRequestConfig) =>
+      config.url === '/lol-perks/v1/pages'
+        ? new Promise<never>((_, reject) => {
+            config.signal?.addEventListener?.('abort', () => reject(new Error('aborted')))
+          })
+        : config
+    c.http.interceptors.request.use(unanswered)
+    await during(
+      () => mount(c, { featured: topGame }),
+      async (m) => {
+        await pass(4000)
+        expect(m.display.value.report).toEqual({ runes: 'pending', spells: 'applied' })
+        expect(m.display.value.handedBack).toEqual({})
+        // The limit is 4.5 seconds from the start of the request.
+        await pass(700)
+        expect(m.display.value.report).toEqual({ runes: 'failed', spells: 'applied' })
+        expect(m.display.value.handedBack).toEqual({})
+        await pass(700)
+        expect(m.display.value.handedBack).toEqual({ runes: 'failed' })
+        expect(m.handedBack()).toEqual(reported(true, false))
+        expect(perkWrites(c)).toBe(0)
+        expect(m.lines().at(-1)).toContain('handed back=runes:failed')
+      }
+    )
+    // Waiting three seconds for its turn behind another write does not use the limit up.
+    stores.queue.mockImplementationOnce(async (task) => {
+      await new Promise((resolve) => setTimeout(resolve, 3000))
+      return task()
+    })
+    const queued = client(laneDraft('top', clientLanes))
+    queued.http.interceptors.request.use(unanswered)
+    await during(
+      () => mount(queued, { featured: topGame }),
+      async (m) => {
+        await pass(7000)
+        expect(m.display.value.report).toEqual({ runes: 'pending', spells: 'applied' })
+        await pass(700)
+        expect(m.display.value.report).toEqual({ runes: 'failed', spells: 'applied' })
+      }
+    )
+  })
+
+  // The same rules in the mid lane and in any other: the opponent is the enemy of my lane.
+  describe.each([
+    ['middle', 4, 86],
+    ['top', 86, 4]
+  ] as const)('in the %s lane', (lane, enemy, guess) => {
+    const laneGame: SpecialistGame = { ...game, opponentId: enemy }
+    // Either of the two could hold either lane. The likelier one for my lane (`guess`) stays
+    // at about 55%, under the 60% a prediction needs to be written for.
+    const unsure = {
+      ...lanePriors,
+      4: { top: 0.55, middle: 0.45 },
+      86: { top: 0.5, middle: 0.5 }
+    }
+
+    it('writes while nothing was handed back, and is then never handed back or overwritten', async () => {
+      const c = client(laneDraft(lane, clientLanes))
+      await during(
+        () => mount(c, { featured: laneGame }),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+          const wrote = c.writes.length
+          expect(wrote).toBeGreaterThan(0)
+          // The opponent changes to one he never met, the picks end, the window is hidden.
+          m.show(null)
+          c.session.timer.phase = 'FINALIZATION'
+          m.push()
+          await pass(5000)
+          m.visible.value = false
+          await pass(5000)
+          expect(m.told().every((state) => !state?.runes && !state?.spells)).toBe(true)
+          expect(c.writes).toHaveLength(wrote)
+        }
+      )
+    })
+
+    it('keeps the slots through a prediction under 60% and hands them back when the fifth enemy locks', async () => {
+      const c = client(laneDraft(lane))
+      c.session.actions[0][5].completed = false
+      await during(
+        () => mount(c, { priors: unsure, featured: { ...game, opponentId: guess } }),
+        async (m) => {
+          await pass(5000)
+          expect(m.display.value.reason).toBe('prediction')
+          expect(m.display.value.handedBack).toEqual({})
+          expect(m.handedBack()).toEqual(reported(false, false))
+          c.session.actions[0][5].completed = true
+          m.push()
+          await pass(300)
+          expect(m.display.value.handedBack).toEqual({})
+          await pass()
+          expect(m.display.value.handedBack).toEqual(both('prediction'))
+          expect(m.handedBack()).toEqual(reported(true, true))
+          expect(c.writes).toHaveLength(0)
+          expect(m.lines().at(-1)).toContain('handed back=runes:prediction,spells:prediction')
+        }
+      )
+    })
+
+    it('writes when the fifth lock makes the prediction firm, with no hand-back before it', async () => {
+      const c = client(laneDraft(lane))
+      c.session.actions[0][5].completed = false
+      await during(
+        () => mount(c, { featured: laneGame }),
+        async (m) => {
+          await pass(5000)
+          expect(m.display.value.reason).toBe('prediction')
+          expect(m.display.value.handedBack).toEqual({})
+          expect(c.writes).toHaveLength(0)
+          c.session.actions[0][5].completed = true
+          m.push()
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+          expect(m.told().every((state) => !state?.runes && !state?.spells)).toBe(true)
+        }
+      )
+    })
+
+    it('leaves a slot it handed back alone until the user imports by hand', async () => {
+      const c = client(laneDraft(lane, clientLanes))
+      await during(
+        () => mount(c, { featured: null }),
+        async (m) => {
+          await pass()
+          expect(m.handedBack()).toEqual(reported(true, true))
+          // A game turns up afterwards. The slots now belong to the general auto-config.
+          m.show(laneGame)
+          await pass(5000)
+          expect(c.writes).toHaveLength(0)
+          expect(m.display.value).toMatchObject({ handedBack: both('noSample'), retry: true })
+          m.reapply()
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+          expect(m.display.value.handedBack).toEqual({})
+          // Zed99 holds them again: the general auto-config is told to keep out.
+          expect(m.handedBack()).toEqual(reported(false, false))
+        }
+      )
+    })
+  })
+})
+
+describe('Zed99 import and readback through the client', () => {
   it('creates one complete dedicated page, activates it, and keeps both slots unchanged on a repeat', async () => {
     const c = client()
     const before = structuredClone(c.pages[0])

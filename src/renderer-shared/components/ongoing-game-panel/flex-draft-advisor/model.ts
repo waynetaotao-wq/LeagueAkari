@@ -113,6 +113,33 @@ export function masteryExperience(
   return OLDER_GAME_WORTH * older * 0.5 ** (idleDays / MASTERY_RUST_HALF_LIFE_DAYS)
 }
 
+/**
+ * [lolps] One person's champion mastery over several of their own accounts ("these are mine
+ * too"). Points are earned per game whichever account it was played on, so they add up to the
+ * person's games on the champion; what was learnt starts to fade from the last game on any of
+ * the accounts, so the latest date counts. The cap on older games (MASTERY_MAX_OLDER_GAMES) is
+ * applied to the sum afterwards, exactly as for one account. Null when no account has answered.
+ */
+export function combineMastery(
+  accounts: Array<Readonly<Record<number, ChampionMastery>> | null | undefined>
+): Record<number, ChampionMastery> | null {
+  const known = accounts.filter((account) => account !== null && account !== undefined)
+  if (!known.length) return null
+  const result: Record<number, ChampionMastery> = {}
+  for (const account of known)
+    for (const [id, entry] of Object.entries(account)) {
+      const points = Number.isFinite(entry?.championPoints) ? Math.max(0, entry.championPoints) : 0
+      const played =
+        Number.isFinite(entry?.lastPlayTime) && entry.lastPlayTime > 0 ? entry.lastPlayTime : 0
+      const previous = result[Number(id)]
+      result[Number(id)] = {
+        championPoints: (previous?.championPoints ?? 0) + points,
+        lastPlayTime: Math.max(previous?.lastPlayTime ?? 0, played)
+      }
+    }
+  return result
+}
+
 export interface DraftPlayer {
   puuid: string
   name: string
@@ -156,6 +183,12 @@ export interface PlayerHistory {
   unknownRoleGames: number
   /** Valid games per queue, for telling the user what the pool is made of. */
   gamesByQueue?: Record<number, number>
+  /**
+   * [lolps] How much of the sample came from the user's ticked other accounts: how many of them
+   * contributed, how many games, and the games of each in the order they were given. Absent
+   * for a single account.
+   */
+  linked?: { accounts: number; games: number; byAccount: number[] }
 }
 
 export interface TargetPool {
@@ -559,25 +592,102 @@ export function readPlayerHistory(
 ): PlayerHistory {
   const evidence: Readonly<Record<number, number>> =
     typeof queues === 'number' ? { [queues]: 1 } : queues
+  const { ownMode, supplement } = recentDraftGames(puuid, history, now, evidence)
+  return summarizeDraftGames(withSupplement(ownMode, supplement), now, evidence)
+}
+
+type DraftGame = ReturnType<typeof validDraftGames>[number]
+const latestFirst = (a: DraftGame, b: DraftGame) => b.created - a.created || a.gameId - b.gameId
+
+/**
+ * One account's part of a pool: its latest fifty games of the mode itself, and at most thirty of
+ * the queues that count for less than a full game.
+ */
+function recentDraftGames(
+  puuid: string,
+  history: LcuOrSgpGameSummary[],
+  now: number,
+  evidence: Readonly<Record<number, number>>
+) {
   const valid = validDraftGames(puuid, history, now, evidence)
-  // A queue that counts for less than a full game only fills in for a thin record of the mode
-  // itself; with enough of the mode's own games it is left out altogether. The fill-in never
-  // takes the place of a game of the mode: however many solo queue games a scan brought along,
-  // the mode's own latest fifty all stay, and at most thirty of the others join them.
-  const latestFirst = (a: (typeof valid)[number], b: (typeof valid)[number]) =>
-    b.created - a.created || a.gameId - b.gameId
-  const ownMode = valid
-    .filter((record) => evidence[record.queueId] >= 1)
-    .sort(latestFirst)
-    .slice(0, 50)
-  const supplement =
-    ownMode.length >= ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES
-      ? []
-      : valid
-          .filter((record) => evidence[record.queueId] < 1)
-          .sort(latestFirst)
-          .slice(0, ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES)
-  const recent = [...ownMode, ...supplement].sort(latestFirst)
+  return {
+    ownMode: valid
+      .filter((record) => evidence[record.queueId] >= 1)
+      .sort(latestFirst)
+      .slice(0, 50),
+    supplement: valid
+      .filter((record) => evidence[record.queueId] < 1)
+      .sort(latestFirst)
+      .slice(0, ONGOING_GAME_DRAFT_SUPPLEMENT_GAMES)
+  }
+}
+
+/**
+ * A queue that counts for less than a full game only fills in for a thin record of the mode
+ * itself; with enough of the mode's own games it is left out altogether. The fill-in never takes
+ * the place of a game of the mode: however many solo queue games a scan brought along, the mode's
+ * own latest fifty all stay, and at most thirty of the others join them.
+ */
+function withSupplement(ownMode: DraftGame[], supplement: DraftGame[]) {
+  return [
+    ...ownMode,
+    ...(ownMode.length >= ONGOING_GAME_DRAFT_SUPPLEMENT_BELOW_GAMES ? [] : supplement)
+  ].sort(latestFirst)
+}
+
+/**
+ * [lolps] The local player's pool over the logged-in account and the other accounts the user
+ * ticked as their own ("these are mine too"); the logged-in account comes first.
+ *
+ * Every account is read exactly as a single one is: the same valid games, the same ninety days,
+ * its own latest fifty of the mode and thirty fill-ins, each game weighed by its own age. The
+ * games are then put together as one person's: linking can only add evidence to what the
+ * logged-in account shows on its own, never push it out. Whether the mode's own record is thin
+ * (and solo queue fills in) is a question about the person, so it is asked of all accounts
+ * together. A game listed by two accounts counts once, for the earlier one in the list.
+ */
+export function readOwnHistory(
+  accounts: Array<{ puuid: string; history?: LcuOrSgpGameSummary[] }>,
+  now = Date.now(),
+  queues: number | Readonly<Record<number, number>> = PREMADE_FIVE_QUEUE_ID
+): PlayerHistory {
+  const evidence: Readonly<Record<number, number>> =
+    typeof queues === 'number' ? { [queues]: 1 } : queues
+  const account = new Map<number, number>()
+  const ownMode: DraftGame[] = []
+  const supplement: DraftGame[] = []
+  accounts.forEach(({ puuid, history }, index) => {
+    const part = recentDraftGames(puuid, history ?? [], now, evidence)
+    for (const [list, rows] of [
+      [ownMode, part.ownMode],
+      [supplement, part.supplement]
+    ] as const)
+      for (const row of rows) {
+        if (account.has(row.gameId)) continue
+        account.set(row.gameId, index)
+        list.push(row)
+      }
+  })
+  const recent = withSupplement(ownMode, supplement)
+  const result = summarizeDraftGames(recent, now, evidence)
+  if (accounts.length > 1) {
+    const byAccount = accounts
+      .slice(1)
+      .map((_, index) => recent.filter((row) => account.get(row.gameId) === index + 1).length)
+    result.linked = {
+      accounts: byAccount.filter((games) => games > 0).length,
+      games: byAccount.reduce((sum, games) => sum + games, 0),
+      byAccount
+    }
+  }
+  return result
+}
+
+function summarizeDraftGames(
+  recent: DraftGame[],
+  now: number,
+  evidence: Readonly<Record<number, number>>
+): PlayerHistory {
   const pool = (rows: typeof recent): PoolChampion[] => {
     const champions = new Map<number, PoolChampion>()
     for (const row of rows) {

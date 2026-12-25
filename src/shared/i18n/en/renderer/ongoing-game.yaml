@@ -32,6 +32,80 @@ ongoingGame:
     metaFailed: Patch statistics unavailable; no advice for now
     suggestedPick: Strong this patch · no recent games of yours in this lane
     masteryPick: 'Mastery {{k}}k · no recent ranked games in this lane'
+    linkedEvidence: 'other accounts: {{accounts}}, their games: {{games}}'
+    linkedEvidenceWithMastery: 'other accounts: {{accounts}}, their games: {{games}}; mastery points only: {{masteryOnly}}'
+    linkedEvidenceMasteryOnly: 'other accounts without recent ranked games, counted by mastery points only: {{masteryOnly}}'
+    linkedEvidenceNone: 'ticked accounts without usable recent ranked games: {{ticked}}'
+    accounts:
+      button: My other accounts
+      buttonLinked: 'My other accounts · ticked: {{count}}'
+      title: These are mine too
+      hint: A ticked account’s ranked history and champion mastery are put together with the logged-in account’s as your own champion pool. Only accounts that were logged in on this PC, on the same server, are listed; the app never decides by itself that two accounts are the same person. Unticking applies at once.
+      lastSeen: 'last login {{date}}'
+      anonymous: 'Account {{index}}'
+    scoreboard:
+      title: How good was the advice
+      empty: Nothing recorded yet. From this version on every solo/duo, flex, premade five and Clash champion select is recorded, and its result is added after the game.
+      summary: 'Champion selects recorded: {{selects}}, with a result: {{completed}}'
+      expand: Show
+      collapse: Hide
+      insufficient: too few to say
+      count: '{{hits}} / {{total}}'
+      rate: '{{hits}} / {{total}} ({{rate}}%)'
+      opponent: Lane opponent guessed right at my lock
+      opponentFinal: Guessed right by the end of the select
+      pickInList: My pick was among the suggestions
+      inside: Picked a suggested champion and won
+      outside: Picked another champion and won
+      openBans: Suggested bans nobody banned that the other side picked
+      note: This only counts the stored records; nothing is tuned from it automatically. With few cases a difference of twenty points can be luck alone, so no percentage is shown below the threshold.
+      recent: Latest champion selects
+      columns:
+        time: Time
+        lane: Lane
+        pick: My pick
+        ban: My ban
+        opponent: Lane opponent
+        result: Result
+      inList: suggested
+      notInList: not suggested
+      noList: no advice then
+      guessRight: right at my lock
+      guessWrong: 'at my lock the guess was {{guess}}'
+      finalRight: right by the end
+      finalWrong: 'by the end the guess was {{guess}}'
+      guessOnly: guess, no result yet
+      results:
+        win: Win
+        loss: Loss
+        remake: Remake
+        pending: Waiting
+        none: No game
+        unknown: Not found
+    strip:
+      title: 'Ban & pick advice'
+      expand: Show
+      collapse: Hide
+      bans: Ban
+      picks: Pick
+      locked: Picked
+      opponent: Lane
+      working: Working…
+      banNone: nothing clearly worth a ban
+      pickNone: no candidates for this lane yet
+      strong: 'strong, {{rate}}%'
+      laneShare: '{{share}}% of picks'
+      versus: '{{rate}}% vs {{champion}} / {{count}}'
+      unranked: not enough data
+      outlook:
+        favorable: matchups lean favorable
+        even: matchups near even
+        unfavorable: matchups lean unfavorable
+        unknown: not enough data
+      opponentOpen: not shown yet
+      statisticsFailed: patch statistics unavailable
+      manual: set by hand
+      likelihood: 'about {{rate}}%'
     blindTargetSources:
       manual: 'Manual · {{champion}}'
       locked: '{{champion}} (inferred from its usual lanes, about {{rate}}%)'
@@ -59,7 +133,7 @@ ongoingGame:
     supplementGames_other: 'includes {{count}} solo queue games'
     blindMatchup: Possible lane opponents
     blindTableCaption: 'Each cell shows your column champion’s ranked win rate against the row champion and the sample count, from worldwide games ({{bracket}}); one pair of champions needs hundreds of games, more than a single server has. Row percentages estimate how likely that champion is your lane opponent. A champion the other side has locked in is placed by the lanes it is usually played in; the part not shown yet is spread over the lane’s picks by how often each appears. They are not the opponents’ real pick probabilities. Cards show the first three candidates; the table compares all of them.'
-    blindMethod: 'In solo/duo and flex the opponents are anonymous. Nobody’s identity is read or recovered here; only three things are used: public patch statistics, your own ranked history, and what the champion select already shows. Your pool is your last 50 solo/duo and flex games within 90 days; a default candidate needs at least 2 games in the lane, the champion you are showing is a candidate too, and the list can be changed by hand; champions of this lane that your champion mastery shows you used to play a lot are added even without recent ranked games; when you have played the lane too little, a few of its strong picks this patch are added as a reference. Bans: one ban removes one champion from the opposing lane. Its worth is how common the champion is in that lane times how much worse than the lane’s average it is for you; only matchups you actually lose count as a reason. With a champion hovered only that champion is measured; otherwise your champions count by how much you play them, and the more likely the opponent picks first and the more balanced your pool, the more the calculation assumes you can answer with another champion. Without a clear reason the list is filled with champions that are clearly strong this patch. Everyone bans at the same moment, so champions that others are likely to ban anyway (a high ban rate) count for less, and champions your teammates are about to ban are not suggested again. Picks: once your lane opponent is shown, that champion is used; before that the lane’s common picks are weighted, and while the opponent can still pick after you the worst matchups weigh more. Familiarity combines how many games you have on a champion with your own results, and counts your older practice known from champion mastery at a reduced rate that fades the longer you have not played it; a champion you have barely played needs a clear matchup advantage to rank first. Which lane a locked opposing champion plays is inferred from how often it is played in each lane and can be set by hand. Who shows up in a lane and how well they do comes from ranked games of your own server at your own rank (the same rank worldwide when your server has too few such games, the previous patch in the first days of a new one); champion-against-champion win rates need far more games and come from worldwide games in the rank range centred on your rank. All of them are whole-game results, not laning or solo-kill ability. Pairs under 50 games stay blank and coverage under 60% is not ranked; thin matchups are filled in from the previous patch. Not calibrated on real games and not a prediction of this game.'
+    blindMethod: 'In solo/duo and flex the opponents are anonymous. Nobody’s identity is read or recovered here; only three things are used: public patch statistics, your own ranked history, and what the champion select already shows. Your pool is your last 50 solo/duo and flex games within 90 days (with other accounts ticked as yours, up to 50 from each, taken together as one player’s); a default candidate needs at least 2 games in the lane, the champion you are showing is a candidate too, and the list can be changed by hand; champions of this lane that your champion mastery shows you used to play a lot are added even without recent ranked games; when you have played the lane too little, a few of its strong picks this patch are added as a reference. Bans: one ban removes one champion from the opposing lane. Its worth is how common the champion is in that lane times how much worse than the lane’s average it is for you; only matchups you actually lose count as a reason. With a champion hovered only that champion is measured; otherwise your champions count by how much you play them, and the more likely the opponent picks first and the more balanced your pool, the more the calculation assumes you can answer with another champion. Without a clear reason the list is filled with champions that are clearly strong this patch. Everyone bans at the same moment, so champions that others are likely to ban anyway (a high ban rate) count for less, and champions your teammates are about to ban are not suggested again. Picks: once your lane opponent is shown, that champion is used; before that the lane’s common picks are weighted, and while the opponent can still pick after you the worst matchups weigh more. Familiarity combines how many games you have on a champion with your own results, and counts your older practice known from champion mastery at a reduced rate that fades the longer you have not played it; a champion you have barely played needs a clear matchup advantage to rank first. Which lane a locked opposing champion plays is inferred from how often it is played in each lane and can be set by hand. Who shows up in a lane and how well they do comes from ranked games of your own server at your own rank (the same rank worldwide when your server has too few such games, the previous patch in the first days of a new one); champion-against-champion win rates need far more games and come from worldwide games in the rank range centred on your rank. All of them are whole-game results, not laning or solo-kill ability. Pairs under 50 games stay blank and coverage under 60% is not ranked; thin matchups are filled in from the previous patch. Not calibrated on real games and not a prediction of this game.'
     retryHistories: Retry unavailable histories
     selfHistory: My champion pool
     historyIncomplete: Some histories are incomplete. Comfort picks, opponent threats and ally ban costs use loaded samples only; expand to inspect and retry.

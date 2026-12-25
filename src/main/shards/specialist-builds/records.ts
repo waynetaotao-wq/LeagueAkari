@@ -16,6 +16,8 @@ export function isSpecialist(source: keyof typeof identity, puuid: string) {
 
 export const id = z.int().positive().max(999999)
 export const side = z.enum(['BLUE', 'RED'])
+// Every record stored before other lanes were accepted (2026-12-24) is a mid game.
+export const lane = z.enum(['top', 'jungle', 'middle', 'bottom', 'utility']).default('middle')
 const style = z.literal([8000, 8100, 8200, 8300, 8400])
 const distinct = (ids: number[]) => new Set(ids).size === ids.length
 export const runesSchema = z
@@ -71,6 +73,7 @@ export const gameSchema = z
       .regex(/^\d{1,2}\.\d{1,2}$/)
       .nullable(),
     source: z.enum(['opgg', 'deeplol', 'both']),
+    lane,
     opponentId: id.refine((champion) => champion !== 238),
     side,
     won: z.boolean(),
@@ -114,6 +117,8 @@ export function matches(a: GameSummary, b: GameSummary) {
   return (
     sameSlot(a, b) &&
     Math.abs(a.duration - b.duration) <= 1 &&
+    // The two sites assign lanes independently. A disagreement leaves the lane opponent unproven.
+    a.lane === b.lane &&
     a.side === b.side &&
     a.won === b.won &&
     a.kills === b.kills &&

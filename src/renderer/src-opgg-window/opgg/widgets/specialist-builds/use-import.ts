@@ -6,34 +6,59 @@ import { useLeagueClientStore } from '@renderer-shared/shards/league-client/stor
 import { useOpggWindowStore } from '@renderer-shared/shards/window-manager/store'
 import type { SpecialistGame, SpecialistHistory } from '@shared/shards/specialist-builds'
 import type { RolePriors } from '@shared/types/counter-intel'
-import { type Ref, computed, ref, shallowRef, watch } from 'vue'
+import { type Ref, computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import { useHasAutoChampConfig, useOpgg } from '../../context'
 import { type MatchupSessionIdentity, areSameMatchupSession } from '../../matchup-lifecycle'
-import type { Opponent, ZedDraft } from './draft'
+import { type Opponent, type ZedDraft, chosenByHand } from './draft'
 import { type PageChoice, type SlotResult, importLoadout } from './import-executor'
 import {
+  HAND_BACK_SETTLE_MS,
+  type HandBack,
+  IMPORT_LIMIT_MS,
+  type ImportOutcome,
   type ImportReport,
   type Slot,
   canWriteDraft,
+  handBack,
   importTarget,
   reliableOpponent,
-  slots
+  revokedByHand,
+  runesFromGame,
+  slots,
+  spellsFromGame
 } from './import-rules'
+import { useSpecialistLog } from './use-log'
 
 interface ImportInputs {
   draft: Ref<ZedDraft | null>
+  /** What the card shows, and the game shown for it. May be a temporary preview. */
   opponent: Ref<Opponent | null>
-  priors: Ref<RolePriors | null>
   featured: Ref<SpecialistGame | null>
+  /**
+   * The lane opponent and its game, whatever the card is previewing. A preview pauses the
+   * import; whether a slot is handed back is still decided for the lane opponent.
+   */
+  laneOpponent?: Ref<Opponent | null>
+  laneFeatured?: Ref<SpecialistGame | null>
+  priors: Ref<RolePriors | null>
+  /**
+   * Whether role statistics that are not here yet can still arrive (the data source has them).
+   * While they can, a prediction is not given up on before the picks end. True when left out.
+   */
+  statisticsExpected?: Ref<boolean>
   history: Ref<SpecialistHistory | null>
   visible: Ref<boolean>
 }
 
-type Block = 'preview' | 'prediction' | 'lock' | 'client' | 'noSample' | 'conflict'
+type Block = 'preview' | 'prediction' | 'lock' | 'client' | 'noSample' | 'conflict' | 'lane'
 export interface ImportDisplay {
   reason?: Block
   report: ImportReport
+  /** The slots that are switched on. */
+  enabled: Slot[]
+  /** Slots given back to the general auto-config for this champion select, and why. */
+  handedBack: Partial<Record<Slot, HandBack>>
   retry: boolean
   choices?: PageChoice[]
 }
@@ -52,7 +77,7 @@ export function useSpecialistImport(input: ImportInputs) {
   const personal = useAutoChampConfigStore()
   const hasPreset = useHasAutoChampConfig()
   const windowStore = useOpggWindowStore()
-  const { flashPosition, runLoadoutTask } = useOpgg()
+  const { flashPosition, runLoadoutTask, handBackZed99 } = useOpgg()
   const flash = computed(() =>
     settings.zed99UseFlashPreference === true ? flashPosition.value : ('recorded' as const)
   )
@@ -68,6 +93,11 @@ export function useSpecialistImport(input: ImportInputs) {
   const attempts = shallowRef<Partial<Record<Slot, Attempt>>>({})
   const confirmed: Partial<Record<Slot, string>> = {}
   const submitted: Partial<Record<Slot, string>> = {}
+  // Per champion select. A slot Zed99 has put its own content into is held to the end; a slot
+  // it has handed back stays with the general auto-config unless the user imports by hand or
+  // answers the hand-back in the matchup panel (see the watcher on the draft below).
+  const held = shallowRef<Partial<Record<Slot, true>>>({})
+  const released = shallowRef<Partial<Record<Slot, HandBack>>>({})
   const retry = ref(0)
   watch(
     [player, () => input.draft.value?.identity],
@@ -82,6 +112,8 @@ export function useSpecialistImport(input: ImportInputs) {
       }
       owner = { player: id, identity }
       attempts.value = {}
+      held.value = {}
+      released.value = {}
       for (const slot of slots) {
         delete confirmed[slot]
         delete submitted[slot]
@@ -98,11 +130,19 @@ export function useSpecialistImport(input: ImportInputs) {
     },
     { flush: 'sync' }
   )
+  // Zed99's own content is in the slot (or may be): the general auto-config keeps out of it.
+  function hold(slot: Slot) {
+    if (!held.value[slot]) held.value = { ...held.value, [slot]: true }
+    if (released.value[slot]) {
+      const next = { ...released.value }
+      delete next[slot]
+      released.value = next
+    }
+  }
 
-  const ready = computed(() => {
+  // Whether an import can run for this opponent and game, or what is in the way.
+  function assess(opponent: Opponent | null, game: SpecialistGame | null) {
     const draft = input.draft.value
-    const opponent = input.opponent.value
-    const game = input.featured.value
     const flow = league.gameflow.session
     const session = league.champSelect.session
     const history = input.history.value
@@ -112,6 +152,8 @@ export function useSpecialistImport(input: ImportInputs) {
     if (opponent?.reason === 'preview') return 'preview'
     if (!opponent) return 'lock'
     if (!game || game.opponentId !== opponent.id) return 'noSample'
+    // A lane the player is only assumed to hold never writes to the client.
+    if (draft.assumedLane) return 'lane'
     if (!reliableOpponent(draft, opponent, input.priors.value)) return 'prediction'
     if (
       !league.isConnected ||
@@ -132,7 +174,7 @@ export function useSpecialistImport(input: ImportInputs) {
           championId: 238,
           gameMode: queue.gameMode,
           queueType: queue.type,
-          assignedPosition: target.lane
+          assignedPosition: target.seat
         })
       : null
     const blocked: ImportReport = {}
@@ -140,9 +182,11 @@ export function useSpecialistImport(input: ImportInputs) {
     const { perkstyles, summonerSpells: spells } = league.gameData
     const styles = perkstyles.styles
     if (presets?.hasRunesConfig) blocked.runes = 'personal'
+    else if (!runesFromGame(game, target.lane)) blocked.runes = 'otherLane'
     else if (flow.map?.properties?.suppressRunesMasteriesPerks) blocked.runes = 'invalid'
     else if (!Object.keys(styles).length) blocked.runes = 'resources'
     if (presets?.hasSummonerSpellsConfig) blocked.spells = 'personal'
+    else if (!spellsFromGame(game, target.lane)) blocked.spells = 'otherLane'
     else if (!level || !Object.keys(spells).length) blocked.spells = 'resources'
     const allowed = enabled.value.filter((slot) => !blocked[slot])
     const sample = JSON.stringify([
@@ -164,7 +208,9 @@ export function useSpecialistImport(input: ImportInputs) {
       retry.value
     ])
     return { key, target, flow, game, level, styles, spells, allowed, blocked, sample }
-  })
+  }
+  type Importable = Exclude<ReturnType<typeof assess>, string | null>
+  const ready = computed(() => assess(input.opponent.value, input.featured.value))
 
   const requestKey = computed(() => {
     const state = ready.value
@@ -172,10 +218,8 @@ export function useSpecialistImport(input: ImportInputs) {
   })
   // Do not mix runes from one game with spells from a later one, even when the
   // second switch was only enabled after a background refresh.
-  const sampleChanged = computed(() => {
-    const state = ready.value
-    if (!state || typeof state === 'string') return false
-    return state.allowed.some((slot) => {
+  const mixes = (state: Importable) =>
+    state.allowed.some((slot) => {
       const last = attempts.value[slot]
       return (
         last?.opponent === state.game.opponentId &&
@@ -183,6 +227,9 @@ export function useSpecialistImport(input: ImportInputs) {
         (!!last.confirmed || last.outcome === 'unconfirmed' || last.outcome === 'edited')
       )
     })
+  const sampleChanged = computed(() => {
+    const state = ready.value
+    return !!state && typeof state !== 'string' && mixes(state)
   })
   let requestedKey = ''
   let requestedPage: PageChoice | undefined
@@ -210,6 +257,8 @@ export function useSpecialistImport(input: ImportInputs) {
       const { game, flow, target, styles, spells, level, allowed, sample } = state
       const wanted = allowed.filter((slot) => {
         if (replacement) return slot === 'runes'
+        // A slot handed back belongs to the general auto-config. Only the user takes it back.
+        if (!explicit && released.value[slot]) return false
         const last = attempts.value[slot]
         return (
           explicit ||
@@ -229,6 +278,8 @@ export function useSpecialistImport(input: ImportInputs) {
           confirmed[slot] = result.confirmed
           delete submitted[slot]
         }
+        if (result.confirmed || result.outcome === 'unconfirmed' || result.outcome === 'edited')
+          hold(slot)
         attempts.value = {
           ...attempts.value,
           [slot]: { ...result, opponent: game.opponentId, sample }
@@ -239,36 +290,47 @@ export function useSpecialistImport(input: ImportInputs) {
         try {
           const results = await runLoadoutTask(async () => {
             if (!current()) return {}
-            const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(4500)])
-            return importLoadout(client.httpClient, {
-              game,
-              flow,
-              target,
-              styles,
-              spells,
-              level,
-              enabled: wanted,
-              current,
-              signal,
-              previous: explicit ? {} : { ...confirmed },
-              submitted: { ...submitted },
-              onSubmit: (slot, expected) => {
-                if (!current()) return
-                submitted[slot] = expected
-                // If this request is interrupted and the previous target comes back, its
-                // old success no longer proves what is in the client.
-                const next = { ...attempts.value }
-                delete next[slot]
-                attempts.value = next
-              },
-              onResult: (slot, result) => {
-                if (!current()) return
-                set(slot, result)
-              },
-              replacement,
-              flash: flash.value,
-              releases: input.history.value?.catalogue?.recentPatches
-            })
+            // The time limit runs from here, the start of the requests, on an ordinary timer:
+            // it ends them the way AbortSignal.timeout() did, and tests can advance it.
+            const limit = new AbortController()
+            const timer = setTimeout(
+              () => limit.abort(new DOMException('The import took too long.', 'TimeoutError')),
+              IMPORT_LIMIT_MS
+            )
+            try {
+              return await importLoadout(client.httpClient, {
+                game,
+                flow,
+                target,
+                styles,
+                spells,
+                level,
+                enabled: wanted,
+                current,
+                signal: AbortSignal.any([cancel.signal, limit.signal]),
+                previous: explicit ? {} : { ...confirmed },
+                submitted: { ...submitted },
+                onSubmit: (slot, expected) => {
+                  if (!current()) return
+                  submitted[slot] = expected
+                  hold(slot)
+                  // If this request is interrupted and the previous target comes back, its
+                  // old success no longer proves what is in the client.
+                  const next = { ...attempts.value }
+                  delete next[slot]
+                  attempts.value = next
+                },
+                onResult: (slot, result) => {
+                  if (!current()) return
+                  set(slot, result)
+                },
+                replacement,
+                flash: flash.value,
+                releases: input.history.value?.catalogue?.recentPatches
+              })
+            } finally {
+              clearTimeout(timer)
+            }
           })
           if (!current()) return
           for (const slot of wanted) {
@@ -295,11 +357,130 @@ export function useSpecialistImport(input: ImportInputs) {
     { immediate: true }
   )
 
+  // [lolps] A slot stays reserved for Zed99 only while Zed99 can still deliver it. The reasons
+  // are decided for the lane opponent, so that browsing another matchup changes nothing.
+  const due = computed(() => {
+    const draft = input.draft.value
+    const result: Partial<Record<Slot, HandBack>> = {}
+    if (!draft || !enabled.value.length) return result
+    // Slots still Zed99's to decide: not written by it, not handed back.
+    const open = enabled.value.filter((slot) => !held.value[slot] && !released.value[slot])
+    const previewing = input.opponent.value?.reason === 'preview'
+    const finalization = league.champSelect.session?.timer?.phase === 'FINALIZATION'
+    if (previewing && !input.laneOpponent) {
+      // Nothing is known about the lane opponent here: only a preview left on to the end counts.
+      if (finalization) for (const slot of open) result[slot] = 'preview'
+      return result
+    }
+    const opponent = previewing ? input.laneOpponent!.value : input.opponent.value
+    const game = previewing ? (input.laneFeatured?.value ?? null) : input.featured.value
+    const state = previewing ? assess(opponent, game) : ready.value
+    const importable = state && typeof state !== 'string' ? state : null
+    const history = input.history.value
+    const record = !!opponent && !!game && game.opponentId === opponent.id
+    // A newer game is not imported by itself next to a slot that holds an older one.
+    const newer = !!importable && mixes(importable)
+    // The statistics a prediction rests on: the panel's when it is open, else the card's own.
+    const rates = draft.shared ? draft.shared.priors : input.priors.value
+    for (const slot of open) {
+      let outcome: ImportOutcome | null = null
+      if (importable) {
+        const last = attempts.value[slot]
+        outcome =
+          importable.blocked[slot] ??
+          (newer
+            ? 'newer'
+            : last?.opponent === importable.game.opponentId && last.sample === importable.sample
+              ? last.outcome
+              : null)
+      }
+      const reason = handBack({
+        assumedLane: draft.assumedLane,
+        ready: input.visible.value && !!history && !history.unavailable,
+        opponent: !!opponent,
+        reliable: !!opponent && reliableOpponent(draft, opponent, input.priors.value),
+        record,
+        conflict: record && !!history?.conflicts?.includes(game!.startedAt),
+        refreshing: !!history?.refreshing,
+        enemiesLocked: draft.ids.length === 5,
+        finalization,
+        writable: !!importable,
+        awaitingStatistics:
+          draft.eligible.length > 0 && !rates && (input.statisticsExpected?.value ?? true),
+        previewing,
+        outcome
+      })
+      if (reason) result[slot] = reason
+    }
+    return result
+  })
+  watch(
+    () => slots.map((slot) => due.value[slot] ?? '').join('|'),
+    (_reasons, _previous, onCleanup) => {
+      if (!slots.some((slot) => due.value[slot])) return
+      // A reason that does not hold for a moment was a state in passing, not a fact.
+      const timer = setTimeout(() => {
+        const next = { ...released.value }
+        for (const slot of slots) {
+          const reason = due.value[slot]
+          if (reason && !held.value[slot]) next[slot] = reason
+        }
+        released.value = next
+      }, HAND_BACK_SETTLE_MS)
+      onCleanup(() => clearTimeout(timer))
+    },
+    { immediate: true }
+  )
+  // [lolps] The card's own advice has to keep working. A slot handed back for an unknown lane or
+  // an unsure opponent tells the user to choose one in the matchup panel. When they then do so
+  // by hand, Zed99 looks at that slot once more: it is reserved again at once, imported if that
+  // is now possible, and otherwise handed back again for whatever is in the way now. A new
+  // automatic guess never does this, and every other hand-back stays until 重新导入.
+  watch(
+    () => input.draft.value,
+    (next, previous) => {
+      const chosen = chosenByHand(previous, next)
+      if (!chosen.lane && !chosen.opponent) return
+      const kept = { ...released.value }
+      let revoked = false
+      for (const slot of slots) {
+        const reason = kept[slot]
+        if (!reason || !revokedByHand(reason, chosen)) continue
+        delete kept[slot]
+        revoked = true
+      }
+      if (revoked) released.value = kept
+    },
+    { flush: 'sync' }
+  )
+  // The general auto-config reads this before each of its own writes.
+  watch(
+    () =>
+      [
+        league.champSelect.session?.id ?? '',
+        league.champSelect.session?.gameId ?? 0,
+        !!released.value.runes,
+        !!released.value.spells
+      ] as const,
+    ([sessionId, gameId, runes, spells]) => handBackZed99({ sessionId, gameId, runes, spells }),
+    { immediate: true, flush: 'sync' }
+  )
+  onScopeDispose(() => handBackZed99(null))
+
   const display = computed<ImportDisplay>(() => {
     const state = ready.value
     const report: ImportReport = {}
+    const handedBack: Partial<Record<Slot, HandBack>> = {}
+    for (const slot of enabled.value)
+      if (released.value[slot]) handedBack[slot] = released.value[slot]
     if (!state || typeof state === 'string')
-      return { reason: state ?? undefined, report, retry: false }
+      return {
+        reason: state ?? undefined,
+        report,
+        enabled: enabled.value,
+        handedBack,
+        retry: false
+      }
     for (const slot of enabled.value) {
       const last = attempts.value[slot]
       report[slot] =
@@ -310,15 +491,34 @@ export function useSpecialistImport(input: ImportInputs) {
             ? 'pending'
             : last.outcome)
     }
-    const status = Object.values(report)
+    // A slot handed back is not waiting for anything: it must not hide the manual import.
+    const pending = enabled.value.some((slot) => !handedBack[slot] && report[slot] === 'pending')
     return {
       report,
-      choices:
-        report.runes === 'noRoom' && !status.includes('pending')
-          ? attempts.value.runes?.choices
-          : undefined,
-      retry: state.allowed.length > 0 && !status.includes('pending')
+      enabled: enabled.value,
+      handedBack,
+      choices: report.runes === 'noRoom' && !pending ? attempts.value.runes?.choices : undefined,
+      retry: state.allowed.length > 0 && !pending
     }
+  })
+  useSpecialistLog(() => {
+    const draft = input.draft.value
+    const { reason, report, handedBack } = display.value
+    const outcomes = slots.filter((slot) => report[slot]).map((slot) => `${slot}=${report[slot]}`)
+    const given = slots.filter((slot) => handedBack[slot])
+    if (!draft || (!reason && !outcomes.length && !given.length)) return ''
+    const game = input.featured.value
+    const parts = [
+      `Import: game=${draft.identity.gameId ?? 'unknown'}`,
+      `lane=${draft.lane}${draft.assumedLane ? '(assumed)' : ''}`,
+      `opponent=${input.opponent.value?.id ?? 'none'}`
+    ]
+    if (reason) parts.push(`blocked=${reason}`)
+    else if (outcomes.length)
+      parts.push(...outcomes, `record=${game ? `${game.startedAt}/${game.lane}` : 'none'}`)
+    if (given.length)
+      parts.push(`handed back=${given.map((slot) => `${slot}:${handedBack[slot]}`).join(',')}`)
+    return parts.join(' ')
   })
   return { display, reapply }
 }

@@ -1,10 +1,12 @@
 import { QueueKeeper } from '@shared/utils/queue-keeper'
+import { AxiosError } from 'axios'
 import { observable, reaction, runInAction } from 'mobx'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { LogMessageFormatter } from '../logger-factory/log-message-formatter'
 import { getLiveQueryStage } from './computed-state'
 import type { OngoingGameMainContext } from './context'
-import { OngoingGameDraftHistoryLoader } from './draft-history-loader'
+import { DraftOwnAccountLinks, OngoingGameDraftHistoryLoader } from './draft-history-loader'
 import { OngoingHistoryPages } from './history-pages'
 import { OngoingGameMatchHistoryLoader } from './match-history-loader'
 
@@ -81,8 +83,10 @@ function harness(source: 'sgp' | 'lcu' = 'sgp') {
   const lcuApi = vi.fn().mockResolvedValue({ data: { games: { games: [] } } })
   const queueKeeper = new QueueKeeper([{ id: 'match-history', options: { concurrency: 2 } }])
   const connection = observable({ isConnected: true, auth: { region: 'NA', rsoPlatformId: 'NA1' } })
-  const token = observable({ isTokenReady: true })
+  const token = observable({ isTokenReady: true, availability: { sgpServerId: 'NA1' } })
+  const links = new DraftOwnAccountLinks()
   const sendEvent = vi.fn()
+  const warn = vi.fn()
   const disposers: Array<() => void> = []
   const context = {
     settings,
@@ -94,7 +98,8 @@ function harness(source: 'sgp' | 'lcu' = 'sgp') {
       api: { matchHistoryQuery: { getMatchHistorySummaryByPlayerPuuid: sgpApi } }
     },
     ipc: { sendEvent },
-    logger: { warn: vi.fn() },
+    logger: { warn },
+    draftOwnAccountLinks: links,
     mobxUtils: {
       reaction: (...args: Parameters<typeof reaction>) => disposers.push(reaction(...args))
     }
@@ -121,6 +126,8 @@ function harness(source: 'sgp' | 'lcu' = 'sgp') {
     queueKeeper,
     connection,
     token,
+    links,
+    warn,
     sendEvent
   }
 }
@@ -977,5 +984,159 @@ describe('anonymous ranked drafts: only the local player’s own history', () =>
     expect(h.sendEvent).toHaveBeenCalledWith('ongoing-game-main', 'draft-match-history-clear')
     expect(h.state.draftMatchHistory['player-2'].queueId).toBe(440)
     expect(h.sgpApi.mock.calls.map((call) => call[1].tag)).toEqual(['q_440', 'q_420'])
+  })
+
+  describe('the user’s own other accounts ("these are mine too")', () => {
+    it.each([420, 440] as const)(
+      'reads a ticked account of this server exactly like the logged-in one in queue %s',
+      async (queueId) => {
+        const h = anonymous(queueId)
+        h.links.set([
+          { puuid: 'own-b', sgpServerId: 'NA1' },
+          // Ticked while logged in elsewhere: another server's account is not read here.
+          { puuid: 'own-euw', sgpServerId: 'EUW1' },
+          { puuid: '', sgpServerId: 'NA1' },
+          { puuid: 'player-2', sgpServerId: 'NA1' }
+        ])
+        h.loader.watch()
+        await flush()
+        const other = queueId === 420 ? 440 : 420
+        expect(
+          h.sgpApi.mock.calls.map((call) => `${call[0]} ${call[1].tag} ${call[1].count}`).toSorted()
+        ).toEqual(
+          [
+            `own-b q_${queueId} 50`,
+            `own-b q_${other} 50`,
+            `player-2 q_${queueId} 50`,
+            `player-2 q_${other} 50`
+          ].toSorted()
+        )
+        expect(Object.keys(h.state.draftMatchHistory).toSorted()).toEqual(['own-b', 'player-2'])
+        expect(h.state.draftMatchHistoryLoadingState).toEqual({
+          'player-2': 'loaded',
+          'own-b': 'loaded'
+        })
+        expect(JSON.stringify(h.sgpApi.mock.calls.map((call) => call[0]))).not.toContain(
+          'obfuscated'
+        )
+      }
+    )
+
+    it('reads nobody else as long as nothing is ticked, whatever accounts were logged in here', async () => {
+      const h = anonymous(420)
+      h.loader.watch()
+      await flush()
+      expect(new Set(h.sgpApi.mock.calls.map((call) => call[0]))).toEqual(new Set(['player-2']))
+    })
+
+    it('starts reading the moment an account is ticked and drops it the moment it is unticked', async () => {
+      const h = anonymous(420)
+      h.loader.watch()
+      await flush()
+      h.sgpApi.mockClear()
+      h.sendEvent.mockClear()
+
+      h.links.set([{ puuid: 'own-b', sgpServerId: 'NA1' }])
+      await flush()
+      expect(h.sgpApi.mock.calls.map((call) => call[0])).toEqual(['own-b', 'own-b'])
+      // The logged-in account's own record is left as it was: nothing is read twice.
+      expect(h.sendEvent).not.toHaveBeenCalledWith('ongoing-game-main', 'draft-match-history-clear')
+
+      const pending = deferred<any>()
+      h.sgpApi.mockImplementation(() => pending.promise)
+      h.links.set([
+        { puuid: 'own-b', sgpServerId: 'NA1' },
+        { puuid: 'own-c', sgpServerId: 'NA1' }
+      ])
+      await flush()
+      expect(h.state.draftMatchHistoryLoadingState['own-c']).toBe('loading')
+      h.links.set([])
+      await flush()
+      expect(Object.keys(h.state.draftMatchHistory)).toEqual(['player-2'])
+      expect(h.state.draftMatchHistoryLoadingState).toEqual({ 'player-2': 'loaded' })
+      for (const puuid of ['own-b', 'own-c'])
+        expect(h.sendEvent).toHaveBeenCalledWith(
+          'ongoing-game-main',
+          'draft-match-history-removed',
+          puuid
+        )
+      // An answer that arrives after the untick is not taken.
+      pending.resolve({ data: { games: [{ json: { gameId: 9, queueId: 420 } }] } })
+      await flush()
+      expect(Object.keys(h.state.draftMatchHistory)).toEqual(['player-2'])
+    })
+
+    it('leaves alone a ticked account that somebody is playing in this very champion select', async () => {
+      const h = anonymous(440)
+      h.links.set([{ puuid: 'player-0', sgpServerId: 'NA1' }])
+      h.loader.watch()
+      await flush()
+      expect(new Set(h.sgpApi.mock.calls.map((call) => call[0]))).toEqual(new Set(['player-2']))
+    })
+
+    it('reads no other account while the server is not known', async () => {
+      const h = anonymous(420)
+      runInAction(() => {
+        h.token.availability.sgpServerId = ''
+      })
+      h.links.set([{ puuid: 'own-b', sgpServerId: '' }])
+      h.loader.watch()
+      await flush()
+      expect(new Set(h.sgpApi.mock.calls.map((call) => call[0]))).toEqual(new Set(['player-2']))
+    })
+
+    it('writes no account id and no address to the log when a history request fails', async () => {
+      const h = anonymous(420)
+      const ticked = '11111111-2222-3333-4444-555555555555'
+      h.links.set([{ puuid: ticked, sgpServerId: 'NA1' }])
+      // Every request fails the way the regional service fails: the address names the account.
+      h.sgpApi.mockImplementation(async (id: string) => {
+        const error = new AxiosError(
+          'Request failed with status code 503',
+          'ERR_BAD_RESPONSE',
+          {
+            method: 'get',
+            url: `https://example.invalid/match-history-query/v1/products/lol/player/${id}/SUMMARY`
+          } as never,
+          undefined,
+          { status: 503, statusText: 'Service Unavailable', data: { puuid: id } } as never
+        )
+        throw error
+      })
+      h.loader.watch()
+      await flush()
+      await flush()
+      expect(h.state.draftMatchHistoryLoadingState).toEqual({
+        'player-2': 'error',
+        [ticked]: 'error'
+      })
+      // The lines exactly as the app's own log formatter writes them.
+      const lines = h.warn.mock.calls.map((call) =>
+        new LogMessageFormatter().objectsToString(...call)
+      )
+      expect(lines).toHaveLength(2)
+      for (const line of lines) {
+        expect(line).toContain('sgp')
+        expect(line).toContain('queue=420')
+        expect(line).toContain('503')
+        expect(line).not.toContain(ticked)
+        expect(line).not.toContain('player-2')
+        expect(line).not.toMatch(/https?:|match-history-query|\/player\//)
+      }
+    })
+
+    it('adds the ticked accounts to a five-stack draft under the mode’s own queue rules', async () => {
+      const h = harness()
+      h.links.set([{ puuid: 'own-b', sgpServerId: 'NA1' }])
+      h.loader.watch()
+      await flush()
+      const calls = h.sgpApi.mock.calls.filter((call) => call[0] === 'own-b')
+      // The mode itself first; solo queue only because the account has no games of the mode.
+      expect(calls.map((call) => [call[1].tag, call[1].count])).toEqual([
+        ['q_710', 50],
+        ['q_420', 30]
+      ])
+      expect(Object.keys(h.state.draftMatchHistory)).toHaveLength(11)
+    })
   })
 })

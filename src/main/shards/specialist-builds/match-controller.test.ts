@@ -291,11 +291,12 @@ describe('Zed99 in-game reference', () => {
     expect(controller.state.current).toBeNull()
   })
 
-  it('stays out of spectate, other maps or modes, other roles and other champions', () => {
+  it('stays out of spectate, other maps or modes and other champions, and needs a known lane to recover without a draft', () => {
     const controller = new SpecialistMatchController()
     const input = match()
     const data = input.flow.gameData
     controller.update(input)
+    expect(controller.state.current).toMatchObject({ lane: 'middle', opponent: 13 })
     controller.update({ ...input, phase: 'WatchInProgress' })
     expect(controller.state.current).toBeNull()
     data.queue.gameMode = 'KIWI'
@@ -306,14 +307,230 @@ describe('Zed99 in-game reference', () => {
     controller.update(input)
     expect(controller.state.current).toBeNull()
     input.flow.map.id = 11
-    data.teamTwo[0] = seat('self', 238, 'JUNGLE')
-    controller.update(input)
-    expect(controller.state.current).toBeNull()
     data.teamTwo[0] = seat('self', 13, 'MIDDLE')
     controller.update(input)
     expect(controller.state.current).toBeNull()
     data.teamTwo[0] = seat('self', 238, '')
     controller.update(input)
     expect(controller.state.current).toBeNull()
+  })
+})
+
+// The roster of match() with the local Zed in another position.
+function laneMatch(position: string, phase: GameflowPhase = 'InProgress') {
+  const input = match(phase)
+  input.flow.gameData.teamTwo = [
+    seat('self', 238, position),
+    seat('ally', 84, position === 'TOP' ? 'MIDDLE' : 'TOP')
+  ]
+  return input
+}
+
+describe('Zed99 in-game reference outside mid', () => {
+  it.each([
+    ['TOP', 'top', 86],
+    ['JUNGLE', 'jungle', 64],
+    ['BOTTOM', 'bottom', 22],
+    ['UTILITY', 'utility', 267]
+  ] as const)(
+    'recovers a %s Zed opened in the middle of a game with the one enemy of that lane',
+    (position, lane, enemy) => {
+      const controller = new SpecialistMatchController()
+      controller.update(laneMatch(position, 'Reconnect'))
+      expect(controller.state.current).toMatchObject({
+        lane,
+        opponent: enemy,
+        reason: 'assigned',
+        enemies: [86, 64, 13, 22, 267]
+      })
+    }
+  )
+
+  it('carries a top-lane draft through loading and lets the live roster confirm the top enemy', () => {
+    const controller = new SpecialistMatchController()
+    const picks = draft()
+    picks.draft!.myTeam[0].assignedPosition = 'top'
+    controller.update(picks)
+    // What the champ select card had guessed for the top lane.
+    controller.rememberDraft(71, 13)
+    controller.update(loading())
+    expect(controller.state.current).toMatchObject({ lane: 'top', opponent: 13, reason: 'pending' })
+    controller.update(laneMatch('TOP'))
+    expect(controller.state.current).toMatchObject({
+      lane: 'top',
+      opponent: 86,
+      reason: 'assigned'
+    })
+    controller.update(loading('Reconnect'))
+    expect(controller.state.current).toMatchObject({ lane: 'top', opponent: 86, reason: 'pending' })
+  })
+
+  it('carries only a locked seat of my lane out of champ select, never the enemy of another lane', () => {
+    const controller = new SpecialistMatchController()
+    const picks = draft()
+    picks.draft!.myTeam[0].assignedPosition = 'top'
+    picks.draft!.theirTeam[0].assignedPosition = 'top'
+    picks.draft!.theirTeam[1].assignedPosition = 'middle'
+    controller.update(picks)
+    controller.update(loading())
+    expect(controller.state.current).toMatchObject({ lane: 'top', opponent: 86, reason: 'pending' })
+
+    const hovering = new SpecialistMatchController()
+    picks.draft!.actions[0][1].completed = false
+    hovering.update(picks)
+    hovering.rememberDraft(71, 13)
+    hovering.update(loading())
+    expect(hovering.state.current).toMatchObject({ lane: 'top', opponent: null, enemies: [13] })
+  })
+
+  it('keeps the card for a game without lanes once its champ select was seen, and only then', () => {
+    const controller = new SpecialistMatchController()
+    const picks = draft()
+    picks.draft!.myTeam[0].assignedPosition = ''
+    controller.update(picks)
+    controller.rememberDraft(71, 13)
+    controller.update(loading())
+    expect(controller.state.current).toMatchObject({ lane: null, opponent: 13, reason: 'pending' })
+    const live = match()
+    for (const player of [...live.flow.gameData.teamOne, ...live.flow.gameData.teamTwo])
+      player.selectedPosition = 'NONE'
+    controller.update(live)
+    expect(controller.state.current).toMatchObject({
+      lane: null,
+      opponent: 13,
+      reason: 'pending',
+      enemies: [86, 64, 13, 22, 267]
+    })
+    const opened = new SpecialistMatchController()
+    opened.update(live)
+    expect(opened.state.current).toBeNull()
+  })
+
+  it('trusts the live seat over the draft, and gives up the lane when two allies claim it', () => {
+    const controller = new SpecialistMatchController()
+    controller.update(draft())
+    controller.update(laneMatch('TOP'))
+    expect(controller.state.current).toMatchObject({
+      lane: 'top',
+      opponent: 86,
+      reason: 'assigned'
+    })
+    const doubled = laneMatch('TOP')
+    doubled.flow.gameData.teamTwo[1].selectedPosition = 'TOP'
+    controller.update(doubled)
+    expect(controller.state.current).toMatchObject({ lane: null, opponent: 86, reason: 'pending' })
+  })
+
+  it('keeps the lane the player switched to in champion select, with the enemy of that lane', () => {
+    const controller = new SpecialistMatchController()
+    const picks = draft()
+    picks.draft!.myTeam[0].assignedPosition = 'top'
+    controller.update(picks)
+    // The card followed mid (the lane switch in the matchup panel) and settled on the enemy mid.
+    controller.rememberDraft(71, 13, null, 'middle')
+    controller.update(loading())
+    expect(controller.state.current).toMatchObject({
+      lane: 'middle',
+      opponent: 13,
+      reason: 'pending'
+    })
+    // The client still calls the seat top, as it did when the lane was chosen. The ally it
+    // calls mid is the one the player traded with, not a second claim on the lane.
+    controller.update(laneMatch('TOP'))
+    expect(controller.state.current).toMatchObject({
+      lane: 'middle',
+      opponent: 13,
+      reason: 'assigned'
+    })
+    controller.update(loading('Reconnect'))
+    controller.update(laneMatch('TOP'))
+    expect(controller.state.current).toMatchObject({
+      lane: 'middle',
+      opponent: 13,
+      reason: 'assigned'
+    })
+  })
+
+  it('follows the client again once its own data names another lane for the seat', () => {
+    const controller = new SpecialistMatchController()
+    const picks = draft()
+    picks.draft!.myTeam[0].assignedPosition = 'top'
+    controller.update(picks)
+    controller.rememberDraft(71, 13, null, 'middle')
+    controller.update(laneMatch('TOP'))
+    expect(controller.state.current).toMatchObject({ lane: 'middle', opponent: 13 })
+    // The client moved the seat itself: news the earlier choice knew nothing about.
+    controller.update(laneMatch('JUNGLE'))
+    expect(controller.state.current).toMatchObject({
+      lane: 'jungle',
+      opponent: 64,
+      reason: 'assigned'
+    })
+    // The dropped choice does not come back while the seat is loading again.
+    const reloading = laneMatch('JUNGLE')
+    reloading.flow.gameData.teamTwo[0].selectedPosition = ''
+    controller.update(reloading)
+    expect(controller.state.current).toMatchObject({ lane: 'jungle', opponent: 64 })
+  })
+
+  it('reads the locked draft for the chosen lane at once, without waiting for another push', () => {
+    const controller = new SpecialistMatchController()
+    const picks = draft()
+    picks.draft!.myTeam[0].assignedPosition = 'top'
+    picks.draft!.theirTeam[0].assignedPosition = 'top'
+    picks.draft!.theirTeam[1].assignedPosition = 'middle'
+    controller.update(picks)
+    controller.rememberDraft(71, 13, null, 'middle')
+    // Seen from the top seat the enemy mid is "another lane". Seen from the chosen lane it is mine.
+    controller.update(loading())
+    expect(controller.state.current).toMatchObject({
+      lane: 'middle',
+      opponent: 13,
+      reason: 'pending'
+    })
+  })
+
+  it('takes a lane equal to the seat, for another game or not a lane at all as no choice', () => {
+    const picks = draft()
+    picks.draft!.myTeam[0].assignedPosition = 'top'
+    // The card simply followed the client's lane: the live seat still wins.
+    const same = new SpecialistMatchController()
+    same.update(picks)
+    same.rememberDraft(71, 13, null, 'top')
+    same.update(match())
+    expect(same.state.current).toMatchObject({ lane: 'middle', opponent: 13, reason: 'assigned' })
+    for (const [gameId, lane] of [
+      [70, 'middle'],
+      [71, 'roam'],
+      [71, null]
+    ] as const) {
+      const controller = new SpecialistMatchController()
+      controller.update(picks)
+      controller.rememberDraft(gameId, 13, null, lane)
+      controller.update(laneMatch('TOP'))
+      expect(controller.state.current).toMatchObject({ lane: 'top', opponent: 86 })
+    }
+  })
+
+  it('logs the in-game card once per change, with game and champion numbers only', () => {
+    const lines: string[] = []
+    const controller = new SpecialistMatchController((line) => lines.push(line))
+    controller.update(draft())
+    controller.rememberDraft(71, 13)
+    expect(lines).toEqual([])
+    controller.update(loading())
+    controller.update(loading())
+    controller.update(match())
+    controller.update(match())
+    controller.preview(71, 86)
+    controller.update({ ...match(), phase: 'WaitingForStats' })
+    controller.update({ ...match(), phase: 'WaitingForStats' })
+    expect(lines).toEqual([
+      'In-game card: game=71 lane=middle opponent=13 reason=pending',
+      'In-game card: game=71 lane=middle opponent=13 reason=assigned',
+      'In-game card: game=71 lane=middle opponent=86 reason=preview',
+      'In-game card hidden'
+    ])
+    expect(lines.join()).not.toContain('self')
   })
 })

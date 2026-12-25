@@ -3,6 +3,8 @@ import { vi } from 'vitest'
 
 import type { StorageMainContext } from './context'
 import { StorageDatabaseLifecycle } from './database-lifecycle'
+import { DraftAdviceRecordEntity } from './entities/DraftAdviceRecord'
+import { DraftOwnAccountEntity } from './entities/DraftOwnAccount'
 import { EncounteredGame } from './entities/EncounteredGame'
 import { RankLogEntry } from './entities/RankLogEntry'
 import { StorageLolpsSchemaLifecycle } from './lolps-schema-lifecycle'
@@ -47,7 +49,7 @@ export async function createTestDataSource(
     type: 'better-sqlite3',
     database: ':memory:',
     synchronize: false,
-    entities: [EncounteredGame, RankLogEntry]
+    entities: [EncounteredGame, RankLogEntry, DraftOwnAccountEntity, DraftAdviceRecordEntity]
   })
   if (schema.official) {
     await new StorageDatabaseLifecycle(context).initialize(dataSource)

@@ -30,7 +30,7 @@
         v-if="target"
         class="shrink-0"
         :class="target.reason === 'pending' ? 'caution' : 'muted'"
-        >{{ t('opgg.specialist.reason.' + target.reason) }}</span
+        >{{ reasonLabel }}</span
       >
       <span v-else class="muted min-w-0 truncate">{{ waiting }}</span>
       <template v-if="inGame && featured">
@@ -93,6 +93,7 @@
       </div>
     </div>
 
+    <div v-if="laneNote" class="caution mt-1" role="note">{{ laneNote }}</div>
     <slot :opponent="opponent" :featured="featured" />
     <div v-if="draftReference" class="accent mt-1 flex items-center gap-2">
       <span>{{ t('opgg.specialist.live.saved', { when: dateTime(draftReference) }) }}</span>
@@ -158,6 +159,7 @@
       <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1">
         <span class="muted">{{ dateTime(featured.startedAt, false) }}</span>
         <span v-if="featured.patch" class="muted">{{ featured.patch }}</span>
+        <span v-if="laneTag" class="muted">{{ laneTag }}</span>
         <span :class="featured.won ? 'won' : 'lost'">{{
           t(featured.won ? 'opgg.specialist.win' : 'opgg.specialist.loss')
         }}</span>
@@ -226,10 +228,7 @@
           />
         </template>
       </div>
-      <div
-        v-if="featured !== rows[0] || !featured.runes || !featured.purchases || older"
-        class="caution"
-      >
+      <div v-if="skipped || !featured.runes || !featured.purchases || older" class="caution">
         {{ note }}
       </div>
     </div>
@@ -240,6 +239,8 @@
       :featured="featured"
       :opponent="opponent"
       :reason="target.reason"
+      :reason-label="reasonLabel"
+      :lane="knownLane"
       :catalogue="catalogue"
       :status="status"
       :name="name"
@@ -256,7 +257,11 @@
 <script setup lang="ts">
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
 import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resource'
-import type { SpecialistHistory } from '@shared/shards/specialist-builds'
+import {
+  SPECIALIST_FALLBACK_LANE,
+  type SpecialistHistory,
+  type SpecialistLane
+} from '@shared/shards/specialist-builds'
 import { ChevronDown, ChevronUp } from '@vicons/ionicons5'
 import { useTranslation } from 'i18next-vue'
 import { NButton, NDropdown, NIcon, NSpin, NTooltip } from 'naive-ui'
@@ -271,7 +276,8 @@ import {
   earlyComponents,
   labelFor,
   type matchupGames,
-  milestones
+  milestones,
+  newerSkipped
 } from './build-view'
 
 const props = defineProps<{
@@ -280,7 +286,12 @@ const props = defineProps<{
   target: SpecialistOpponent | null
   enemyIds: number[]
   manual: number
-  pendingMid: boolean
+  /** The player's own lane in this game. Null while nothing names one. */
+  lane: SpecialistLane | null
+  /** `lane` is only the fallback used for a guess: nothing named the player's lane. */
+  assumedLane?: boolean
+  /** The enemy seat in the player's lane is known but has not locked a champion. */
+  pendingLane: boolean
   matchup: ReturnType<typeof matchupGames>
   inGame?: boolean
   selected?: boolean
@@ -299,6 +310,31 @@ const name = (kind: IconKind | 'champion', id: number) =>
 const opponent = computed(() => (props.target ? name('champion', props.target.id) : ''))
 const rows = computed(() => props.matchup.rows)
 const featured = computed(() => props.matchup.featured)
+const laneName = (lane: SpecialistLane) => t('opgg.specialist.lanes.' + lane)
+// The lane the player is known to hold. An assumed lane proves nothing about the record.
+const knownLane = computed(() => (props.assumedLane ? null : props.lane))
+const reasonLabel = computed(() => {
+  if (!props.target) return ''
+  return props.assumedLane && props.target.reason === 'predicted'
+    ? t('opgg.specialist.reason.assumed', {
+        lane: laneName(props.lane ?? SPECIALIST_FALLBACK_LANE)
+      })
+    : t('opgg.specialist.reason.' + props.target.reason)
+})
+// Records are matched by opponent only, so say when the shown game was played in another lane.
+const laneNote = computed(() => {
+  const game = featured.value
+  if (!game || !knownLane.value || game.lane === knownLane.value) return ''
+  return t('opgg.specialist.otherLane', {
+    lane: laneName(game.lane),
+    mine: laneName(knownLane.value)
+  })
+})
+// With no lane of the player's to compare against, name the lane of the game instead.
+const laneTag = computed(() =>
+  featured.value && !knownLane.value ? laneName(featured.value.lane) : ''
+)
+const skipped = computed(() => newerSkipped(rows.value, featured.value))
 const options = computed(() => [
   { key: 0, label: t('opgg.specialist.follow') },
   ...props.enemyIds.map((id) => ({
@@ -331,17 +367,15 @@ const status = computed(() => {
     time: dateTime(data.checkedAt / 1000)
   })
 })
-const waiting = computed(() =>
-  props.inGame
-    ? t(props.enemyIds.length ? 'opgg.specialist.live.choose' : 'opgg.specialist.live.wait')
-    : t(
-        props.pendingMid
-          ? 'opgg.specialist.pendingMid'
-          : props.enemyIds.length
-            ? 'opgg.specialist.unconfirmed'
-            : 'opgg.specialist.wait'
-      )
-)
+const waiting = computed(() => {
+  if (props.inGame)
+    return t(props.enemyIds.length ? 'opgg.specialist.live.choose' : 'opgg.specialist.live.wait')
+  if (props.pendingLane)
+    return t('opgg.specialist.pendingLane', {
+      lane: laneName(props.lane ?? SPECIALIST_FALLBACK_LANE)
+    })
+  return t(props.enemyIds.length ? 'opgg.specialist.unconfirmed' : 'opgg.specialist.wait')
+})
 const emptyMessage = computed(() => {
   if (loading.value) return t('opgg.specialist.loading')
   if (cached.value) return t('opgg.specialist.noCachedMatch', { champion: opponent.value })
@@ -389,13 +423,13 @@ const liveNote = computed(() => {
     return t('opgg.specialist.live.conflict')
   if (!featured.value?.purchases?.length) return t('opgg.specialist.noOrder')
   if (!path.value.buys.length) return t('opgg.specialist.live.noMajor')
-  if (!props.selected && featured.value !== rows.value[0]) return t('opgg.specialist.live.previous')
+  if (!props.selected && skipped.value) return t('opgg.specialist.live.previous')
   if (!featured.value.patch) return t('opgg.specialist.live.patchUnknown')
   if (older.value) return t('opgg.specialist.live.older')
   return ''
 })
 const note = computed(() => {
-  if (featured.value !== rows.value[0]) return t('opgg.specialist.newerIncomplete')
+  if (skipped.value) return t('opgg.specialist.newerIncomplete')
   if (!featured.value?.runes || !featured.value?.purchases) return t('opgg.specialist.incomplete')
   return t('opgg.specialist.oldPatch')
 })

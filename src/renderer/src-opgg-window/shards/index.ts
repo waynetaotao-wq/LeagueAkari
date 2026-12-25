@@ -5,6 +5,7 @@ import { AppCommonRenderer } from '@renderer-shared/shards/app-common'
 import { AutoChampConfigRenderer } from '@renderer-shared/shards/auto-champ-config'
 import { AutoSelectRenderer } from '@renderer-shared/shards/auto-select'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
+import { DraftJournalRenderer } from '@renderer-shared/shards/draft-journal'
 import { ExtraAssetsRenderer } from '@renderer-shared/shards/extra-assets'
 import { FeatureGatingRenderer } from '@renderer-shared/shards/feature-gating'
 import { AkariIpcRenderer } from '@renderer-shared/shards/ipc'
@@ -31,6 +32,8 @@ manager.use(AppCommonRenderer)
 manager.use(AutoChampConfigRenderer)
 manager.use(AutoSelectRenderer)
 manager.use(ChampionDataRenderer)
+// [lolps] 只接收选人助手的精简建议（顶部那一条），不需要账号和记录
+manager.use(DraftJournalRenderer, { panel: false })
 manager.use(ExtraAssetsRenderer)
 manager.use(FeatureGatingRenderer)
 manager.use(KeyboardShortcutsRenderer)

@@ -1,9 +1,24 @@
+import { LANE_ORDER, type LaneName } from '@shared/utils/lane-assignment'
+
 export const SPECIALIST_BUILDS_MAIN_NAMESPACE = 'specialist-builds-main'
+
+export type SpecialistLane = LaneName
+
+/** Used for the guess only when neither the matchup panel nor the client names a lane. */
+export const SPECIALIST_FALLBACK_LANE: SpecialistLane = 'middle'
+
+/** Client spellings such as `MIDDLE` or `utility`. Anything else, `NONE` included, is unknown. */
+export function specialistLane(value: unknown): SpecialistLane | null {
+  const lane = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  return (LANE_ORDER as readonly string[]).includes(lane) ? (lane as SpecialistLane) : null
+}
 
 /** Local, match-scoped viewing state. Never sent to either history provider. */
 export interface SpecialistMatch {
   gameId: number
   enemies: number[]
+  /** The local player's lane in this game. Null while the client names none. */
+  lane: SpecialistLane | null
   opponent: number | null
   reason: 'assigned' | 'pending' | 'preview'
   startedAt: number | null
@@ -29,6 +44,9 @@ export interface SpecialistGame {
   duration: number
   patch: string | null
   source: SpecialistSource
+  /** The lane the tracked player held in that game. Records stored before 2026-12-24 are mid. */
+  lane: SpecialistLane
+  /** The one enemy in that same lane. */
   opponentId: number
   side: 'BLUE' | 'RED'
   won: boolean

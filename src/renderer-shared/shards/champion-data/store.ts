@@ -15,7 +15,9 @@ export const useChampionDataStore = defineStore('shard:champion-data-renderer', 
       position: 'top',
       region: 'kr',
       tier: 'emerald_plus'
-    } as ChampionDataPreferences
+    } as ChampionDataPreferences,
+    // [lolps] 对位数据不够时是否改用别的人群（主进程 state.ts 同名设置）。
+    widenMatchupPopulation: true
   })
   const availability = shallowRef<ChampionDataSourceAvailability>({
     preferredSource: 'opgg',

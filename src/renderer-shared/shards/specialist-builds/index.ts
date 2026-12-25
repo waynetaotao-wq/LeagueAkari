@@ -3,6 +3,7 @@ import {
   SPECIALIST_BUILDS_MAIN_NAMESPACE,
   type SpecialistHistory,
   type SpecialistHistoryUpdate,
+  type SpecialistLane,
   type SpecialistReference
 } from '@shared/shards/specialist-builds'
 
@@ -22,13 +23,20 @@ export class SpecialistBuildsRenderer {
     await this._sync.sync(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'match', useSpecialistMatchStore())
   }
 
-  rememberDraft(gameId: number, opponent: number, startedAt: number | null) {
+  /** `lane`: the lane the champ select card followed, or null when it was only guessing. */
+  rememberDraft(
+    gameId: number,
+    opponent: number,
+    startedAt: number | null,
+    lane: SpecialistLane | null
+  ) {
     return this._ipc.call<void>(
       SPECIALIST_BUILDS_MAIN_NAMESPACE,
       'rememberDraft',
       gameId,
       opponent,
-      startedAt
+      startedAt,
+      lane
     )
   }
 

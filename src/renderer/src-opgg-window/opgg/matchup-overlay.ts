@@ -1,5 +1,8 @@
+import { MATCHUP_LOADOUT_SECTIONS, type MatchupPopulation } from '@shared/types/counter-intel'
 import type { LaneName } from '@shared/utils/lane-assignment'
 import { shallowRef } from 'vue'
+
+import { restoreRecipe } from './utils/recipe-restore'
 
 /**
  * [lolps] 对位覆盖状态（模块单例）
@@ -51,6 +54,13 @@ export interface MatchupOverlayMeta {
 }
 
 export const matchupOverlayMeta = shallowRef<MatchupOverlayMeta | null>(null)
+
+/**
+ * 这份 overlay 的统计实际属于哪个人群。只在主进程改用了别的人群（所选人群样本不足，或数据
+ * 不全）时有值；为 null 表示就是 identity 里所选的大区、段位和补丁。胜率、场次和各区块都属于
+ * 这个人群。
+ */
+export const matchupOverlayPopulation = shallowRef<MatchupPopulation | null>(null)
 
 export type MatchupLoadoutSource = 'OP.GG' | 'OP.GG+BZ' | 'BZ'
 
@@ -125,14 +135,8 @@ export function requestMatchupRefresh() {
   matchupRefreshGeneration.value += 1
 }
 
-const MATCHUP_LOADOUT_REQUIRED_SECTIONS = [
-  'summoner_spells',
-  'runes',
-  'starter_items',
-  'boots',
-  'core_items',
-  'last_items'
-] as const
+/** 与主进程判断「六项齐全」用同一张表（主进程改看别的人群时只用齐全的那一档）。 */
+const MATCHUP_LOADOUT_REQUIRED_SECTIONS = MATCHUP_LOADOUT_SECTIONS
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -182,6 +186,7 @@ export function hasCompleteMatchupLoadout(patch: Record<string, unknown> | null)
     !patch ||
     patch.__bzReference === true ||
     patch.__matchupPreviewOnly === true ||
+    patch.__matchupIdsUnverified === true ||
     !MATCHUP_LOADOUT_REQUIRED_SECTIONS.every((section) => section in patch)
   )
     return false
@@ -214,12 +219,66 @@ export function hasCompleteMatchupLoadout(patch: Record<string, unknown> | null)
   return spellsValid && runesValid && itemSectionsValid
 }
 
+/** 客户端当前版本的资料里，这里只看某个编号在不在（窗口的 league-client store 已经同步了它）。 */
+export interface LoadoutCatalogue {
+  items: Record<number, unknown>
+  perks: Record<number, unknown>
+  perkstyles: { styles: Record<number, unknown> }
+  summonerSpells: Record<number, unknown>
+}
+
+/**
+ * [lolps] 一份对位构筑里，当前客户端资料中查不到的符文、符文系、装备和召唤师技能编号（没有则为空）。
+ * 用在取自上个补丁的构筑上：那时还在的东西现在可能已经删掉或换了编号，自动写进客户端会失败或留下
+ * 空格子。有查不到的编号（或客户端资料还没到）时，构筑带上 `__matchupIdsUnverified`，只展示、
+ * 不交给自动配置。装备按写入时的换算（restoreRecipe）查；属性碎片在符文系的 kStatMod 行里。
+ */
+export function findUnknownLoadoutIds(
+  patch: Record<string, unknown>,
+  catalogue: LoadoutCatalogue
+): number[] {
+  const unknown = new Set<number>()
+  const check = (ids: unknown, isKnown: (id: number) => boolean) => {
+    for (const id of Array.isArray(ids) ? ids : [ids]) {
+      if (typeof id === 'number' && !isKnown(id)) unknown.add(id)
+    }
+  }
+  const rows = (section: string) => {
+    const value = patch[section]
+    return Array.isArray(value) ? value.filter(isRecord) : []
+  }
+
+  const treePerks = new Set<number>()
+  for (const style of Object.values(catalogue.perkstyles.styles)) {
+    for (const slot of isRecord(style) && Array.isArray(style.slots) ? style.slots : []) {
+      for (const id of isRecord(slot) && Array.isArray(slot.perks) ? slot.perks : []) {
+        if (typeof id === 'number') treePerks.add(id)
+      }
+    }
+  }
+  const isKnownPerk = (id: number) => id in catalogue.perks || treePerks.has(id)
+  const isKnownItem = (id: number) => restoreRecipe(id) in catalogue.items
+
+  for (const row of rows('summoner_spells')) check(row.ids, (id) => id in catalogue.summonerSpells)
+  for (const row of rows('runes')) {
+    check([row.primary_page_id, row.secondary_page_id], (id) => id in catalogue.perkstyles.styles)
+    check(row.primary_rune_ids, isKnownPerk)
+    check(row.secondary_rune_ids, isKnownPerk)
+    check(row.stat_mod_ids, isKnownPerk)
+  }
+  for (const section of ['starter_items', 'boots', 'core_items', 'last_items']) {
+    for (const row of rows(section)) check(row.ids, isKnownItem)
+  }
+  return [...unknown]
+}
+
 export function setMatchupOverlay(
   patch: Record<string, unknown> | null,
   label = '',
   identity: MatchupOverlayIdentity | null = null,
   meta: MatchupOverlayMeta | null = null,
-  loadoutSource: MatchupLoadoutSource = 'OP.GG'
+  loadoutSource: MatchupLoadoutSource = 'OP.GG',
+  population: MatchupPopulation | null = null
 ) {
   const nextPatch =
     patch && Object.keys(patch).length > 0
@@ -241,6 +300,7 @@ export function setMatchupOverlay(
   matchupOverlay.value = null
   matchupOverlayIdentity.value = nextPatch && identity ? { ...identity } : null
   matchupOverlayMeta.value = nextPatch && identity && meta ? { ...meta } : null
+  matchupOverlayPopulation.value = nextPatch && identity && population ? { ...population } : null
   matchupOverlay.value = nextPatch
   matchupOverlayLabel.value = nextPatch ? label : ''
 }
@@ -304,6 +364,7 @@ export function useMatchupOverlay() {
     matchupOverlayLabel,
     matchupOverlayIdentity,
     matchupOverlayMeta,
+    matchupOverlayPopulation,
     matchupRefreshGeneration,
     resolveMatchupLoadoutSource,
     setMatchupOverlay

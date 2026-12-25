@@ -6,7 +6,8 @@
     :failed="failed"
     :enemy-ids="current.enemies"
     :target="target"
-    :pending-mid="false"
+    :lane="current.lane"
+    :pending-lane="false"
     :manual="current.reason === 'preview' ? (current.opponent ?? 0) : 0"
     :matchup="matchup"
     :selected="matchup.selected"
@@ -77,7 +78,8 @@ const matchup = computed(() =>
     history.value?.games ?? [],
     target.value?.id ?? 0,
     current.value?.startedAt ?? null,
-    history.value?.conflicts
+    history.value?.conflicts,
+    current.value?.lane ?? null
   )
 )
 function onFailure() {

@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
 import {
+  type LoadoutCatalogue,
   type MatchupOverlayIdentity,
   applyMatchupOverlay,
+  findUnknownLoadoutIds,
   formatMatchupLoadoutSuffix,
   getMatchupLoadoutIdentity,
   hasCompleteMatchupLoadout,
@@ -225,5 +227,65 @@ describe('applyMatchupOverlay', () => {
       })
     ).toBe(false)
     expect(hasCompleteMatchupLoadout(null)).toBe(false)
+  })
+})
+
+describe('a build of the previous patch against the client’s current catalogue', () => {
+  const pick = (ids: number[]) => ({ ids, play: 40, win: 20, pick_rate: 1 })
+  const build = {
+    summoner_spells: [pick([4, 14])],
+    runes: [
+      {
+        ...pick([8112]),
+        primary_page_id: 8100,
+        primary_rune_ids: [8112, 8139, 8143, 8106],
+        secondary_page_id: 8200,
+        secondary_rune_ids: [8226, 8210],
+        stat_mod_ids: [5008, 5008, 5011]
+      }
+    ],
+    skill_masteries: [pick([1, 3, 2])],
+    starter_items: [pick([1055, 2003])],
+    boots: [pick([3158])],
+    core_items: [pick([3142, 3042])],
+    last_items: [pick([6694])]
+  }
+  const known = (ids: number[]) => Object.fromEntries(ids.map((id) => [id, { id }]))
+  const catalogue = (): LoadoutCatalogue => ({
+    // 3042 is written as its recipe 3004; the stat shards are listed by the rune trees only.
+    items: known([1055, 2003, 3158, 3142, 3004, 6694]),
+    perks: known([8112, 8139, 8143, 8106, 8226, 8210]),
+    perkstyles: {
+      styles: {
+        8100: { id: 8100, slots: [{ type: 'kStatMod', perks: [5008, 5005] }] },
+        8200: { id: 8200, slots: [{ type: 'kStatMod', perks: [5011, 5001] }] }
+      }
+    },
+    summonerSpells: known([4, 14])
+  })
+
+  it('finds nothing unknown when the client knows every rune, item and spell of the build', () => {
+    expect(findUnknownLoadoutIds(build, catalogue())).toEqual([])
+  })
+
+  it.each([
+    ['an item', (c: LoadoutCatalogue) => delete c.items[6694], [6694]],
+    ['a rune', (c: LoadoutCatalogue) => delete c.perks[8139], [8139]],
+    ['a rune tree', (c: LoadoutCatalogue) => delete c.perkstyles.styles[8200], [8200]],
+    ['a summoner spell', (c: LoadoutCatalogue) => delete c.summonerSpells[14], [14]]
+  ])('names %s the client no longer has', (_what, remove, unknown) => {
+    const current = catalogue()
+    remove(current)
+    expect(findUnknownLoadoutIds(build, current)).toEqual(expect.arrayContaining(unknown))
+  })
+
+  it('cannot vouch for anything while the client’s catalogue is not there', () => {
+    const empty = { items: {}, perks: {}, perkstyles: { styles: {} }, summonerSpells: {} }
+    expect(findUnknownLoadoutIds(build, empty).length).toBeGreaterThan(0)
+  })
+
+  it('keeps a build marked as unchecked out of the automatic loadout', () => {
+    expect(hasCompleteMatchupLoadout(build)).toBe(true)
+    expect(hasCompleteMatchupLoadout({ ...build, __matchupIdsUnverified: true })).toBe(false)
   })
 })

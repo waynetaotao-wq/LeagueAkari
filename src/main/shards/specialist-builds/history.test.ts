@@ -20,6 +20,7 @@ const game = base.games.find((g) => g.startedAt === 1797097531)!
 const {
   startedAt,
   duration,
+  lane,
   side,
   won,
   kills,
@@ -37,6 +38,7 @@ const entry: OpggEntry = {
   summary: {
     startedAt,
     duration,
+    lane,
     side,
     won,
     kills,
@@ -96,6 +98,46 @@ describe('verified history and cross-source matching', () => {
     expect(verifiedHistory(now + 91 * 86400000)).toBeNull()
     expect(verifiedHistory(now - 86400000)).toBeNull()
     expect(recentGames([{ ...game, startedAt: now / 1000 + 100 }, game, game], now)).toEqual([game])
+  })
+
+  it('reads the bundled games as mid games and reads the source again for the other lanes', () => {
+    expect(base.games.every((g) => g.lane === 'middle')).toBe(true)
+    // The sample was filtered to mid: its page index cannot stand for a complete reading.
+    expect(base).toMatchObject({ version: 2, checked: [], nextPage: 1 })
+  })
+
+  it('never joins two records that disagree on the lane he played', async () => {
+    const top: SpecialistGame = { ...deep, lane: 'top', opponentId: 86 }
+    expect(mergeGames([opOnly], [{ ...deep, lane: 'top' }], now)).toEqual([opOnly])
+    expect(mergeGames([game], [top], now)).toEqual([game])
+    const page = { games: [top], checked: [startedAt], count: 1, incomplete: false }
+    const result = await loadLatest(
+      {
+        opgg: { history: async () => [entry], game: vi.fn(async () => opOnly) },
+        deep: { page: async () => page }
+      },
+      [],
+      [],
+      now
+    )
+    // OP.GG calls the same game a mid game. Neither lane opponent is proven.
+    expect(result).toMatchObject({ partial: true, conflicts: [startedAt] })
+    expect(result.checked).not.toContain(startedAt)
+    expect(result.games.every((g) => g.source !== 'both')).toBe(true)
+    const agreed = await loadLatest(
+      {
+        opgg: {
+          history: async () => [{ ...entry, summary: { ...entry.summary, lane: 'top' as const } }],
+          game: vi.fn()
+        },
+        deep: { page: async () => page }
+      },
+      [],
+      [],
+      now
+    )
+    expect(agreed.games).toEqual([{ ...top, source: 'both' }])
+    expect(agreed.conflicts).toEqual([])
   })
 
   it('keeps Chinese labels available before the first successful online lookup', () => {
@@ -359,6 +401,50 @@ describe('cache and lifecycle', () => {
       expect(await loader.load(now)).toEqual(data)
       await writeFile(path, '{broken')
       expect(await loader.load(now)).toBeNull()
+    } finally {
+      await rm(dir, { force: true, recursive: true })
+    }
+  })
+
+  it('loads a cache written before lanes were recorded as mid games and reads the source again', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'akari-specialist-'))
+    try {
+      const path = join(dir, 'history.json')
+      const loader = new HistoryCacheLoader(path)
+      const { lane: _, ...stored } = game
+      await writeFile(
+        path,
+        JSON.stringify({
+          version: 1,
+          catalogue,
+          games: [stored],
+          checked: [startedAt],
+          checkedAt: now,
+          nextPage: 10
+        })
+      )
+      // Its index skipped every game outside mid, so it cannot be resumed.
+      expect(await loader.load(now)).toEqual({
+        version: 2,
+        catalogue,
+        games: [game],
+        checked: [],
+        checkedAt: now,
+        nextPage: 1
+      })
+      const top: SpecialistGame = { ...game, lane: 'top', startedAt: startedAt - 4000 }
+      const current: HistoryCache = {
+        version: 2,
+        catalogue,
+        games: [game, top],
+        checked: [startedAt],
+        checkedAt: now,
+        nextPage: 10
+      }
+      await loader.save(current)
+      expect(await loader.load(now)).toEqual(current)
+      // A build that only knows the first format must refuse this file, not read it as mid games.
+      expect(JSON.parse(await readFile(path, 'utf8')).version).toBe(2)
     } finally {
       await rm(dir, { force: true, recursive: true })
     }

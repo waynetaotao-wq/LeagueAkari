@@ -14,6 +14,7 @@ import { ChampionDataMain } from '@main/shards/champion-data'
 import { ClientInstallationMain } from '@main/shards/client-installation'
 import { ConfigMigrateMain } from '@main/shards/config-migrate'
 import { DesktopFocusMain } from '@main/shards/desktop-focus'
+import { DraftJournalMain } from '@main/shards/draft-journal'
 import { ExtraAssetsMain } from '@main/shards/extra-assets'
 import { FeatureGatingMain } from '@main/shards/feature-gating'
 import { FriendRequestTestMain } from '@main/shards/friend-request-test'
@@ -354,6 +355,7 @@ export function bootstrap() {
     manager.use(RespawnTimerMain)
     manager.use(GameRefocusMain)
     manager.use(DesktopFocusMain)
+    manager.use(DraftJournalMain)
     manager.use(MatchRatingMain)
     manager.use(RankLogMain)
     manager.use(SavedPlayerMain)

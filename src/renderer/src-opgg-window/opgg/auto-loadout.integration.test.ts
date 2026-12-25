@@ -1,19 +1,39 @@
+import type { SpecialistGame, SpecialistHistory } from '@shared/shards/specialist-builds'
+import type { MatchupPopulation } from '@shared/types/counter-intel'
+import axios from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   KeepAlive,
+  type Ref,
+  computed,
   createRenderer,
   defineComponent,
   h,
   nextTick,
   reactive,
-  ssrContextKey
+  ssrContextKey,
+  watch
 } from 'vue'
 
 import { type OpggContext, provideOpgg, useOpgg } from './context'
-import { matchupOverlay, matchupOverlayIdentity } from './matchup-overlay'
+import {
+  hasCompleteMatchupLoadout,
+  matchupOverlay,
+  matchupOverlayIdentity,
+  matchupOverlayPopulation
+} from './matchup-overlay'
 import { useLoadout } from './utils/loadout'
 import OpggCounterIntel from './widgets/counter-intel/OpggCounterIntel.vue'
-import { draftBuild, draftPriors, draftSession } from './widgets/counter-intel/fixtures'
+import {
+  draftBuild,
+  draftCatalogue,
+  draftPartialBuild,
+  draftPriors,
+  draftSession
+} from './widgets/counter-intel/fixtures'
+import { provideDraftObservation } from './widgets/specialist-builds/draft'
+import { useSpecialist } from './widgets/specialist-builds/use-specialist'
+import { type OpggWorkspace, useWorkspaceTab } from './workspace-tab'
 
 // The real provideOpgg() context, the real lane-opponent widget and the real useLoadout() run
 // together here, mounted the way App.vue and OpggView.vue mount them. Only the edges are stand-ins:
@@ -127,6 +147,25 @@ interface WorldOptions {
   detailsDelayMs?: number
   /** During champion select the user is looking at the data tab instead of the 选人助手 tab. */
   dataTabOpen?: boolean
+  /**
+   * Also run the real logic of the Zed99 card (useSpecialist(), which decides whether a slot is
+   * still Zed99's) on the same context. Its public record holds no game until a test adds one.
+   */
+  zed99?: boolean
+  /**
+   * The window's page is created while a champion select is already running (League Akari was
+   * started, or the window was switched on, in the middle of it): the client state set here is
+   * there before anything mounts.
+   */
+  openedDuring?: (client: ClientStage) => void
+}
+
+/** The moves of the stand-in League client that change which champion select is running. */
+interface ClientStage {
+  /** A solo queue champion select in which I am assigned mid and have locked my champion. */
+  enterRanked: (enemies?: number[], gameId?: number) => void
+  /** A champion select of a mode without lanes: no assigned position, no visible enemies. */
+  enterModeSelect: (gameMode: string, championId: number, gameId?: number) => void
 }
 
 function createWorld(options: WorldOptions = {}) {
@@ -143,10 +182,25 @@ function createWorld(options: WorldOptions = {}) {
     itemSetWrites: [] as Array<{ uid: string; title: string }>
   }
   const data = {
+    /** The patches the data source has, newest first; the window follows the newest. */
+    patches: ['16.18'],
+    /** The champions the data source lists (for every mode and lane alike). */
+    listed: [MY_CHAMPION, OTHER_CHAMPION],
     /** The general build of the champion page; a refresh can bring other items. */
     coreItems: [6692, 3142],
     /** Opponents whose matchup sample the main process could not verify. */
     unverified: new Set<number>(),
+    /**
+     * Opponents for which the selected population has a verified build of three sections only
+     * (runes, boots, core items), as is usual while a patch is running.
+     */
+    incomplete: new Set<number>(),
+    /**
+     * Opponents for which another population has a usable build: asked to widen, the main process
+     * answers with the complete build of this population when the selected one's own answer is
+     * refused or incomplete.
+     */
+    widened: new Map<number, MatchupPopulation>(),
     matchupDelayMs: 0,
     /** Keystone the matchup statistics recommend; a refresh can bring another. */
     matchupKeystone: 8112,
@@ -159,10 +213,29 @@ function createWorld(options: WorldOptions = {}) {
     if (method === 'counterIntel/rolePriors') return draftPriors
     if (method === 'counterIntel/matchupBuild') {
       if (data.matchupDelayMs) await wait(data.matchupDelayMs)
-      const built = draftBuild(query)
-      if (data.unverified.has(query.opponentChampionId)) {
-        return { ...built, targetVerified: false, overlay: null, parsedSections: [], meta: null }
+      const opponent = query.opponentChampionId
+      // The main process looks at another population only when it is asked to (`widen`), and only
+      // because the selected one cannot answer with a complete, verified build.
+      const incomplete = data.incomplete.has(opponent)
+      const elsewhere = query.widen ? data.widened.get(opponent) : undefined
+      if (
+        !elsewhere &&
+        !incomplete &&
+        (data.unverified.has(opponent) || data.widened.has(opponent))
+      ) {
+        return {
+          ...draftBuild(query),
+          targetVerified: false,
+          overlay: null,
+          parsedSections: [],
+          meta: null
+        }
       }
+      const built = elsewhere
+        ? draftBuild(query, elsewhere, incomplete ? 'incomplete' : 'refused')
+        : incomplete
+          ? draftPartialBuild(query)
+          : draftBuild(query)
       const runes = (built.overlay!.runes as any[])[0]
       runes.primary_rune_ids = [data.matchupKeystone, ...runes.primary_rune_ids.slice(1)]
       return built
@@ -179,7 +252,9 @@ function createWorld(options: WorldOptions = {}) {
   const championDataStore = reactive({
     settings: {
       preferredSource: 'opgg',
-      preferences: { mode: 'ranked', region: 'kr', tier: 'emerald_plus', position: 'middle' }
+      preferences: { mode: 'ranked', region: 'kr', tier: 'emerald_plus', position: 'middle' },
+      // The stored switch for using another population when the matchup data falls short.
+      widenMatchupPopulation: true
     },
     availability: {
       sources: { opgg: { enabled: true }, lolps: { enabled: true }, qq101: { enabled: true } }
@@ -201,9 +276,12 @@ function createWorld(options: WorldOptions = {}) {
     setPreferredSource: vi.fn(async (source: string) => {
       championDataStore.settings.preferredSource = source
     }),
+    setWidenMatchupPopulation: vi.fn(async (enabled: boolean) => {
+      championDataStore.settings.widenMatchupPopulation = enabled
+    }),
     loadPatches: vi.fn(async (query: any) => {
       await wait(LATENCY_MS)
-      return loaded(['16.18'], query.source)
+      return loaded([...data.patches], query.source)
     }),
     loadOverview: vi.fn(async (query: any) => {
       await wait(LATENCY_MS)
@@ -211,7 +289,7 @@ function createWorld(options: WorldOptions = {}) {
         {
           metadata: metadata(query),
           sections: {
-            champions: [MY_CHAMPION, OTHER_CHAMPION].map((championId) => ({
+            champions: data.listed.map((championId) => ({
               championId,
               position: query.position ?? 'middle',
               performance: noStatistics,
@@ -265,6 +343,7 @@ function createWorld(options: WorldOptions = {}) {
     },
     // LoggerRenderer
     warn: vi.fn(),
+    info: vi.fn(),
     // LeagueClientRenderer: the client's local interface
     writeItemSetsToDisk: vi.fn(async (itemSets: any[]) => {
       await wait(LATENCY_MS)
@@ -318,7 +397,7 @@ function createWorld(options: WorldOptions = {}) {
     }
   })
   mocks.opggStore.mockReturnValue(opggStore)
-  const windowStore = reactive({ show: true, status: 'normal' })
+  const windowStore = reactive({ show: true, status: 'normal', settings: { enabled: true } })
   mocks.windowStore.mockReturnValue(windowStore)
   const lcs = reactive({
     champSelect: {
@@ -331,10 +410,42 @@ function createWorld(options: WorldOptions = {}) {
     chat: { conversations: { championSelect: null as any } },
     gameData: {
       championName: (id: number) => `英雄 ${id}`,
-      summonerSpellName: (id: number) => `技能 ${id}`
+      summonerSpellName: (id: number) => `技能 ${id}`,
+      // The client's current runes, items and spells: a build of the previous patch is checked
+      // against them before it may be written automatically.
+      ...draftCatalogue()
     }
   })
   mocks.leagueClientStore.mockReturnValue(lcs)
+
+  /** The lane the client assigns to me in a ranked champion select. */
+  let myLane = 'middle'
+  const session = (enemies: number[], gameId: number, myChampion = MY_CHAMPION) => {
+    const next = draftSession(enemies, gameId)
+    next.myTeam[0].championId = myChampion
+    next.myTeam[0].assignedPosition = myLane
+    return next
+  }
+  let rankedGameId = 101
+  const stage: ClientStage = {
+    enterRanked(enemies = [], gameId = 101) {
+      rankedGameId = gameId
+      lcs.gameflow.session = {
+        gameData: { gameId: 0, queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5', mapId: 11 } }
+      }
+      lcs.gameflow.phase = 'ChampSelect'
+      lcs.champSelect.session = session(enemies, gameId)
+    },
+    enterModeSelect(gameMode, championId, gameId = 301) {
+      const next: any = session([], gameId, championId)
+      next.myTeam[0].assignedPosition = ''
+      next.theirTeam = []
+      lcs.gameflow.session = { gameData: { gameId: 0, queue: { gameMode, type: gameMode } } }
+      lcs.gameflow.phase = 'ChampSelect'
+      lcs.champSelect.session = next
+    }
+  }
+  options.openedDuring?.(stage)
 
   let context!: OpggContext
   let applyButtons!: ReturnType<typeof useLoadout>
@@ -342,36 +453,94 @@ function createWorld(options: WorldOptions = {}) {
   // OpggView.vue: holds the lane-opponent widget (no v-if) next to the build sections.
   const DataView = defineComponent({
     setup() {
-      context = useOpgg()
       // The 应用 buttons of the rune / spell / item sections call useLoadout() directly.
       applyButtons = useLoadout()
       return () => h(OpggCounterIntel as any, { ref: (el: any) => (widget = el ?? widget) })
     }
   })
   const ChampSelectAssistant = defineComponent({ render: () => null })
-  // App.vue: provideOpgg() at the top; while champion select runs the 选人助手 tab is selected and
-  // the data view is kept alive behind it, unless the user switches back to the data tab.
+  // Reads the context the way any component below App.vue does; not part of the real window.
+  const ContextProbe = defineComponent({
+    setup() {
+      context = useOpgg()
+      return () => null
+    }
+  })
+  // SpecialistMatchups.vue without its template: the whole logic of the Zed99 card (the real
+  // useSpecialist(): the draft rules, the public record, the preview, the import), mounted for
+  // the length of a champion select as App.vue mounts it. Stand-ins: the public record the main
+  // process would hand out (`zed99Games`) and, per test, the client's local interface.
+  const zed99Games: SpecialistGame[] = []
+  let zed99Card: ReturnType<typeof useSpecialist> | null = null
+  const Zed99Card = defineComponent({
+    setup() {
+      zed99Card = useSpecialist()
+      return () => null
+    }
+  })
+  const Zed99Probe = defineComponent({
+    setup() {
+      // SpecialistBuildsRenderer, as far as the card calls it.
+      Object.assign(shards, {
+        getHistory: async (): Promise<SpecialistHistory> => {
+          await wait(LATENCY_MS)
+          return {
+            catalogue: null,
+            games: [...zed99Games],
+            conflicts: [],
+            refreshing: false,
+            checkedAt: Date.now(),
+            opgg: true,
+            deeplol: true,
+            unavailable: false,
+            partial: false
+          }
+        },
+        onHistoryUpdated: () => () => {},
+        rememberDraft: async () => {}
+      })
+      return () =>
+        lcs.gameflow.phase === 'ChampSelect' && !lcs.champSelect.session?.isSpectating
+          ? h(Zed99Card)
+          : null
+    }
+  })
+  // App.vue: provideOpgg() at the top, and the workspace tab from the same useWorkspaceTab() the
+  // real window calls: the data view first (also when the page is created during a champion
+  // select), 选人助手 whenever a champion select is available, the data view again afterwards.
+  // The data view is kept alive behind the other tab. `dataTabOpen` is the user switching back
+  // to the data tab every time the window moves to 选人助手.
+  let workspace!: Ref<OpggWorkspace>
   const app = renderer.createApp({
     setup() {
       provideOpgg()
-      return () =>
-        h(KeepAlive, null, {
-          default: () =>
-            lcs.gameflow.phase === 'ChampSelect' && !options.dataTabOpen
-              ? h(ChampSelectAssistant)
-              : h(DataView)
+      // As in App.vue: what the lane-opponent widget publishes for the Zed99 card.
+      provideDraftObservation()
+      workspace = useWorkspaceTab(computed(() => lcs.gameflow.phase === 'ChampSelect'))
+      if (options.dataTabOpen) {
+        watch(workspace, (tab) => tab === 'champ-select' && (workspace.value = 'data'), {
+          flush: 'sync'
         })
+      }
+      // One root element, never several root nodes: the stand-in renderer above keeps no tree
+      // (nextSibling is always null), and Vue removes a fragment by walking from its first node to
+      // its last through nextSibling. With this renderer that walk never ends, so a test whose
+      // components render a fragment hangs when the fragment is removed or the app is unmounted.
+      return () =>
+        h('div', [
+          h(ContextProbe),
+          ...(options.zed99 ? [h(Zed99Probe)] : []),
+          h(KeepAlive, null, {
+            default: () =>
+              workspace.value === 'champ-select' && lcs.gameflow.phase === 'ChampSelect'
+                ? h(ChampSelectAssistant)
+                : h(DataView)
+          })
+        ])
     }
   })
   app.provide(ssrContextKey, { modules: new Set() })
   app.mount({})
-
-  const session = (enemies: number[], gameId: number, myChampion = MY_CHAMPION) => {
-    const next = draftSession(enemies, gameId)
-    next.myTeam[0].championId = myChampion
-    return next
-  }
-  let rankedGameId = 101
 
   return {
     client,
@@ -380,6 +549,7 @@ function createWorld(options: WorldOptions = {}) {
     shards,
     opggStore,
     windowStore,
+    championDataStore,
     get context() {
       return context
     },
@@ -390,30 +560,36 @@ function createWorld(options: WorldOptions = {}) {
     get widget() {
       return widget.$.setupState
     },
+    /** Whether the lane-opponent widget has been created at all (it lives in the data view). */
+    get widgetCreated() {
+      return widget !== null
+    },
+    /** The workspace tab the window is on. */
+    get workspace() {
+      return workspace.value
+    },
     emit: (event: string) => events[event]?.(),
     unmount: () => app.unmount(),
 
-    /** A solo queue champion select in which I am assigned mid and have locked my champion. */
-    enterRanked(enemies: number[] = [], gameId = 101) {
-      rankedGameId = gameId
-      lcs.gameflow.session = {
-        gameData: { gameId: 0, queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5', mapId: 11 } }
+    ...stage,
+    /** The lane the client assigns to me in the ranked champion selects entered from now on. */
+    assignLane(lane: string) {
+      myLane = lane
+    },
+    /** With `zed99`: the games on the public record, and the Zed99 card while it is mounted. */
+    zed99: {
+      games: zed99Games,
+      get card() {
+        return zed99Card!
       }
-      lcs.gameflow.phase = 'ChampSelect'
-      lcs.champSelect.session = session(enemies, gameId)
+    },
+    /** The user clicks the 英雄数据 tab while champion select is running. */
+    openDataTab() {
+      workspace.value = 'data'
     },
     /** The client pushes the session again (it does so every second) with these enemy picks. */
     enemiesLocked(enemies: number[]) {
       lcs.champSelect.session = session(enemies, rankedGameId)
-    },
-    /** A champion select of a mode without lanes: no assigned position, no visible enemies. */
-    enterModeSelect(gameMode: string, championId: number, gameId = 301) {
-      const next: any = session([], gameId, championId)
-      next.myTeam[0].assignedPosition = ''
-      next.theirTeam = []
-      lcs.gameflow.session = { gameData: { gameId: 0, queue: { gameMode, type: gameMode } } }
-      lcs.gameflow.phase = 'ChampSelect'
-      lcs.champSelect.session = next
     },
     leaveChampSelect() {
       lcs.gameflow.phase = 'Lobby'
@@ -436,7 +612,16 @@ function createWorld(options: WorldOptions = {}) {
     requested: (method: string) =>
       ipcCall.mock.calls
         .filter(([, called]) => called === method)
-        .map(([, , query]) => query.opponentChampionId ?? query.championId)
+        .map(([, , query]) => query.opponentChampionId ?? query.championId),
+    /**
+     * What the window has asked its data source for so far: how often the patch list and the
+     * list of all champions, and which champions' pages, in order.
+     */
+    loads: () => ({
+      patchLists: shards.loadPatches.mock.calls.length,
+      championLists: shards.loadOverview.mock.calls.length,
+      pages: shards.loadDetails.mock.calls.map(([, championId]) => championId)
+    })
   }
 }
 
@@ -470,6 +655,173 @@ afterEach(() => {
   vi.clearAllMocks()
   vi.useRealTimers()
 })
+
+// ---- The Zed99 card (WorldOptions.zed99) ----
+// The card's logic needs two more modules replaced (vitest hoists these calls): the shard that
+// talks to the main process, and the component folder, of which only the two functions the
+// logic uses are kept so that no card template is loaded.
+vi.mock('@renderer-shared/shards/specialist-builds', () => ({
+  SpecialistBuildsRenderer: class {}
+}))
+vi.mock('@renderer-shared/components/specialist-builds', async () => ({
+  matchupGames: (await import('@renderer-shared/components/specialist-builds/build-view'))
+    .matchupGames,
+  useSpecialistHistory: (await import('@renderer-shared/components/specialist-builds/use-history'))
+    .useSpecialistHistory
+}))
+
+const ZED_GAME_ID = 101
+const runeRow = (...perks: number[]) => ({ perks, type: 'kMixedRegularSplashable' })
+const shardRow = (...perks: number[]) => ({ perks, type: 'kStatMod' })
+/** The two rune trees of the draft catalogue, complete enough to check a page against. */
+const ZED_STYLES = {
+  8100: {
+    id: 8100,
+    allowedSubStyles: [8200],
+    slots: [
+      { type: 'kKeyStone', perks: [8112, 8128] },
+      runeRow(8139),
+      runeRow(8143),
+      runeRow(8106),
+      shardRow(5008, 5005),
+      shardRow(5008, 5010),
+      shardRow(5011, 5001)
+    ]
+  },
+  8200: { id: 8200, slots: [runeRow(8226), runeRow(8210), runeRow(8999)] }
+}
+/** A made-up game of the public record against `opponentId`, valid for ZED_STYLES. */
+const zedGame = (opponentId: number, lane: string): SpecialistGame => ({
+  startedAt: 1797081843,
+  duration: 1264,
+  lane: lane as SpecialistGame['lane'],
+  opponentId,
+  side: 'RED',
+  won: true,
+  kills: 5,
+  deaths: 1,
+  assists: 1,
+  patch: '16.24',
+  source: 'deeplol',
+  spells: [4, 14],
+  primaryStyle: 8100,
+  secondaryStyle: 8200,
+  keystone: 8112,
+  runes: { primary: [8112, 8139, 8143, 8106], secondary: [8226, 8210], shards: [5008, 5008, 5011] },
+  purchases: null,
+  skills: null,
+  finalItems: [1055]
+})
+
+/**
+ * What the Zed99 import needs before it may write, which the other tests do without: a signed-in
+ * account, the client's rune and spell data in full, and the client's local interface as the
+ * import calls it. That interface is a second stand-in, so what Zed99 writes (`writes`) can be
+ * told from what the general auto-config writes (`game.writes()`).
+ */
+function zedClient(game: World) {
+  Object.assign(game.lcs, { isConnected: true })
+  game.lcs.summoner.me = { puuid: 'self', summonerLevel: 50 }
+  Object.assign(game.lcs.gameData, {
+    perkstyles: { schemaVersion: 0, styles: ZED_STYLES },
+    summonerSpells: Object.fromEntries(
+      [4, 14].map((id) => [id, { id, gameModes: ['CLASSIC'], summonerLevel: 1 }])
+    )
+  })
+  const pages: Array<{ id: number; name: string; current: boolean } & Record<string, unknown>> = [
+    {
+      id: 8,
+      name: 'Keep',
+      current: true,
+      isEditable: true,
+      isValid: false,
+      selectedPerkIds: [],
+      quickPlayChampionIds: [],
+      isTemporary: false,
+      isRecommendationOverride: false
+    }
+  ]
+  const writes: string[] = []
+  const http = axios.create({
+    adapter: async (config) => {
+      const url = config.url!
+      const method = config.method!
+      const response = (data: unknown) => ({
+        data: JSON.parse(JSON.stringify(data)),
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config
+      })
+      if (method === 'get') {
+        if (url === '/lol-patch/v1/game-version') return response('16.24.1')
+        if (url === '/lol-champ-select/v1/session') return response(game.lcs.champSelect.session)
+        if (url === '/lol-champ-select/v1/session/my-selection')
+          return response({ cellId: 0, championId: 238, spell1Id: 6, spell2Id: 7 })
+        if (url === '/lol-perks/v1/pages') return response(pages)
+        if (url === '/lol-perks/v1/inventory')
+          return response({ canAddCustomPage: true, isCustomPageCreationUnlocked: true })
+      } else {
+        const data = JSON.parse(config.data)
+        writes.push(`${method} ${url}`)
+        if (method === 'post' && url === '/lol-perks/v1/pages') {
+          const created = { ...data, id: 9, current: false, isValid: true }
+          pages.push(created)
+          return response(created)
+        }
+        if (method === 'put' && url === '/lol-perks/v1/currentpage') {
+          for (const page of pages) page.current = page.id === data
+          return response(null)
+        }
+      }
+      throw Error(`Unexpected request of the Zed99 import: ${method} ${url}`)
+    }
+  })
+  Object.assign(game.shards, { httpClient: http })
+  return {
+    writes,
+    /** The name of the rune page that is active in the client. */
+    currentPage: () => pages.find((page) => page.current)?.name
+  }
+}
+
+/**
+ * One push of a ranked champion select with what the real client sends and the Zed99 import
+ * looks at: who I am, the queue, the timer phase, and a completed pick for me and for every
+ * enemy that has a champion.
+ */
+function pushDraft(
+  game: World,
+  lane: string,
+  enemies: number[],
+  phase: 'BAN_PICK' | 'FINALIZATION' = 'BAN_PICK'
+) {
+  const next: any = draftSession(enemies, ZED_GAME_ID)
+  Object.assign(next.myTeam[0], { assignedPosition: lane, puuid: 'self' })
+  next.queueId = 420
+  next.timer = { phase, adjustedTimeLeftInPhase: 20000, isInfinite: false }
+  const picked = [next.myTeam[0], ...next.theirTeam.filter((seat: any) => seat.championId)]
+  next.actions = [
+    picked.map((seat: any, id: number) => ({
+      id,
+      actorCellId: seat.cellId,
+      type: 'pick',
+      championId: seat.championId,
+      completed: true,
+      isInProgress: false
+    }))
+  ]
+  if (game.lcs.gameflow.phase !== 'ChampSelect') {
+    game.lcs.gameflow.session = {
+      gameData: {
+        gameId: 0,
+        queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5', mapId: 11, id: 420 }
+      }
+    }
+    game.lcs.gameflow.phase = 'ChampSelect'
+  }
+  game.lcs.champSelect.session = next
+}
 
 describe('automatic loadout outside Summoner’s Rift', () => {
   // Mayhem has no runes or summoner spells to set from its data page: the item set only.
@@ -545,6 +897,298 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.context.championId.value).toBe(OTHER_CHAMPION)
     expect(game.writes().runes).toBe(1)
     expect(game.writes().spells).toBe(2)
+  })
+
+  it('leaves only the enabled top Zed slots to Zed99 and resumes regular writes after a trade', async () => {
+    const game = open()
+    await settle()
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    game.assignLane('top')
+    game.enterRanked([])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    game.enemiesLocked([89, 22, 86, 41, 64])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 2 })
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+    expect(game.context.championId.value).toBe(OTHER_CHAMPION)
+    expect(game.writes().runes).toBe(1)
+    expect(game.writes().spells).toBe(2)
+  })
+
+  it.each([
+    ['not running', false],
+    ['running', true]
+  ])(
+    'writes for a top-lane Zed as for any champion while both Zed99 switches are off (card %s)',
+    async (_card, zed99) => {
+      const game = open({ zed99 })
+      await settle()
+      game.assignLane('top')
+      game.enterRanked([])
+      await settle()
+      expect(game.runePages()).toEqual(['general'])
+      expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+      for (const enemies of [
+        [89],
+        [89, 22],
+        [89, 22, 86],
+        [89, 22, 86, 41],
+        [89, 22, 86, 41, 64]
+      ]) {
+        game.enemiesLocked(enemies)
+        await settle()
+      }
+      // The enemy top, not the enemy mid, is the matchup of a top-lane Zed.
+      expect(game.requested('counterIntel/matchupBuild')).toEqual([86])
+      expect(game.runePages()).toEqual(['general', 'vs 86'])
+      expect(game.writes()).toEqual({ runes: 2, spells: 1, items: 2 })
+    }
+  )
+
+  it('writes a slot once when Zed99 hands it back, and never one Zed99 keeps or takes again', async () => {
+    const game = open()
+    await settle()
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    game.assignLane('top')
+    game.enterRanked([])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+
+    const draft = { sessionId: 'draft-101', gameId: 101 }
+    // A report about some other champion select is not about this one.
+    game.context.handBackZed99({ sessionId: 'draft-999', gameId: 999, runes: true, spells: true })
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+
+    game.context.handBackZed99({ ...draft, runes: true, spells: false })
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 0, items: 1 })
+    expect(game.runePages()).toEqual(['general'])
+    // The same report and the same session again: nothing is written twice.
+    game.context.handBackZed99({ ...draft, runes: true, spells: false })
+    game.enterRanked([])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 0, items: 1 })
+
+    // The user imports the runes by hand after all: Zed99 holds them from here on. The spells
+    // are handed back instead. A matchup build that arrives now no longer reaches the runes.
+    game.context.handBackZed99({ ...draft, runes: false, spells: true })
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    game.enemiesLocked([89, 22, 86, 41, 64])
+    await settle()
+    expect(game.runePages()).toEqual(['general'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 2 })
+  })
+
+  describe.each(['middle', 'top'])('with the Zed99 card deciding for a %s Zed', (lane) => {
+    // Stands in for the client's local interface as the Zed99 import uses it: any call is a write
+    // or a read that Zed99 should not be making in these champion selects.
+    const lcu = () => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() })
+    const used = (http: ReturnType<typeof lcu>) =>
+      Object.values(http).reduce((sum, call) => sum + call.mock.calls.length, 0)
+
+    it('gives the runes to the regular writes once Zed99 has no game against the lane opponent', async () => {
+      const game = open({ zed99: true })
+      const http = lcu()
+      Object.assign(game.shards, { httpClient: http })
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      game.assignLane(lane)
+      game.enterRanked([])
+      await settle()
+      // No opponent yet: Zed99 may still deliver, so the runes wait.
+      expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
+
+      // The enemy of my lane locks in and the client names its seat. Zed99 never met it.
+      const push = () => {
+        game.enemiesLocked([89, 22, 86])
+        game.lcs.champSelect.session.theirTeam[2].assignedPosition = lane
+      }
+      push()
+      await settle()
+      expect(game.writes().runes).toBe(1)
+      for (let again = 0; again < 3; again++) {
+        push()
+        await settle()
+      }
+      expect(game.writes().runes).toBe(1)
+      expect(used(http)).toBe(0)
+    })
+
+    it('keeps the runes for Zed99 until the fifth enemy locks without a certain opponent, then writes them once', async () => {
+      const game = open({ zed99: true })
+      const http = lcu()
+      Object.assign(game.shards, { httpClient: http })
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      game.assignLane(lane)
+      game.enterRanked([])
+      await settle()
+      for (const enemies of [[89], [89, 22], [89, 22, 41], [89, 22, 41, 64]]) {
+        game.enemiesLocked(enemies)
+        await settle()
+        expect(game.writes().runes).toBe(0)
+      }
+      // Champion 999 is unknown to the role statistics: no prediction may be written for.
+      game.enemiesLocked([89, 22, 41, 64, 999])
+      await settle()
+      expect(game.writes().runes).toBe(1)
+      for (let again = 0; again < 3; again++) {
+        game.enemiesLocked([89, 22, 41, 64, 999])
+        await settle()
+      }
+      expect(game.writes().runes).toBe(1)
+      expect(used(http)).toBe(0)
+    })
+
+    // From here on Zed99 has met the enemy of my lane, and `zedClient` is the client as its
+    // import sees it. With these five enemies the mid laner is 41 and the top laner 86.
+    const ENEMIES = [89, 22, 86, 41, 64]
+    const opponent = lane === 'middle' ? 41 : 86
+    const ZED_PAGE = ['post /lol-perks/v1/pages', 'put /lol-perks/v1/currentpage']
+
+    it('gives the runes to the regular writes when a preview in the card is still on as the picks end', async () => {
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push(zedGame(opponent, lane))
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      pushDraft(game, lane, ENEMIES.slice(0, 1))
+      await settle()
+      // The user looks at another enemy in the card's own list and leaves it there.
+      game.zed99.card.manual.value = 89
+      for (let locked = 2; locked <= 5; locked++) {
+        pushDraft(game, lane, ENEMIES.slice(0, locked))
+        await settle()
+      }
+      // The lane opponent is certain and on record: the runes are still Zed99's, nobody wrote.
+      expect(game.zed99.card.display.value.reason).toBe('preview')
+      expect(game.zed99.card.display.value.handedBack).toEqual({})
+      expect(game.writes().runes).toBe(0)
+
+      pushDraft(game, lane, ENEMIES, 'FINALIZATION')
+      await settle()
+      expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'preview' })
+      expect(game.runePages()).toEqual([`vs ${opponent}`])
+      // Ending the preview afterwards changes nothing by itself.
+      game.zed99.card.manual.value = 0
+      for (let again = 0; again < 3; again++) {
+        pushDraft(game, lane, ENEMIES, 'FINALIZATION')
+        await settle()
+      }
+      expect(game.runePages()).toEqual([`vs ${opponent}`])
+      expect(zed.writes).toEqual([])
+    })
+
+    it('waits for role statistics that are still on their way instead of giving the runes away', async () => {
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push(zedGame(opponent, lane))
+      // This time the main process is slow with the role statistics: its answer is still on its
+      // way when the champion select, with all five enemies locked, is already running.
+      let answer!: () => void
+      const answered = new Promise<void>((resolve) => (answer = resolve))
+      const call = game.shards.call
+      game.shards.call = vi.fn(async (...request: Parameters<typeof call>) => {
+        if (request[1] === 'counterIntel/rolePriors') await answered
+        return call(...request)
+      }) as typeof call
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      pushDraft(game, lane, ENEMIES)
+      await settle()
+      // Nobody can name the opponent yet. The runes are not given away over that.
+      expect(game.zed99.card.display.value.handedBack).toEqual({})
+      expect(game.writes().runes).toBe(0)
+      expect(zed.writes).toEqual([])
+
+      // The main process answers from now on, and the client goes on pushing the session as it
+      // does every second (the widget asks again on a push when an answer came too late for it).
+      answer()
+      for (let again = 0; again < 2; again++) {
+        await settle()
+        pushDraft(game, lane, ENEMIES)
+      }
+      await settle()
+      expect(zed.writes).toEqual(ZED_PAGE)
+      expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+      expect(game.zed99.card.display.value.handedBack).toEqual({})
+      expect(game.writes().runes).toBe(0)
+    })
+
+    it('takes the runes back when the user then names the opponent in the widget, and nothing is written twice', async () => {
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push(zedGame(41, lane))
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      // Champion 999 is unknown to the role statistics: the opponent stays a guess to the end.
+      const unsure = [89, 22, 41, 64, 999]
+      for (let locked = 0; locked <= 5; locked++) {
+        pushDraft(game, lane, unsure.slice(0, locked))
+        await settle()
+      }
+      expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'prediction' })
+      expect(game.runePages()).toEqual(['general'])
+      expect(zed.writes).toEqual([])
+      const items = game.writes().items
+
+      // What the status line advised: the user names the opponent in the widget.
+      game.widget.updateManualTarget(41)
+      await settle()
+      expect(zed.writes).toEqual(ZED_PAGE)
+      expect(zed.currentPage()).toBe('[League Akari] Zed99')
+      expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+      expect(game.zed99.card.display.value.handedBack).toEqual({})
+      // The widget's matchup build against 41 arrived and its items were written. Its runes
+      // were not: that slot is Zed99's again.
+      expect(game.requested('counterIntel/matchupBuild')).toContain(41)
+      expect(game.writes().items).toBe(items + 1)
+      expect(game.runePages()).toEqual(['general'])
+
+      await pressRefresh(game)
+      pushDraft(game, lane, unsure, 'FINALIZATION')
+      await settle(1200)
+      expect(game.runePages()).toEqual(['general'])
+      expect(zed.writes).toEqual(ZED_PAGE)
+      expect(zed.currentPage()).toBe('[League Akari] Zed99')
+    })
+
+    it('takes the runes back when the user chooses the lane in the widget of a draft without assigned lanes', async () => {
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push(zedGame(opponent, lane))
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      for (let locked = 0; locked <= 5; locked++) {
+        pushDraft(game, '', ENEMIES.slice(0, locked))
+        await settle()
+      }
+      // No lane is known: Zed99 imports nothing and the runes follow the general rules.
+      expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'lane' })
+      expect(game.runePages()).toEqual(['general'])
+      expect(zed.writes).toEqual([])
+
+      game.widget.updateManualLane(lane)
+      await settle()
+      expect(zed.writes).toEqual(ZED_PAGE)
+      expect(zed.currentPage()).toBe('[League Akari] Zed99')
+      expect(game.zed99.card.display.value.handedBack).toEqual({})
+      // The widget found the opponent of that lane and asked for its build; the runes stay out.
+      expect(game.requested('counterIntel/matchupBuild')).toContain(opponent)
+      expect(game.runePages()).toEqual(['general'])
+      for (let again = 0; again < 3; again++) {
+        pushDraft(game, '', ENEMIES, 'FINALIZATION')
+        await settle()
+      }
+      expect(game.runePages()).toEqual(['general'])
+      expect(zed.writes).toEqual(ZED_PAGE)
+    })
   })
 
   it('writes the general build once and the verified matchup once while enemies lock in', async () => {
@@ -630,6 +1274,172 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.widget.matchupStatus).toBe('该对位样本不足，显示通用构筑')
     expect(game.runePages()).toEqual(['general'])
     expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
+  it('writes a build that came from a wider population like any other verified matchup', async () => {
+    const game = open()
+    await settle()
+    // Too few games against this opponent in the selected population (Korea, Emerald+): the main
+    // process answers with the same rank worldwide on the previous patch.
+    const population = { region: 'global', tier: 'emerald_plus', version: '16.17' }
+    game.data.widened.set(41, population)
+    game.enterRanked([22, 41, 86])
+    await settle()
+
+    const [request] = game.shards.call.mock.calls
+      .filter(([, method]) => method === 'counterIntel/matchupBuild')
+      .map(([, , query]) => query)
+    expect(request).toMatchObject({ region: 'kr', tier: 'emerald_plus', widen: true })
+    expect(game.runePages()).toEqual(['vs 41'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.client.itemSets[0].uid).toContain('-vs41-opgg')
+    // What is on screen says whose numbers these are (the wording is checked with the widget);
+    // the status line next to that note keeps to the numbers.
+    expect(game.widget.matchupPopulation).toEqual(population)
+    expect(matchupOverlayPopulation.value).toEqual(population)
+    expect(game.widget.displayMatchupStatus).toBe(
+      '已切换完整对位构筑 vs 英雄 41（OP.GG · 168 场 · 胜率 48.2% · 7/7 项）'
+    )
+
+    // The next opponent is answered by the selected population itself: no label is left behind.
+    const assigned = draftSession([22, 41, 86], 101)
+    assigned.theirTeam[0].assignedPosition = 'middle'
+    game.lcs.champSelect.session = assigned
+    await settle()
+    expect(game.runePages()).toEqual(['vs 41', 'vs 22'])
+    expect(game.widget.matchupPopulation).toBeNull()
+    expect(matchupOverlayPopulation.value).toBeNull()
+  })
+
+  it('shows a previous-patch build with an item the client no longer has, and writes the general build', async () => {
+    const game = open()
+    await settle()
+    // The build comes from the previous patch, and its last item is gone from the client's
+    // current catalogue.
+    game.data.widened.set(41, { region: 'global', tier: 'emerald_plus', version: '16.17' })
+    delete game.lcs.gameData.items[6694]
+    game.enterRanked([22, 41, 86])
+    await settle()
+
+    // On screen: the matchup build, labelled, with the reason it is not written.
+    expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(41)
+    expect(matchupOverlayPopulation.value?.version).toBe('16.17')
+    expect(game.widget.matchupIdsUnverified).toBe(true)
+    expect(game.widget.displayMatchupStatus).toContain('自动配置暂用通用构筑')
+    // In the client: the general build, once; nothing of the unchecked build.
+    expect(game.runePages()).toEqual(['general'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.client.itemSets[0].uid).not.toContain('-vs41-')
+  })
+
+  /** The matchup requests sent so far, as the main process received them. */
+  const matchupRequests = (game: World) =>
+    game.shards.call.mock.calls
+      .filter(([, method]) => method === 'counterIntel/matchupBuild')
+      .map(([, , query]) => query)
+
+  it('writes the complete build of another population when the selected one has an incomplete build', async () => {
+    const game = open()
+    await settle()
+    // The usual case while a patch is running: Korea, Emerald+ has runes, boots and core items for
+    // this matchup on the selected patch, and all sections on its previous patch.
+    const population = { region: 'kr', tier: 'emerald_plus', version: '16.17' }
+    game.data.incomplete.add(41)
+    game.data.widened.set(41, population)
+    game.enterRanked([22, 41, 86])
+    await settle()
+
+    expect(matchupRequests(game)).toHaveLength(1)
+    expect(matchupRequests(game)[0]).toMatchObject({ region: 'kr', version: '16.18', widen: true })
+    // One build, from one population: on screen with its label and reason, and in the client.
+    expect(game.widget.matchupPopulation).toEqual(population)
+    expect(game.widget.matchupWidenReason).toBe('incomplete')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(game.runePages()).toEqual(['vs 41'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.client.itemSets[0].uid).toContain('-vs41-opgg')
+  })
+
+  it('keeps the selected population’s incomplete build on screen and writes the general build when no other population has a usable one', async () => {
+    const game = open()
+    await settle()
+    game.data.incomplete.add(41)
+    game.enterRanked([22, 41, 86])
+    await settle()
+
+    // As before there was any widening: three matchup sections shown, the general build written.
+    expect(matchupRequests(game)).toHaveLength(1)
+    expect(game.widget.matchupPopulation).toBeNull()
+    expect(matchupOverlay.value?.runes).toHaveLength(1)
+    expect(matchupOverlay.value?.summoner_spells).toEqual([])
+    expect(game.widget.displayMatchupStatus).toBe(
+      '已切换部分对位构筑（3/7 项） vs 英雄 41（OP.GG · 83 场 · 胜率 45.8% · 3/7 项） · 自动配置暂用通用构筑'
+    )
+    expect(game.runePages()).toEqual(['general'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.client.itemSets[0].uid).not.toContain('-vs41-')
+  })
+
+  it('with the widening switch off, asks for the selected population only and writes what it did before', async () => {
+    const game = open()
+    game.championDataStore.settings.widenMatchupPopulation = false
+    await settle()
+    // Another population would have a usable build for both opponents; nobody asks for it.
+    const elsewhere = { region: 'kr', tier: 'emerald_plus', version: '16.17' }
+    game.data.incomplete.add(41)
+    game.data.widened.set(41, elsewhere)
+    game.data.widened.set(22, elsewhere)
+    game.enterRanked([22, 41, 86])
+    await settle()
+
+    expect(matchupRequests(game)).toHaveLength(1)
+    expect(matchupRequests(game)[0]).not.toHaveProperty('widen')
+    expect(game.widget.matchupPopulation).toBeNull()
+    expect(game.runePages()).toEqual(['general'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+
+    // A matchup the selected population refuses stays the general build as well.
+    const assigned = draftSession([22, 41, 86], 101)
+    assigned.theirTeam[0].assignedPosition = 'middle'
+    game.lcs.champSelect.session = assigned
+    await settle()
+    expect(
+      matchupRequests(game).map((query) => [query.opponentChampionId, 'widen' in query])
+    ).toEqual([
+      [41, false],
+      [22, false]
+    ])
+    expect(game.widget.displayMatchupStatus).toBe('该对位样本不足，显示通用构筑')
+    expect(game.runePages()).toEqual(['general'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
+  it('switching the widening off during a champion select puts the general build back, once', async () => {
+    const game = open()
+    await settle()
+    game.data.incomplete.add(41)
+    game.data.widened.set(41, { region: 'kr', tier: 'emerald_plus', version: '16.17' })
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.runePages()).toEqual(['vs 41'])
+
+    game.widget.setWidenOn(false)
+    await settle()
+
+    expect(game.shards.setWidenMatchupPopulation).toHaveBeenCalledWith(false)
+    expect(matchupRequests(game).map((query) => 'widen' in query)).toEqual([true, false])
+    expect(game.widget.matchupPopulation).toBeNull()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    // The rune page and the item set of the general build replace the matchup ones (both builds
+    // take the same two summoner spells, so those are left as they are).
+    expect(game.runePages()).toEqual(['vs 41', 'general'])
+    expect(game.writes()).toEqual({ runes: 2, spells: 1, items: 2 })
+    expect(game.client.itemSets[0].uid).not.toContain('-vs41-')
+
+    // Nothing further is written while the switch stays where it is.
+    game.enemiesLocked([22, 41, 86])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 2, spells: 1, items: 2 })
   })
 
   it('writes the general build once with 对位替换 switched off, whoever the enemies pick', async () => {
@@ -854,5 +1664,384 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.requested('counterIntel/matchupBuild').length).toBeGreaterThan(requests)
     expect(game.runePages()).toEqual(['vs 41'])
     expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+})
+
+describe('requests for champion data while my champion changes', () => {
+  it('asks for one page per champion in a ranked champion select, not for the lists again', async () => {
+    const game = open()
+    await settle()
+    // Opening the window loaded the patch list and the list of all champions.
+    expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [] })
+
+    // Same mode, same lane, same filters as the lists on screen: only my champion's page is new.
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [MY_CHAMPION] })
+
+    // A trade and a trade back.
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+    game.lcs.champSelect.session.myTeam[0].championId = MY_CHAMPION
+    await settle()
+    expect(game.loads()).toEqual({
+      patchLists: 1,
+      championLists: 1,
+      pages: [MY_CHAMPION, OTHER_CHAMPION, MY_CHAMPION]
+    })
+    // The window still followed each change: the last rune page is my champion's again.
+    expect(game.context.champion.value?.data.summary.id).toBe(MY_CHAMPION)
+    expect(game.client.pages.at(-1)!.name).toContain(`英雄 ${MY_CHAMPION}`)
+    expect(game.writes().runes).toBe(3)
+  })
+
+  it('loads the lists once for a mode without lanes and one page per reroll', async () => {
+    const game = open()
+    await settle()
+
+    // Another mode has its own patch list and its own list of champions.
+    game.enterModeSelect('ARAM', MY_CHAMPION)
+    await settle(1200)
+    expect(game.loads()).toEqual({ patchLists: 2, championLists: 2, pages: [MY_CHAMPION] })
+
+    for (const championId of [OTHER_CHAMPION, MY_CHAMPION, OTHER_CHAMPION]) {
+      game.enterModeSelect('ARAM', championId)
+      await settle(1200)
+    }
+    expect(game.loads()).toEqual({
+      patchLists: 2,
+      championLists: 2,
+      pages: [MY_CHAMPION, OTHER_CHAMPION, MY_CHAMPION, OTHER_CHAMPION]
+    })
+  })
+
+  it('loads the list of champions again for another lane, and everything on a refresh', async () => {
+    const game = open({ dataTabOpen: true })
+    await settle()
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [MY_CHAMPION] })
+
+    // The list is filtered by lane: another lane is another list (the patch list is not).
+    game.widget.updateManualLane('top')
+    await settle()
+    expect(game.context.position.value).toBe('top')
+    expect(game.loads()).toEqual({
+      patchLists: 1,
+      championLists: 2,
+      pages: [MY_CHAMPION, MY_CHAMPION]
+    })
+
+    await pressRefresh(game)
+    expect(game.loads()).toEqual({
+      patchLists: 2,
+      championLists: 3,
+      pages: [MY_CHAMPION, MY_CHAMPION, MY_CHAMPION]
+    })
+  })
+
+  it('goes back to the list for a champion the list on screen does not have', async () => {
+    const game = open({ dataTabOpen: true })
+    await settle()
+    game.enterRanked([22, 41, 86])
+    await settle()
+    const written = game.writes()
+
+    // A trade for a champion without data in this lane's list: no page to ask for, and one
+    // missing page must not turn the whole view into "data unavailable".
+    game.lcs.champSelect.session.myTeam[0].championId = 999
+    await settle()
+    expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [MY_CHAMPION] })
+    expect(game.context.currentTab.value).toBe('champions')
+    expect(game.context.champion.value).toBeNull()
+    expect(game.context.isDataUnavailable.value).toBe(false)
+    expect(game.writes()).toEqual(written)
+
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+    expect(game.context.currentTab.value).toBe('champion')
+    expect(game.context.champion.value?.data.summary.id).toBe(OTHER_CHAMPION)
+    expect(game.loads().pages).toEqual([MY_CHAMPION, OTHER_CHAMPION])
+  })
+})
+
+describe('how old the patch list and the champion list may get', () => {
+  const HOURS = 60 * 60_000
+
+  // With automatic showing switched off (or the window never opened) the window stays hidden
+  // through whole champion selects: the 10-minute refresh of a shown window never runs.
+  it('hidden window: a champion select after a new patch uses the new patch', async () => {
+    const game = open()
+    game.windowStore.show = false
+    await settle()
+    game.enterRanked([22, 41, 86])
+    await settle()
+    game.leaveChampSelect()
+    await settle()
+    expect(game.context.version.value).toBe('16.18')
+    expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [MY_CHAMPION] })
+
+    // The source publishes 16.19; hours pass before the next champion select.
+    game.data.patches = ['16.19', '16.18']
+    await vi.advanceTimersByTimeAsync(3 * HOURS)
+    game.enterRanked([22, 41, 86], 202)
+    await settle()
+
+    expect(game.context.version.value).toBe('16.19')
+    expect(game.shards.loadDetails.mock.calls.at(-1)![0]).toMatchObject({ patch: '16.19' })
+    expect(game.client.itemSets[0].uid).toContain('-16.19')
+    // Both lists once for the new champion select, not once per champion.
+    expect(game.loads()).toEqual({
+      patchLists: 2,
+      championLists: 2,
+      pages: [MY_CHAMPION, MY_CHAMPION]
+    })
+  })
+
+  it('hidden window: a champion listed since the last refresh gets its page and its loadout', async () => {
+    const game = open()
+    game.windowStore.show = false
+    // Early in a patch this lane's list does not have the other champion yet.
+    game.data.listed = [MY_CHAMPION]
+    await settle()
+    game.enterRanked([22, 41, 86])
+    await settle()
+    game.leaveChampSelect()
+    await settle()
+    const written = game.writes().runes
+
+    game.data.listed = [MY_CHAMPION, OTHER_CHAMPION]
+    await vi.advanceTimersByTimeAsync(3 * HOURS)
+    game.enterRanked([22, 41, 86], 202)
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+
+    expect(game.context.currentTab.value).toBe('champion')
+    expect(game.context.champion.value?.data.summary.id).toBe(OTHER_CHAMPION)
+    expect(game.writes().runes).toBe(written + 1)
+    expect(game.client.pages.at(-1)!.name).toContain(`英雄 ${OTHER_CHAMPION}`)
+  })
+
+  it('hidden window: lists older than ten minutes are loaded again once, also within one champion select', async () => {
+    const game = open()
+    game.windowStore.show = false
+    await settle()
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [MY_CHAMPION] })
+
+    // A champion select that lasts (a custom game): eleven minutes in, I trade.
+    await vi.advanceTimersByTimeAsync(11 * 60_000)
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+    expect(game.loads()).toEqual({
+      patchLists: 2,
+      championLists: 2,
+      pages: [MY_CHAMPION, OTHER_CHAMPION]
+    })
+
+    game.lcs.champSelect.session.myTeam[0].championId = MY_CHAMPION
+    await settle()
+    expect(game.loads()).toEqual({
+      patchLists: 2,
+      championLists: 2,
+      pages: [MY_CHAMPION, OTHER_CHAMPION, MY_CHAMPION]
+    })
+  })
+
+  it('shown window: every champion select starts from lists loaded within the last minute', async () => {
+    const game = open()
+    await settle()
+    // Five minutes after the last refresh: too young for the timed refresh, too old to start a
+    // champion select with.
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.loads()).toEqual({ patchLists: 2, championLists: 2, pages: [MY_CHAMPION] })
+
+    // Within that champion select nothing is loaded again but the pages.
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+    expect(game.loads()).toEqual({
+      patchLists: 2,
+      championLists: 2,
+      pages: [MY_CHAMPION, OTHER_CHAMPION]
+    })
+
+    // A dodge and the next champion select seconds later: the lists are still fresh.
+    game.leaveChampSelect()
+    await settle()
+    game.enterRanked([22, 41, 86], 202)
+    await settle()
+    expect(game.loads()).toEqual({
+      patchLists: 2,
+      championLists: 2,
+      pages: [MY_CHAMPION, OTHER_CHAMPION, MY_CHAMPION]
+    })
+  })
+})
+
+describe('automatic loadout when the champion is swapped in a mode without lanes', () => {
+  const THIRD_CHAMPION = 157
+  const ONCE = { runes: 1, spells: 1, items: 1 }
+
+  /** The champion whose loadout the stand-in client holds now. */
+  const inClient = (game: World) => ({
+    runePage: /英雄 (\d+)/.exec(game.client.pages[game.client.currentPageId - 1]?.name ?? '')?.[1],
+    itemSet: /^akari1-(\d+)-/.exec(game.client.itemSets[0]?.uid ?? '')?.[1]
+  })
+
+  it('writes only the champion I end up with when I swap again before the data arrived', async () => {
+    // Each champion page takes longer than the pause between my swaps.
+    const game = open({ detailsDelayMs: 800 })
+    await settle()
+    game.data.listed.push(THIRD_CHAMPION)
+
+    game.enterModeSelect('ARAM', MY_CHAMPION)
+    await vi.advanceTimersByTimeAsync(700)
+    // A bench swap while the first champion's page is still on its way, then another one.
+    game.enterModeSelect('ARAM', OTHER_CHAMPION)
+    await vi.advanceTimersByTimeAsync(700)
+    game.enterModeSelect('ARAM', THIRD_CHAMPION)
+    await settle(1200)
+
+    expect(game.context.champion.value?.data.summary.id).toBe(THIRD_CHAMPION)
+    // The pages of the two champions I passed through were asked for and dropped unwritten.
+    expect(game.loads().pages).toEqual([MY_CHAMPION, OTHER_CHAMPION, THIRD_CHAMPION])
+    expect(game.writes()).toEqual(ONCE)
+    expect(inClient(game)).toEqual({
+      runePage: String(THIRD_CHAMPION),
+      itemSet: String(THIRD_CHAMPION)
+    })
+  })
+
+  it('follows a swap and a swap back: the client ends up with the champion I hold', async () => {
+    const game = open()
+    await settle()
+
+    for (const championId of [MY_CHAMPION, OTHER_CHAMPION, MY_CHAMPION]) {
+      game.enterModeSelect('ARAM', championId)
+      await settle(1200)
+      // The client keeps pushing the session; nothing about my champion changed.
+      game.enterModeSelect('ARAM', championId)
+      await settle()
+      expect(inClient(game)).toEqual({ runePage: String(championId), itemSet: String(championId) })
+    }
+    // Three champions held in turn: three loadouts, none of them written twice.
+    expect(game.writes()).toEqual({ runes: 3, spells: 3, items: 3 })
+    expect(game.client.spells).toEqual({ spell1Id: 4, spell2Id: 14 })
+  })
+
+  it('follows the seat in Mayhem although the pick action still names the first champion', async () => {
+    const game = open()
+    await settle()
+    const enter = (championId: number) => {
+      game.enterModeSelect('KIWI', championId)
+      // The card I picked at the start stays in the session as a completed pick.
+      game.lcs.champSelect.session.actions = [
+        [{ id: 1, actorCellId: 0, type: 'pick', completed: true, championId: MY_CHAMPION }]
+      ]
+    }
+
+    enter(MY_CHAMPION)
+    await settle(1200)
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+
+    enter(OTHER_CHAMPION)
+    await settle(1200)
+    expect(game.context.champion.value?.data.summary.id).toBe(OTHER_CHAMPION)
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 2 })
+    expect(inClient(game).itemSet).toBe(String(OTHER_CHAMPION))
+  })
+
+  it('writes nothing for a swap that is overtaken by the end of champion select', async () => {
+    const game = open()
+    await settle()
+    game.enterModeSelect('ARAM', MY_CHAMPION)
+    await settle(1200)
+    expect(game.writes()).toEqual(ONCE)
+
+    // The swap lands in the last moment; the game starts before its data is there.
+    game.enterModeSelect('ARAM', OTHER_CHAMPION)
+    await vi.advanceTimersByTimeAsync(200)
+    game.lcs.gameflow.phase = 'GameStart'
+    game.lcs.champSelect.session = null
+    await settle(1200)
+    expect(game.writes()).toEqual(ONCE)
+    expect(inClient(game)).toEqual({ runePage: String(MY_CHAMPION), itemSet: String(MY_CHAMPION) })
+  })
+})
+
+describe('automatic loadout when the window’s page is created during champion select', () => {
+  it('ranked, lane opponent already clear: the matchup build without the data tab ever being opened', async () => {
+    const game = open({ openedDuring: (client) => client.enterRanked([22, 41, 86]) })
+    await settle(1200)
+    await settle()
+
+    // The page is on the 选人助手 tab, and the data view exists behind it: its lane-opponent widget
+    // found the opponent and asked for the matchup without the user opening the 英雄数据 tab.
+    expect(game.workspace).toBe('champ-select')
+    expect(game.widgetCreated).toBe(true)
+    expect(game.widget.statusText).toContain('推测对位：英雄 41')
+    expect(game.context.isLoading.value).toBe(false)
+    expect(game.context.champion.value?.data.summary.id).toBe(MY_CHAMPION)
+    expect(game.requested('counterIntel/matchupBuild')).toEqual([41])
+    // The opponent is clear from the start, so the general build is not written first.
+    expect(game.runePages()).toEqual(['vs 41'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.client.itemSets[0].uid).toContain('-vs41-opgg')
+    // Creating the page loaded the lists once; champion select added my champion's page.
+    expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [MY_CHAMPION] })
+
+    // The client keeps pushing the session, and the user looks at the data tab: nothing more.
+    game.enemiesLocked([22, 41, 86])
+    await settle()
+    game.openDataTab()
+    await settle()
+    expect(game.workspace).toBe('data')
+    expect(game.requested('counterIntel/matchupBuild')).toEqual([41])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
+  it.each([
+    ['fast', LATENCY_MS],
+    ['slower than the widget’s debounce', 800]
+  ])(
+    'ranked, already on the data tab, %s champion data: the matchup build only, once',
+    async (_speed, detailsDelayMs) => {
+      const game = open({
+        dataTabOpen: true,
+        detailsDelayMs,
+        openedDuring: (client) => client.enterRanked([22, 41, 86])
+      })
+      await settle(1200)
+      await settle()
+
+      expect(game.context.isLoading.value).toBe(false)
+      expect(game.requested('counterIntel/matchupBuild')).toEqual([41])
+      // The opponent is clear from the start, so the general build is not written first.
+      expect(game.runePages()).toEqual(['vs 41'])
+      expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+      expect(game.loads()).toEqual({ patchLists: 1, championLists: 1, pages: [MY_CHAMPION] })
+    }
+  )
+
+  it.each([
+    ['behind the 选人助手 tab', false],
+    ['on the data tab', true]
+  ])('a mode without lanes, %s: each loadout once', async (_where, dataTabOpen) => {
+    const game = open({
+      dataTabOpen,
+      openedDuring: (client) => client.enterModeSelect('ARAM', MY_CHAMPION)
+    })
+    await settle(1200)
+    game.enterModeSelect('ARAM', MY_CHAMPION)
+    await settle()
+
+    expect(game.context.mode.value).toBe('aram')
+    expect(game.context.isLoading.value).toBe(false)
+    expect(game.context.champion.value?.data.summary.id).toBe(MY_CHAMPION)
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.client.itemSets[0].uid).toContain(`akari1-${MY_CHAMPION}-aram-`)
   })
 })

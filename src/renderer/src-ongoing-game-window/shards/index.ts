@@ -3,6 +3,7 @@ import { AkariApiRenderer } from '@renderer-shared/shards/akari-api'
 import { AkariProtocolRenderer } from '@renderer-shared/shards/akari-protocol'
 import { AppCommonRenderer } from '@renderer-shared/shards/app-common'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
+import { DraftJournalRenderer } from '@renderer-shared/shards/draft-journal'
 import { FeatureGatingRenderer } from '@renderer-shared/shards/feature-gating'
 import { AkariIpcRenderer } from '@renderer-shared/shards/ipc'
 import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
@@ -22,6 +23,7 @@ manager.use(AkariApiRenderer)
 manager.use(AkariProtocolRenderer)
 manager.use(AppCommonRenderer)
 manager.use(ChampionDataRenderer)
+manager.use(DraftJournalRenderer)
 manager.use(FeatureGatingRenderer)
 manager.use(LeagueClientRenderer)
 manager.use(LoggerRenderer)

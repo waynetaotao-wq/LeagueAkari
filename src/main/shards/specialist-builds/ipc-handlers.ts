@@ -9,8 +9,10 @@ export function registerSpecialistBuildsIpc(
   history: SpecialistHistoryController,
   match: SpecialistMatchController
 ) {
-  ipc.onCall(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'rememberDraft', (_, gameId, opponent, startedAt) =>
-    match.rememberDraft(gameId, opponent, startedAt)
+  ipc.onCall(
+    SPECIALIST_BUILDS_MAIN_NAMESPACE,
+    'rememberDraft',
+    (_, gameId, opponent, startedAt, lane) => match.rememberDraft(gameId, opponent, startedAt, lane)
   )
   ipc.onCall(SPECIALIST_BUILDS_MAIN_NAMESPACE, 'preview', (_, gameId, opponent) =>
     match.preview(gameId, opponent)

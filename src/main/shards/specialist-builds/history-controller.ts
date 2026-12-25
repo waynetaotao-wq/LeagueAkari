@@ -2,7 +2,7 @@ import type { SpecialistHistory, SpecialistHistoryUpdate } from '@shared/shards/
 
 import { loadCatalogue, verifyRuneRows } from './catalogue-loader'
 import { DeeplolLoader } from './deeplol-loader'
-import type { HistoryCacheLoader } from './history-cache'
+import { HISTORY_CACHE_VERSION, type HistoryCacheLoader } from './history-cache'
 import { loadLatest, mergeGames } from './history-loader'
 import { OpggLoader } from './opgg-loader'
 import { recentGames } from './records'
@@ -155,7 +155,7 @@ export class SpecialistHistoryController {
     if (!this._state.checkedAt || !this._enabled()) return
     try {
       await this._deps.cache.save({
-        version: 1,
+        version: HISTORY_CACHE_VERSION,
         catalogue: this._state.catalogue,
         checked: this._checked,
         checkedAt: this._state.checkedAt,

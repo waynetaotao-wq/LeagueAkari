@@ -72,6 +72,30 @@ export function isDraftHistoryGame(
   )
 }
 
+/**
+ * [lolps] What a failed request may say in the log: its HTTP status and error code, nothing more.
+ * The address of a history request names the account it is about, and the app's formatted error
+ * repeats that address, so neither the error itself nor any player id belongs in a log line.
+ */
+export function describeDraftRequestFailure(error: unknown): string {
+  const source = (typeof error === 'object' && error !== null ? error : {}) as {
+    response?: { status?: unknown }
+    code?: unknown
+    name?: unknown
+  }
+  const status = source.response?.status
+  const parts = [
+    typeof status === 'number' && Number.isInteger(status) ? `status=${status}` : '',
+    typeof source.code === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(source.code)
+      ? `code=${source.code}`
+      : ''
+  ].filter(Boolean)
+  if (parts.length) return parts.join(' ')
+  return typeof source.name === 'string' && /^[A-Za-z]{1,40}$/.test(source.name)
+    ? `error=${source.name}`
+    : 'error=unknown'
+}
+
 export const DRAFT_ROLES = ['top', 'jungle', 'middle', 'bottom', 'utility'] as const
 export type DraftRole = (typeof DRAFT_ROLES)[number]
 

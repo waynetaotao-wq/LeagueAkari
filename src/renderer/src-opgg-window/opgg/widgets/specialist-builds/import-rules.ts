@@ -1,5 +1,9 @@
 import { SUMMONER_SPELL_FLASH_ID, SUMMONER_SPELL_SMITE_ID } from '@shared/constants/summoner-spells'
-import type { SpecialistGame } from '@shared/shards/specialist-builds'
+import {
+  type SpecialistGame,
+  type SpecialistLane,
+  specialistLane
+} from '@shared/shards/specialist-builds'
 import type { RolePriors } from '@shared/types/counter-intel'
 import type { ChampSelectSession } from '@shared/types/league-client/champ-select'
 import type { Style, SummonerSpell } from '@shared/types/league-client/game-data'
@@ -31,14 +35,164 @@ export type ImportOutcome =
   | 'resources'
   | 'newer'
   | 'conflict'
+  | 'otherLane'
 export type ImportReport = Partial<Record<Slot, ImportOutcome>>
 export const pageName = '[League Akari] Zed99'
 export const slots: Slot[] = ['runes', 'spells']
 
+/**
+ * A jungle game and a lane game are different jobs. A jungle page is built around clearing
+ * camps and a jungle pair around Smite, in ways the opponent does not explain, so neither
+ * supplies runes or spells for the other. The card still shows the game, with its lane.
+ */
+export function acrossJungle(game: Pick<SpecialistGame, 'lane'>, lane: SpecialistLane) {
+  return (game.lane === 'jungle') !== (lane === 'jungle')
+}
+
+/** Whether a game can supply the rune page of a player in `lane`: any lane on its own side. */
+export function runesFromGame(game: Pick<SpecialistGame, 'lane'>, lane: SpecialistLane) {
+  return !acrossJungle(game, lane)
+}
+
+/**
+ * Between lanes the spells may be copied too. Measured on the public records of 2026-12-24:
+ * his lane games use the same pairs in every lane (Flash with Teleport or Ignite in 92 of 101
+ * mid and 24 of 29 top games), his jungle games Flash with Smite in 7 of 7. Set to false to
+ * take spells from same-lane games only.
+ */
+export const SPELLS_ACROSS_LANES = true
+
+/** Whether a game can supply the summoner spells of a player in `lane`. */
+export function spellsFromGame(game: Pick<SpecialistGame, 'lane'>, lane: SpecialistLane) {
+  if (game.lane === lane) return true
+  return SPELLS_ACROSS_LANES && !acrossJungle(game, lane)
+}
+
+/** How long a reason to hand a slot back has to hold before it is acted on. */
+export const HAND_BACK_SETTLE_MS = 600
+
+/** How long one import may take from the start of its requests before it is ended. */
+export const IMPORT_LIMIT_MS = 4500
+
+/** Why Zed99 gave a slot back to the general auto-config. */
+export type HandBack =
+  | 'lane'
+  | 'noSample'
+  | 'conflict'
+  | 'prediction'
+  | 'preview'
+  | 'unavailable'
+  | 'wrongPatch'
+  | 'unknownPatch'
+  | 'invalid'
+  | 'otherLane'
+  | 'noRoom'
+  | 'pageConflict'
+  | 'failed'
+  | 'newer'
+
+/**
+ * The two hand-backs the card itself tells the user how to undo, and the choice made by hand in
+ * the matchup panel that undoes each: an unknown lane is settled by choosing the lane, an unsure
+ * opponent by naming the opponent or by choosing another lane (whose opponent may be certain).
+ * Zed99 then looks at the slot once more. Every other hand-back stays until 重新导入.
+ */
+const REVOKED_BY: Partial<Record<HandBack, readonly ('lane' | 'opponent')[]>> = {
+  lane: ['lane'],
+  prediction: ['lane', 'opponent']
+}
+
+export function revokedByHand(reason: HandBack, chosen: { lane: boolean; opponent: boolean }) {
+  return !!REVOKED_BY[reason]?.some((choice) => chosen[choice])
+}
+
+/**
+ * Whether role statistics that are missing can still arrive from this data source. OP.GG and
+ * LOL.PS have them; while the source is still being read (null) it may turn out to be either.
+ */
+export function suppliesRoleStatistics(source: string | null | undefined) {
+  return !source || source === 'opgg' || source === 'lolps'
+}
+
+// Results after which Zed99 does not write the slot again by itself. `newer`: the slot was not
+// written yet and another slot holds an older game, so the newer one waits for 重新导入.
+const FINAL_OUTCOMES: readonly ImportOutcome[] = [
+  'wrongPatch',
+  'unknownPatch',
+  'invalid',
+  'otherLane',
+  'noRoom',
+  'pageConflict',
+  'failed',
+  'newer'
+]
+
+export interface HandBackFacts {
+  /** Nothing names the player's lane: the card is only guessing. */
+  assumedLane: boolean
+  /** The window is shown and the history has been read. */
+  ready: boolean
+  /** There is a lane opponent, and it may be imported for (seat, manual target, firm prediction). */
+  opponent: boolean
+  reliable: boolean
+  /** A game against that opponent exists, and whether the two sources disagree about it. */
+  record: boolean
+  conflict: boolean
+  /** The history is being read again: a missing or disputed game may still be settled. */
+  refreshing: boolean
+  /** All five enemy picks are locked. A prediction cannot get firmer after that. */
+  enemiesLocked: boolean
+  /** The picks are over. What cannot be written now will not be written in time. */
+  finalization: boolean
+  /** An import can run now: both locks, the client ready. */
+  writable: boolean
+  /** The opponent has to be guessed and the role statistics for it have not arrived yet. */
+  awaitingStatistics: boolean
+  /** The card shows another enemy for a moment. That pauses the import. */
+  previewing: boolean
+  /** This slot when an import can run: what blocks it, or the result of its last import. */
+  outcome: ImportOutcome | null
+}
+
+/**
+ * [lolps] A slot is reserved for Zed99 only while Zed99 can still deliver it. This names the
+ * reason it certainly will not, or null while it still may. A slot handed back stays with the
+ * general auto-config for the rest of the champion select unless the user takes it back
+ * (重新导入, or the choice `revokedByHand` names), so every reason here is a settled fact, not
+ * a state that is merely pending. A slot Zed99 has written is never handed back.
+ */
+export function handBack(facts: HandBackFacts): HandBack | null {
+  // A preview only pauses the import. Still on when the picks end, it has cost the slot.
+  return settled(facts) ?? (facts.previewing && facts.finalization ? 'preview' : null)
+}
+
+function settled(facts: HandBackFacts): HandBack | null {
+  if (facts.assumedLane) return 'lane'
+  if (!facts.ready) return facts.finalization ? 'unavailable' : null
+  if (!facts.opponent || !facts.reliable) {
+    if (facts.finalization) return 'prediction'
+    // Statistics still on their way may make the guess firm: wait for them, as for the history.
+    return facts.enemiesLocked && !facts.awaitingStatistics ? 'prediction' : null
+  }
+  if (!facts.record || facts.conflict) {
+    if (facts.refreshing && !facts.finalization) return null
+    return facts.record ? 'conflict' : 'noSample'
+  }
+  if (!facts.writable) return facts.finalization ? 'unavailable' : null
+  if (facts.outcome && FINAL_OUTCOMES.includes(facts.outcome)) return facts.outcome as HandBack
+  // Local data still loading, or the draft moved under a request: only the end decides.
+  if (facts.outcome === 'resources' || facts.outcome === 'changed')
+    return facts.finalization ? 'unavailable' : null
+  return null
+}
+
 export interface ImportTarget {
   key: string
   cell: number
-  lane: string
+  /** The lane the opponent was found for: the matchup panel's lane, else the client's. */
+  lane: SpecialistLane
+  /** The seat's own position as the client wrote it. Personal presets are keyed by it. */
+  seat: string
   opponent: Opponent
   enemyCell: number
   lockedIds: string
@@ -54,11 +208,19 @@ export function importTarget(
 ): ImportTarget | null {
   const me = session.myTeam.find((p) => p.cellId === session.localPlayerCellId)
   const enemies = session.theirTeam.filter((p) => p.championId === opponent.id)
-  if (!me || !player || enemies.length !== 1 || !draft.ids.includes(opponent.id)) return null
+  if (
+    !me ||
+    !player ||
+    draft.assumedLane ||
+    enemies.length !== 1 ||
+    !draft.ids.includes(opponent.id)
+  )
+    return null
   return {
     key: draft.key,
     cell: me.cellId,
-    lane: me.assignedPosition,
+    lane: draft.lane,
+    seat: me.assignedPosition,
     opponent,
     enemyCell: enemies[0].cellId,
     lockedIds:
@@ -75,8 +237,9 @@ export function importTarget(
 
 // Low-confidence guesses are useful for reading. Wait for the complete enemy team to import
 // a prediction, and require the actual position data to support that particular champion.
+// Nothing is imported for a lane the player is only assumed to hold.
 export function reliableOpponent(draft: ZedDraft, opponent: Opponent, priors: RolePriors | null) {
-  if (opponent.reason === 'preview') return false
+  if (opponent.reason === 'preview' || draft.assumedLane) return false
   if (opponent.reason === 'assigned') return draft.assigned === opponent.id
   if (opponent.reason === 'manual')
     return draft.known?.source === 'manual' && draft.known.championId === opponent.id
@@ -85,7 +248,7 @@ export function reliableOpponent(draft: ZedDraft, opponent: Opponent, priors: Ro
   if (
     !rates ||
     !draft.eligible.every((id) => Object.values(rates[id] ?? {}).some((n) => n && n > 0)) ||
-    !(Number(rates[opponent.id]?.middle) > 0)
+    !(Number(rates[opponent.id]?.[draft.lane]) > 0)
   )
     return false
   const guess = resolvePrediction(draft, priors)
@@ -135,7 +298,7 @@ export function canWriteDraft(
   if (
     me?.championId !== 238 ||
     (me.puuid && me.puuid !== expected.player) ||
-    me.assignedPosition !== expected.lane ||
+    me.assignedPosition !== expected.seat ||
     enemy?.championId !== expected.opponent.id
   )
     return false
@@ -148,16 +311,20 @@ export function canWriteDraft(
     (phase === 'FINALIZATION' && !picks.some((a) => team.some((p) => p.cellId === a.actorCellId)))
   if (!complete(me.cellId, session.myTeam) || !complete(enemy.cellId, session.theirTeam))
     return false
-  const mids = session.theirTeam.filter((p) => p.assignedPosition?.toLowerCase() === 'middle')
-  if (expected.opponent.reason === 'assigned') return mids.length === 1 && mids[0] === enemy
+  // "Assigned" is the one enemy seat the client places in my lane. A prediction is only
+  // written while no enemy seat carries my lane and the predicted seat carries none at all.
+  const laners = session.theirTeam.filter(
+    (p) => specialistLane(p.assignedPosition) === expected.lane
+  )
+  if (expected.opponent.reason === 'assigned') return laners.length === 1 && laners[0] === enemy
   if (expected.opponent.reason === 'predicted') {
     const ids = session.theirTeam.map((p) => p.championId).sort((a, b) => a - b)
     return (
-      !mids.length &&
+      !laners.length &&
       ids.length === 5 &&
       ids.join(',') === expected.lockedIds &&
       session.theirTeam.every((p) => complete(p.cellId, session.theirTeam)) &&
-      !['top', 'jungle', 'bottom', 'utility'].includes(enemy.assignedPosition?.toLowerCase())
+      specialistLane(enemy.assignedPosition) === null
     )
   }
   return expected.opponent.reason === 'manual'
@@ -221,28 +388,49 @@ export function runePage(game: SpecialistGame, styles: Record<number, Style>) {
   }
 }
 
-function positionSpells(map: object | undefined): number[] | null {
+// How the client's map data may name each position, lower-cased.
+const POSITION_KEYS: Record<SpecialistLane, readonly string[]> = {
+  top: ['top'],
+  jungle: ['jungle'],
+  middle: ['middle', 'mid'],
+  bottom: ['bottom', 'bot'],
+  utility: ['utility', 'support']
+}
+
+function positionSpells(
+  map: object | undefined,
+  lanes: readonly SpecialistLane[]
+): number[] | null {
   if (!map) return []
+  const keys = lanes.flatMap((lane) => POSITION_KEYS[lane])
   const result: number[] = []
   for (const [key, value] of Object.entries(map)) {
-    if (!['middle', 'mid'].includes(key.toLowerCase())) continue
+    if (!keys.includes(key.toLowerCase())) continue
     if (!Array.isArray(value?.spells) || !value.spells.every(Number.isInteger)) return null
     result.push(...value.spells)
   }
   return result
 }
 
+/**
+ * The recorded pair, or null when it is not valid for the player's position. `position` is the
+ * lane the opponent was found for plus the client's own seat: when the two differ (a manual
+ * lane in the matchup panel) the pair has to satisfy the rules of both.
+ */
 export function spellPair(
   game: SpecialistGame,
   spells: Record<number, SummonerSpell>,
   level: number,
   map: GameflowSession['map'],
   current: { spell1Id: number; spell2Id: number },
-  preference: FlashPosition
+  preference: FlashPosition,
+  position: Pick<ImportTarget, 'lane' | 'seat'>
 ) {
   const ids = game.spells
-  const banned = positionSpells(map?.perPositionDisallowedSummonerSpells)
-  const required = positionSpells(map?.perPositionRequiredSummonerSpells)
+  const seat = specialistLane(position.seat)
+  const lanes = seat && seat !== position.lane ? [position.lane, seat] : [position.lane]
+  const banned = positionSpells(map?.perPositionDisallowedSummonerSpells, lanes)
+  const required = positionSpells(map?.perPositionRequiredSummonerSpells, lanes)
   if (
     !banned ||
     !required ||
@@ -254,10 +442,13 @@ export function spellPair(
         spells[id]?.id !== id ||
         !spells[id].gameModes.includes('CLASSIC') ||
         !(spells[id].summonerLevel <= level) ||
-        id === SUMMONER_SPELL_SMITE_ID ||
         banned.includes(id)
     ) ||
-    required.some((id) => !ids.includes(id))
+    required.some((id) => !ids.includes(id)) ||
+    // Whatever the map data lists: Smite goes to a jungle seat only, and a jungle seat needs it.
+    (ids.includes(SUMMONER_SPELL_SMITE_ID)
+      ? lanes.some((lane) => lane !== 'jungle')
+      : lanes.includes('jungle'))
   )
     return null
   const flash = SUMMONER_SPELL_FLASH_ID

@@ -55,6 +55,15 @@ export class ChampionDataRenderer implements IAkariShardInitDispose {
     return this._context.ipc.call(CHAMPION_DATA_MAIN_NAMESPACE, 'setPreferences', preferences)
   }
 
+  /** [lolps] 对位数据不够时是否改用别的人群；存在主进程的设置里，改动经状态同步回到各窗口。 */
+  setWidenMatchupPopulation(enabled: boolean) {
+    return this._context.ipc.call(
+      CHAMPION_DATA_MAIN_NAMESPACE,
+      'setWidenMatchupPopulation',
+      enabled
+    )
+  }
+
   getCapabilities() {
     return this._context.ipc.call(CHAMPION_DATA_MAIN_NAMESPACE, 'getCapabilities')
   }

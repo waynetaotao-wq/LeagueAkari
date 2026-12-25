@@ -175,8 +175,21 @@ export type OpggContext = {
   setAutomaticLoadoutLane: (lane: string | null) => void
   /** 窗口是否正展示给用户（未隐藏、未最小化）；定时刷新只在展示时进行。 */
   windowShown: Readonly<Ref<boolean>>
+  /**
+   * [lolps] Zed99 卡片报告它在当前选人里已交回的项目（null 表示卡片不在了）。交回的项目
+   * 立即按通用自动配置处理；没有报告时勾选的项目仍为 Zed99 保留。
+   */
+  handBackZed99: (state: Zed99HandBack | null) => void
 
   cancel: () => void
+}
+
+/** Zed99 自己不会再写入、交还给通用自动配置的项目，按选人会话记。 */
+export type Zed99HandBack = {
+  sessionId: string
+  gameId: number
+  runes: boolean
+  spells: boolean
 }
 
 type AutoChampConfigCheckOptions = {
@@ -200,6 +213,18 @@ class ChampionDataUnavailableError extends Error {
 }
 
 const LOADOUT_LANES = ['top', 'jungle', 'middle', 'bottom', 'utility']
+
+/**
+ * [lolps] 版本列表和英雄列表最多沿用这么久，超过后下一次取数时重取，窗口显示与否都一样
+ * （窗口不显示时没有 10 分钟一次的定时刷新，只靠这一条和下面那一条）。
+ */
+export const CHAMPION_LISTS_MAX_AGE_MS = 10 * 60_000
+
+/**
+ * [lolps] 每一局选人开始时两张列表都要是新的：不是这么久以内取的就重取一次。出了新补丁、
+ * 列表里新收录了英雄，最迟到下一局选人就能用上。同一局里之后换英雄不再重取。
+ */
+export const CHAMPION_LISTS_FRESH_AT_SESSION_START_MS = 60_000
 
 /**
  * [lolps] 本局选人里自动写入过的内容，按种类各记一份。内容相同就不再写：重复写入会新建
@@ -337,6 +362,13 @@ export function provideOpgg() {
   const isLoading = ref(false)
   let updateGeneration = 0
   let loadedPatchContext: string | null = null
+  // [lolps] 版本列表是什么时候取的（见 CHAMPION_LISTS_MAX_AGE_MS）。
+  let patchListLoadedAt = 0
+  // [lolps] 界面上这张英雄列表是按哪一组筛选条件、什么时候取的。只换英雄（选人里交换、重随）时
+  // 条件没变，列表不必重取；列表被清空时对应的记录随对象一起失效，清空的地方不用另外维护。
+  const overviewQueryKeys = new WeakMap<ChampionDataOverview, { key: string; loadedAt: number }>()
+  // [lolps] 已经按「选人开始时列表要新」检查过的那一局（选人会话 + 对局编号）。
+  let listsCheckedForSession: string | null = null
   let sourceChangeInProgress = false
 
   const unwrapResult = <T>(result: ChampionDataLoadResult<T>, generation: number) => {
@@ -400,6 +432,7 @@ export function provideOpgg() {
       if (generation !== updateGeneration) return null
       versions.value = patches
       loadedPatchContext = patchContext
+      patchListLoadedAt = Date.now()
     }
 
     if (versions.value.length === 0) {
@@ -427,10 +460,14 @@ export function provideOpgg() {
     championId?: number
     position?: PositionType
     force?: boolean
+    /** 两张列表超过这个年龄就重取；不给时按 CHAMPION_LISTS_MAX_AGE_MS。 */
+    maxListAgeMs?: number
   }) => {
     const generation = ++updateGeneration
     queueKeeper.cancelAll()
     autoLoadoutQueue.invalidate()
+    const maxListAgeMs = opts.maxListAgeMs ?? CHAMPION_LISTS_MAX_AGE_MS
+    const isListTooOld = (loadedAt: number) => Date.now() - loadedAt >= maxListAgeMs
 
     isLoading.value = true
     // 更新期间暂停对位统计/自动配置；有效来源只能与最终数据一起提交。
@@ -469,9 +506,10 @@ export function provideOpgg() {
         targetRegion,
         targetMode,
         {
-          // version 和 mode 需要刷新 version
-          // 但也没那么强制，但 mode 变化必须刷新 version
-          reload: opts.force || opts.mode !== undefined || opts.version !== undefined,
+          // 指定版本、强制刷新或列表太旧时重取版本列表。模式（或来源、大区）变了也要重取，那由
+          // ensureVersionFor 比较 patchContext 负责；选人里每次换英雄都会带上同一个模式，
+          // 不能因此每次重取。
+          reload: opts.force || opts.version !== undefined || isListTooOld(patchListLoadedAt),
           preferredVersion: opts.version
         },
         generation
@@ -507,15 +545,17 @@ export function provideOpgg() {
       let updatedOverviewData: ChampionDataOverview | null = null
       let shouldShowChampionList = false
 
-      if (
-        opts.force ||
-        opts.source ||
-        opts.region ||
-        opts.mode ||
-        opts.version ||
-        opts.tier ||
-        opts.position
-      ) {
+      // [lolps] 英雄列表只由筛选条件决定。条件与界面上这张列表完全相同（选人里只是换了英雄：
+      // 交换、重随、换人）就沿用它，只取新英雄的详情；强制刷新、条件有变、列表太旧或没有列表时
+      // 才重取。
+      const overviewKey = JSON.stringify(query)
+      const listed = overview.value ? overviewQueryKeys.get(overview.value) : undefined
+      const listedOverview =
+        !opts.force && listed?.key === overviewKey && !isListTooOld(listed.loadedAt)
+          ? overview.value
+          : null
+
+      if (!listedOverview) {
         const result = await queueKeeper.add(
           'default',
           'champion-data-load-overview',
@@ -525,23 +565,23 @@ export function provideOpgg() {
 
         updatedOverviewData = unwrapResult(result, generation)
         updatedChampionsData = toOpggChampionOverviewViewModel(updatedOverviewData)
+      }
 
-        if (targetChampionId && !capability.features.includes('champion-summary')) {
-          targetChampionId = null
-          shouldShowChampionList = true
-        }
+      if (targetChampionId && !capability.features.includes('champion-summary')) {
+        targetChampionId = null
+        shouldShowChampionList = true
+      }
 
-        // 切换模式、数据源或筛选条件后，原英雄可能不在新数据集中。
-        // 此时回到英雄列表，不要让一个缺失的详情把已成功加载的整个模式判定为不可用。
-        if (
-          targetChampionId &&
-          !updatedOverviewData.sections.champions.some(
-            (item) => item.championId === targetChampionId
-          )
-        ) {
-          targetChampionId = null
-          shouldShowChampionList = true
-        }
+      // 切换模式、数据源或筛选条件后，原英雄可能不在新数据集中；选人里换到的英雄也可能不在
+      // 这张列表里。此时回到英雄列表，不要让一个缺失的详情把已成功加载的整个模式判定为不可用。
+      const currentOverview = updatedOverviewData ?? listedOverview
+      if (
+        targetChampionId &&
+        currentOverview &&
+        !currentOverview.sections.champions.some((item) => item.championId === targetChampionId)
+      ) {
+        targetChampionId = null
+        shouldShowChampionList = true
       }
 
       let updatedChampionData: OpggChampionBuildResponse | null = null
@@ -575,9 +615,10 @@ export function provideOpgg() {
       championId.value = targetChampionId
       if (shouldShowChampionList) currentTab.value = 'champions'
 
-      if (updatedChampionsData) {
+      if (updatedChampionsData && updatedOverviewData) {
         champions.value = updatedChampionsData
         overview.value = updatedOverviewData
+        overviewQueryKeys.set(updatedOverviewData, { key: overviewKey, loadedAt: Date.now() })
       }
 
       if (updatedChampionData) {
@@ -863,8 +904,25 @@ export function provideOpgg() {
     }
   }
 
-  // [lolps] Only reserve the opted-in slots on mid Zed. Never change recommendations,
-  // personal presets, item sets, or the user's ordinary auto-apply preferences.
+  // [lolps] A slot is Zed99's only while Zed99 can still deliver it. The Zed99 card reports the
+  // slots it has handed back for the champion select it is watching: no game against the lane
+  // opponent, a game it may not use, no firm opponent once the enemy picks are in. Those follow
+  // the general rules below exactly like any other champion. A slot Zed99 has written is never
+  // reported, so it is never overwritten here.
+  const zed99HandBack = shallowRef<Zed99HandBack | null>(null)
+  const handedBackByZed99 = (kind: 'autoZed99Runes' | 'autoZed99Spells') => {
+    const state = zed99HandBack.value
+    const active = activeSession.value
+    if (!state || !active) return false
+    const sameDraft = state.sessionId
+      ? state.sessionId === active.sessionId
+      : state.gameId > 0 && state.gameId === active.gameId
+    return sameDraft && (kind === 'autoZed99Runes' ? state.runes : state.spells)
+  }
+
+  // [lolps] Only reserve the opted-in slots on Zed in a known lane: Zed99 imports for any
+  // lane the panel or the client names, and for none that is only assumed. Never change
+  // recommendations, personal presets, item sets, or the user's ordinary auto-apply preferences.
   const reservedByZed99 = (kind: 'autoZed99Runes' | 'autoZed99Spells') => {
     const active = activeSession.value
     return (
@@ -872,8 +930,9 @@ export function provideOpgg() {
       championDataStore.availability.sources.opgg.enabled &&
       active?.championId === 238 &&
       active.gameMode === 'CLASSIC' &&
-      resolveLoadoutLane(active) === 'middle' &&
-      lcs.gameflow.session?.gameData.queue.mapId === 11
+      resolveLoadoutLane(active) !== null &&
+      lcs.gameflow.session?.gameData.queue.mapId === 11 &&
+      !handedBackByZed99(kind)
     )
   }
 
@@ -1081,6 +1140,19 @@ export function provideOpgg() {
     })
   }
 
+  // [lolps] A slot that has just been handed back is written now, from the build in effect, not
+  // at the next change of that build. The queue still writes only what differs from its last write.
+  const handBackZed99 = (state: Zed99HandBack | null) => {
+    const wasRunes = handedBackByZed99('autoZed99Runes')
+    const wasSpells = handedBackByZed99('autoZed99Spells')
+    zed99HandBack.value = state
+    if (
+      (!wasRunes && handedBackByZed99('autoZed99Runes')) ||
+      (!wasSpells && handedBackByZed99('autoZed99Spells'))
+    )
+      syncAutomaticLoadout()
+  }
+
   // 在 500ms 的数据防抖之前同步淘汰旧选人快照，队列任务随后还会复验完整身份。
   watch(activeSession, () => autoLoadoutQueue.invalidate(), { flush: 'sync' })
 
@@ -1152,13 +1224,20 @@ export function provideOpgg() {
         currentTab.value = 'champion'
         championId.value = active.championId
 
+        // [lolps] 新一局选人的第一次取数：两张列表不是刚取的就重取一次（窗口没显示时没有定时
+        // 刷新，列表可能是几小时前的）。取成了才算检查过；被后一次取数顶掉的话下一次接着查。
+        const listsSession = `${active.sessionId}|${active.gameId}`
         const updated = await update({
           championId: active.championId,
           mode: mode0,
-          position: position0
+          position: position0,
+          ...(listsSession !== listsCheckedForSession
+            ? { maxListAgeMs: CHAMPION_LISTS_FRESH_AT_SESSION_START_MS }
+            : {})
         })
 
         if (!updated) return
+        listsCheckedForSession = listsSession
 
         // 处理自动化。若对位 overlay 已先返回，这里直接排入对位版；否则在
         // overlay 后到时由 syncAutomaticLoadout 再排一次，latest-wins 保证最终一致。
@@ -1249,6 +1328,7 @@ export function provideOpgg() {
     setMatchupLoadoutPending,
     setAutomaticLoadoutLane,
     windowShown,
+    handBackZed99,
 
     cancel
   })

@@ -2,7 +2,8 @@ import type { OpggHttpApiAxiosHelper } from '@shared/http-api-axios-helper/opgg'
 import type {
   CounterIntelParams,
   CounterIntelResult,
-  MatchupBuildParams
+  MatchupBuildParams,
+  MatchupBuildResult
 } from '@shared/types/counter-intel'
 import type { AxiosInstance } from 'axios'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -630,5 +631,527 @@ describe('ChampionDataCounterIntel.getMatchupBuild', () => {
     await expect(subject.getMatchupBuild({ ...PARAMS, version: null })).rejects.toThrow(
       '对位与基线补丁不一致'
     )
+  })
+})
+
+describe('ChampionDataCounterIntel.getMatchupBuild, widening the population', () => {
+  /**
+   * How one population answers for this matchup: no verifiable sample, two verified sections, all
+   * six sections the client needs (from 88 games, or from this many), or a failed request.
+   */
+  type Answer = 'refused' | 'partial' | 'complete' | { completeWithGames: number } | Error
+
+  const SELECTED = 'kr/emerald_plus/16.17'
+  /** The first rung: the selected region and rank on the previous patch. */
+  const OWN_PREVIOUS = 'kr/emerald_plus/16.16'
+  /** The second rung: the same rank worldwide on the previous patch. */
+  const WORLDWIDE_PREVIOUS = 'global/emerald_plus/16.16'
+  const WIDE: MatchupBuildParams = { ...PARAMS, widen: true }
+  const SIX_SECTIONS = [
+    'summoner_spells',
+    'runes',
+    'starter_items',
+    'boots',
+    'core_items',
+    'last_items'
+  ]
+
+  /**
+   * Every section describes the same `games` games of a matchup the counters list has with
+   * `matchupGames` games; `spells` tells populations apart.
+   */
+  function completeBody(
+    version: string,
+    games: number,
+    spells: [number, number],
+    matchupGames = 88
+  ) {
+    const row = (ids: number[]) => ({ ids, play: games, win: Math.round(games / 2), pick_rate: 1 })
+    const body = response(version, 98, 83, matchupGames, Math.round(matchupGames * 0.48))
+    Object.assign(body.data.data, {
+      summoner_spells: [row(spells)],
+      rune_pages: [
+        {
+          ...row([]),
+          id: 8010,
+          builds: [
+            {
+              ...row([]),
+              id: 8010,
+              primary_page_id: 8000,
+              primary_rune_ids: [8010, 9111, 9104, 8299],
+              secondary_page_id: 8400,
+              secondary_rune_ids: [8444, 8451],
+              stat_mod_ids: [5005, 5008, 5011]
+            }
+          ]
+        }
+      ],
+      starter_items: [row([1055, 2003])],
+      boots: [row([3047])],
+      core_items: [row([3078, 3053, 3071])],
+      last_items: [row([3026])]
+    })
+    return body
+  }
+
+  function createWorld(
+    answers: Record<string, Answer>,
+    versions: string[] | Error = ['16.17', '16.16']
+  ) {
+    const getChampion = vi.fn(
+      async (
+        region: string,
+        _mode: string,
+        _champion: number,
+        _position: string,
+        options: { tier?: string; version?: string; targetChampion?: number }
+      ) => {
+        const answer = answers[`${region}/${options.tier}/${options.version ?? 'latest'}`]
+        if (answer === undefined) {
+          throw new Error(`Unexpected population ${region}/${options.tier}/${options.version}`)
+        }
+        if (answer instanceof Error) throw answer
+        const version = options.version ?? '16.17'
+        if (answer === 'complete') {
+          return options.targetChampion
+            ? completeBody(version, 90, region === 'global' ? [4, 14] : [4, 12])
+            : completeBody(version, 12_000, [4, 14])
+        }
+        if (typeof answer === 'object') {
+          const games = answer.completeWithGames
+          return options.targetChampion
+            ? completeBody(version, games, [4, 14], games)
+            : completeBody(version, 12_000, [4, 14], games)
+        }
+        if (answer === 'partial') {
+          return options.targetChampion ? response(version) : genericResponse(version)
+        }
+        // The source ignored the target: both answers are the general build.
+        return response(version, 12_000, 11_000)
+      }
+    )
+    const getVersions = vi.fn(async (_region: string, _mode: string) => {
+      if (versions instanceof Error) throw versions
+      return { data: { data: versions } }
+    })
+    const logger = createLogger()
+    const subject = new ChampionDataCounterIntel({
+      logger: logger as any,
+      opggApi: { getChampion, getVersions } as unknown as OpggHttpApiAxiosHelper,
+      web: {} as AxiosInstance
+    })
+    /** The populations asked about so far, in order (each costs a target and a baseline request). */
+    const asked = () =>
+      getChampion.mock.calls
+        .filter(([, , , , options]) => options.targetChampion)
+        .map(
+          ([region, , , , options]) => `${region}/${options.tier}/${options.version ?? 'latest'}`
+        )
+    return { subject, getChampion, getVersions, logger, asked }
+  }
+
+  it('asks nothing more when the selected population has a complete build', async () => {
+    const world = createWorld({ [SELECTED]: 'complete' })
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(result).toMatchObject({ targetVerified: true, region: 'kr', tier: 'emerald_plus' })
+    expect(result.parsedSections).toEqual(SIX_SECTIONS)
+    expect(result.population).toBeUndefined()
+    expect(result.widenedBecause).toBeUndefined()
+    expect(world.getChampion).toHaveBeenCalledTimes(2)
+    expect(world.getVersions).not.toHaveBeenCalled()
+  })
+
+  it('uses a complete build of the selected population as it is, however few games it has', async () => {
+    // The thirty-game floor is for other populations; the selected one answers by the usual checks.
+    const world = createWorld({ [SELECTED]: { completeWithGames: 12 } })
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(result).toMatchObject({ targetVerified: true, meta: { play: 12 } })
+    expect(result.population).toBeUndefined()
+    expect(world.asked()).toEqual([SELECTED])
+  })
+
+  it('looks for a complete build when the selected population has a verified part of one only', async () => {
+    // Two verified sections: shown, but the automatic loadout would write the general build.
+    const world = createWorld({ [SELECTED]: 'partial', [OWN_PREVIOUS]: 'complete' })
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS])
+    // One look at the selected region's patch list, and four champion requests in all.
+    expect(world.getVersions).toHaveBeenCalledTimes(1)
+    expect(world.getVersions).toHaveBeenCalledWith('kr', 'ranked')
+    expect(world.getChampion).toHaveBeenCalledTimes(4)
+    // The identity is still the request's; the population is the one the numbers belong to.
+    expect(result).toMatchObject({
+      targetVerified: true,
+      region: 'kr',
+      tier: 'emerald_plus',
+      version: '16.17',
+      sourceVersion: '16.16',
+      population: { region: 'kr', tier: 'emerald_plus', version: '16.16' },
+      widenedBecause: 'incomplete'
+    })
+    expect(result.parsedSections).toEqual(SIX_SECTIONS)
+    expect(world.logger.info).toHaveBeenCalledWith(
+      expect.stringContaining('改用 region=kr tier=emerald_plus version=16.16')
+    )
+  })
+
+  it('keeps the selected population’s own part of a build when no rung has a usable one', async () => {
+    const world = createWorld({
+      [SELECTED]: 'partial',
+      [OWN_PREVIOUS]: 'partial',
+      [WORLDWIDE_PREVIOUS]: { completeWithGames: 12 }
+    })
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS, WORLDWIDE_PREVIOUS])
+    // Exactly what a caller that does not widen gets: the same object, its own sections.
+    expect(result).toBe(await world.subject.getMatchupBuild(PARAMS))
+    expect(result).toMatchObject({ targetVerified: true, sourceVersion: '16.17' })
+    expect(result.parsedSections).toEqual(['summoner_spells', 'starter_items'])
+    expect(result.population).toBeUndefined()
+    expect(result.widenedBecause).toBeUndefined()
+  })
+
+  it.each(['refused', 'partial'] as const)(
+    'answers for the selected population only unless the caller asked to widen (%s)',
+    async (own) => {
+      // The AI coach asks without widening, for the population it names in its material.
+      const world = createWorld({
+        [SELECTED]: own,
+        [OWN_PREVIOUS]: 'complete',
+        [WORLDWIDE_PREVIOUS]: 'complete'
+      })
+
+      const result = await world.subject.getMatchupBuild(PARAMS)
+
+      expect(result.targetVerified).toBe(own === 'partial')
+      expect(result.population).toBeUndefined()
+      expect(result.widenedBecause).toBeUndefined()
+      expect(world.asked()).toEqual([SELECTED])
+      expect(world.getChampion).toHaveBeenCalledTimes(2)
+      expect(world.getVersions).not.toHaveBeenCalled()
+    }
+  )
+
+  it('uses the selected region and rank on the previous patch for a refused matchup too', async () => {
+    const world = createWorld({ [SELECTED]: 'refused', [OWN_PREVIOUS]: 'complete' })
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS])
+    expect(result).toMatchObject({
+      targetVerified: true,
+      version: '16.17',
+      sourceVersion: '16.16',
+      population: { region: 'kr', tier: 'emerald_plus', version: '16.16' },
+      widenedBecause: 'refused'
+    })
+    expect(result.parsedSections).toEqual(SIX_SECTIONS)
+  })
+
+  it('goes on to the same rank worldwide when the selected population’s previous patch is thin', async () => {
+    const world = createWorld({
+      [SELECTED]: 'refused',
+      [OWN_PREVIOUS]: { completeWithGames: 12 },
+      [WORLDWIDE_PREVIOUS]: { completeWithGames: 64 }
+    })
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS, WORLDWIDE_PREVIOUS])
+    // Each region's own patch list is read once.
+    expect(world.getVersions.mock.calls.map(([region]) => region)).toEqual(['kr', 'global'])
+    expect(result).toMatchObject({
+      targetVerified: true,
+      sourceVersion: '16.16',
+      meta: { play: 64 },
+      population: { region: 'global', tier: 'emerald_plus', version: '16.16' },
+      widenedBecause: 'refused'
+    })
+    expect(world.logger.info).toHaveBeenCalledWith(
+      expect.stringContaining('改用 region=global tier=emerald_plus version=16.16')
+    )
+  })
+
+  it('has one rung only when the selected region is already worldwide', async () => {
+    const world = createWorld({
+      'global/emerald_plus/16.17': 'partial',
+      [WORLDWIDE_PREVIOUS]: 'complete'
+    })
+
+    const result = await world.subject.getMatchupBuild({ ...WIDE, region: 'global' })
+
+    expect(world.asked()).toEqual(['global/emerald_plus/16.17', WORLDWIDE_PREVIOUS])
+    expect(world.getVersions).toHaveBeenCalledTimes(1)
+    expect(result).toMatchObject({
+      region: 'global',
+      population: { region: 'global', tier: 'emerald_plus', version: '16.16' },
+      widenedBecause: 'incomplete'
+    })
+  })
+
+  it('never replaces the general page with a part of a build from another population', async () => {
+    // On both rungs the matchup verifies with two sections only. Showing that would empty the
+    // other sections on screen while the general build is what gets written: the answer stays the
+    // selected population's own refusal.
+    const world = createWorld({
+      [SELECTED]: 'refused',
+      [OWN_PREVIOUS]: 'partial',
+      [WORLDWIDE_PREVIOUS]: 'partial'
+    })
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS, WORLDWIDE_PREVIOUS])
+    expect(result).toMatchObject({ targetVerified: false, overlay: null, region: 'kr' })
+    expect(result.population).toBeUndefined()
+    expect(result).toBe(await world.subject.getMatchupBuild(PARAMS))
+  })
+
+  it.each([
+    [29, false],
+    [30, true]
+  ])(
+    'needs at least thirty games behind a complete build of another population (%i games)',
+    async (games, used) => {
+      const world = createWorld({
+        [SELECTED]: 'refused',
+        [OWN_PREVIOUS]: { completeWithGames: games },
+        [WORLDWIDE_PREVIOUS]: 'refused'
+      })
+
+      const result = await world.subject.getMatchupBuild(WIDE)
+
+      expect(result.targetVerified).toBe(used)
+      expect(result.population).toEqual(
+        used ? { region: 'kr', tier: 'emerald_plus', version: '16.16' } : undefined
+      )
+      expect(result.meta?.play).toBe(used ? games : 88)
+      // Too few games on the first rung: the second is still asked.
+      expect(world.asked()).toEqual(
+        used ? [SELECTED, OWN_PREVIOUS] : [SELECTED, OWN_PREVIOUS, WORLDWIDE_PREVIOUS]
+      )
+    }
+  )
+
+  it('takes every section and the win record from the one population it uses', async () => {
+    // The selected population has two verified sections and its own win record (61 of 88); the
+    // answer from the previous patch must not carry any of that.
+    const world = createWorld({ [SELECTED]: 'partial', [OWN_PREVIOUS]: 'complete' })
+    world.getChampion.mockImplementationOnce(async () => response('16.17', 98, 83, 88, 61))
+
+    const own = await world.subject.getMatchupBuild(PARAMS)
+    expect(own).toMatchObject({ targetVerified: true, meta: { play: 88, win: 61 } })
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    expect(result.population).toEqual({ region: 'kr', tier: 'emerald_plus', version: '16.16' })
+    expect(result.meta).toEqual({ play: 88, win: 42 })
+    const overlay = result.overlay as Record<string, { ids?: number[]; play: number }[]>
+    // The previous patch's own spells (4, 12), not the two the selected patch had verified (4, 14).
+    expect(overlay.summoner_spells).toEqual([{ ids: [4, 12], play: 90, win: 45, pick_rate: 1 }])
+    for (const section of result.parsedSections) {
+      expect(overlay[section].every((row) => row.play === 90)).toBe(true)
+    }
+    // And the selected population's own answer is still its own.
+    expect(await world.subject.getMatchupBuild(PARAMS)).toBe(own)
+  })
+
+  it('keeps the refusal when no population verifies, and does not ask again for a minute', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const world = createWorld({
+      [SELECTED]: 'refused',
+      [OWN_PREVIOUS]: 'refused',
+      [WORLDWIDE_PREVIOUS]: 'refused'
+    })
+
+    const first = await world.subject.getMatchupBuild(WIDE)
+    expect(first).toMatchObject({ targetVerified: false, overlay: null, region: 'kr' })
+    expect(first.population).toBeUndefined()
+    // The cap for one matchup: the selected population and two rungs, two requests each, and one
+    // look at the patch list of each of the two regions. Eight requests.
+    expect(world.getChampion).toHaveBeenCalledTimes(6)
+    expect(world.getVersions).toHaveBeenCalledTimes(2)
+
+    vi.setSystemTime(Date.now() + 30_000)
+    expect(await world.subject.getMatchupBuild(WIDE)).toBe(first)
+    expect(world.getChampion).toHaveBeenCalledTimes(6)
+
+    // Refusals are forgotten after a minute: everything is asked again, the patch lists are not.
+    vi.setSystemTime(Date.now() + 31_000)
+    expect(await world.subject.getMatchupBuild(WIDE)).toMatchObject({ targetVerified: false })
+    expect(world.getChampion).toHaveBeenCalledTimes(12)
+    expect(world.getVersions).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a usable build for ten minutes while checking the selected population again', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const answers: Record<string, Answer> = { [SELECTED]: 'refused', [OWN_PREVIOUS]: 'complete' }
+    const world = createWorld(answers)
+
+    const first = await world.subject.getMatchupBuild(WIDE)
+    expect(first).toMatchObject({ population: { version: '16.16' }, widenedBecause: 'refused' })
+    expect(world.getChampion).toHaveBeenCalledTimes(4)
+
+    // The refusal of the selected population has expired: it alone is asked again. It now has a
+    // verified part of a build; the build found before still stands, for the reason of the day.
+    answers[SELECTED] = 'partial'
+    vi.setSystemTime(Date.now() + 5 * 60_000)
+    expect(await world.subject.getMatchupBuild(WIDE)).toMatchObject({
+      population: { region: 'kr', tier: 'emerald_plus', version: '16.16' },
+      widenedBecause: 'incomplete'
+    })
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS, SELECTED])
+
+    // Once the selected population has a complete build it is used, whatever was found before.
+    answers[SELECTED] = 'complete'
+    vi.setSystemTime(Date.now() + 11 * 60_000)
+    const own = await world.subject.getMatchupBuild(WIDE)
+    expect(own).toMatchObject({ targetVerified: true, region: 'kr', sourceVersion: '16.17' })
+    expect(own.population).toBeUndefined()
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS, SELECTED, SELECTED])
+  })
+
+  it('stops at a failed request: no further rung, no retry within the minute', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const world = createWorld({
+      [SELECTED]: 'partial',
+      [OWN_PREVIOUS]: new Error('timeout of 8000ms exceeded'),
+      [WORLDWIDE_PREVIOUS]: 'complete'
+    })
+
+    const first = await world.subject.getMatchupBuild(WIDE)
+
+    // What the selected population has is the answer; the worldwide rung is not tried.
+    expect(first).toMatchObject({ targetVerified: true, sourceVersion: '16.17' })
+    expect(first.population).toBeUndefined()
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS])
+    expect(world.logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('timeout of 8000ms exceeded')
+    )
+
+    expect(await world.subject.getMatchupBuild(WIDE)).toBe(first)
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS])
+    expect(world.logger.warn).toHaveBeenCalledTimes(1)
+  })
+
+  it('stops waiting after six seconds with the selected answer, and keeps the late one for later', async () => {
+    vi.useFakeTimers()
+    const world = createWorld({
+      [SELECTED]: 'partial',
+      [OWN_PREVIOUS]: { completeWithGames: 12 },
+      [WORLDWIDE_PREVIOUS]: 'complete'
+    })
+    // The worldwide answer is very slow.
+    const answer = world.getChampion.getMockImplementation()!
+    world.getChampion.mockImplementation(async (region, mode, champion, position, options) => {
+      if (region === 'global') await new Promise((resolve) => setTimeout(resolve, 20_000))
+      return answer(region, mode, champion, position, options)
+    })
+
+    let result: MatchupBuildResult | undefined
+    void world.subject.getMatchupBuild(WIDE).then((value) => (result = value))
+    await vi.advanceTimersByTimeAsync(5_900)
+    expect(result).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(200)
+    // The automatic loadout is waiting for this answer: it gets the selected population's own
+    // (its two sections; the general build is written), not the thin build of the first rung.
+    expect(result).toMatchObject({ targetVerified: true, sourceVersion: '16.17' })
+    expect(result!.parsedSections).toEqual(['summoner_spells', 'starter_items'])
+    expect(result!.population).toBeUndefined()
+    expect(world.logger.warn).toHaveBeenCalledWith(expect.stringContaining('超过 6 秒未答复'))
+
+    // The slow answer still arrives and is remembered: a minute later it is there without
+    // another request to that population.
+    await vi.advanceTimersByTimeAsync(61_000)
+    const later = await world.subject.getMatchupBuild(WIDE)
+    expect(later.population).toEqual({ region: 'global', tier: 'emerald_plus', version: '16.16' })
+    expect(world.asked().filter((population) => population === WORLDWIDE_PREVIOUS)).toHaveLength(1)
+  })
+
+  it('keeps the selected answer when the patch list cannot be read', async () => {
+    const world = createWorld(
+      { [SELECTED]: 'refused', [OWN_PREVIOUS]: 'complete', [WORLDWIDE_PREVIOUS]: 'complete' },
+      new Error('Network Error')
+    )
+
+    const result = await world.subject.getMatchupBuild(WIDE)
+
+    // Without knowing the previous patch nothing can be asked, and nothing is guessed.
+    expect(world.asked()).toEqual([SELECTED])
+    expect(world.getVersions).toHaveBeenCalledTimes(1)
+    expect(result).toMatchObject({ targetVerified: false, overlay: null })
+    expect(result.population).toBeUndefined()
+  })
+
+  it('does not reach into the previous season, and has no rung for the oldest patch', async () => {
+    const newSeason = createWorld({ 'kr/emerald_plus/17.1': 'refused' }, ['17.1', '16.24'])
+    await newSeason.subject.getMatchupBuild({ ...WIDE, version: '17.1' })
+    expect(newSeason.asked()).toEqual(['kr/emerald_plus/17.1'])
+
+    const oldest = createWorld({ 'kr/emerald_plus/16.16': 'partial' })
+    const result = await oldest.subject.getMatchupBuild({ ...WIDE, version: '16.16' })
+    expect(oldest.asked()).toEqual(['kr/emerald_plus/16.16'])
+    expect(result).toMatchObject({ targetVerified: true, sourceVersion: '16.16' })
+    expect(result.population).toBeUndefined()
+  })
+
+  it('puts the rungs on the patch the selected population answered with when none was requested', async () => {
+    const world = createWorld({ 'kr/emerald_plus/latest': 'partial', [OWN_PREVIOUS]: 'complete' })
+
+    const result = await world.subject.getMatchupBuild({ ...WIDE, version: null })
+
+    expect(world.asked()).toEqual(['kr/emerald_plus/latest', OWN_PREVIOUS])
+    expect(result).toMatchObject({
+      version: null,
+      sourceVersion: '16.16',
+      population: { region: 'kr', tier: 'emerald_plus', version: '16.16' }
+    })
+  })
+
+  it('shares the requests of identical concurrent calls and lets a forced refresh ask again', async () => {
+    const world = createWorld({ [SELECTED]: 'partial', [OWN_PREVIOUS]: 'complete' })
+
+    const [first, second] = await Promise.all([
+      world.subject.getMatchupBuild(WIDE),
+      world.subject.getMatchupBuild(WIDE)
+    ])
+    expect(second).toBe(first)
+    expect(world.getChampion).toHaveBeenCalledTimes(4)
+    // Answered from what is remembered, as often as it is asked.
+    expect(await world.subject.getMatchupBuild(WIDE)).toBe(first)
+    expect(world.getChampion).toHaveBeenCalledTimes(4)
+
+    const refreshed = await world.subject.getMatchupBuild({ ...WIDE, force: true })
+    expect(refreshed.population).toEqual({ region: 'kr', tier: 'emerald_plus', version: '16.16' })
+    expect(world.getChampion).toHaveBeenCalledTimes(8)
+    // The patch list is not part of a refresh.
+    expect(world.getVersions).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves each population’s own answer unlabelled for callers that ask for it directly', async () => {
+    const world = createWorld({ [SELECTED]: 'partial', [OWN_PREVIOUS]: 'complete' })
+    await world.subject.getMatchupBuild(WIDE)
+
+    // The coach asks for its own populations without widening; both answers are remembered.
+    const selected = await world.subject.getMatchupBuild(PARAMS)
+    const previous = await world.subject.getMatchupBuild({ ...PARAMS, version: '16.16' })
+
+    expect(selected).toMatchObject({ version: '16.17', targetVerified: true })
+    expect(selected.parsedSections).toEqual(['summoner_spells', 'starter_items'])
+    expect(previous).toMatchObject({ version: '16.16', targetVerified: true })
+    expect(previous.parsedSections).toEqual(SIX_SECTIONS)
+    for (const own of [selected, previous]) {
+      expect(own.population).toBeUndefined()
+      expect(own.widenedBecause).toBeUndefined()
+    }
+    expect(world.getChampion).toHaveBeenCalledTimes(4)
   })
 })

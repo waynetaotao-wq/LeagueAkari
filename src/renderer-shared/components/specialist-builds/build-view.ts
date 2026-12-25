@@ -2,6 +2,7 @@ import type { AkariResourceProviderValue } from '@renderer-shared/providers/akar
 import type {
   SpecialistCatalogue,
   SpecialistGame,
+  SpecialistLane,
   SpecialistPurchase
 } from '@shared/shards/specialist-builds'
 
@@ -86,10 +87,43 @@ export function earlyComponents(
   return early
 }
 
-export function matchupGames(games: SpecialistGame[], id: number) {
+/**
+ * Which lanes' games stand in for the player's own, best first: the same lane, then mid (most
+ * of the sample), then the other lanes. A jungle game has no lane opponent, so it comes last
+ * for a laner.
+ */
+export function lanePreference(lane: SpecialistLane | null): SpecialistLane[] {
+  const order: SpecialistLane[] = ['middle', 'top', 'bottom', 'utility', 'jungle']
+  return lane ? [lane, ...order.filter((other) => other !== lane)] : order
+}
+
+// Newest first within a lane, lanes in order of preference.
+function byLane(rows: SpecialistGame[], lane: SpecialistLane | null) {
+  const order = lanePreference(lane)
+  return [...rows].sort(
+    (a, b) => order.indexOf(a.lane) - order.indexOf(b.lane) || b.startedAt - a.startedAt
+  )
+}
+
+/**
+ * Games against one champion, newest first, and the one shown by default. Records are matched
+ * by opponent only. `lane` is the player's own lane: a complete game from that lane is shown
+ * before a mid game, and a mid game before any other. Never another champion's game.
+ */
+export function matchupGames(
+  games: SpecialistGame[],
+  id: number,
+  lane: SpecialistLane | null = null
+) {
   const rows = games.filter((g) => g.opponentId === id).sort((a, b) => b.startedAt - a.startedAt)
-  const featured = rows.find((g) => g.runes && g.purchases) ?? rows[0] ?? null
+  const ranked = byLane(rows, lane)
+  const featured = ranked.find((g) => g.runes && g.purchases) ?? ranked[0] ?? null
   return { rows, featured }
+}
+
+/** A newer game from the same lane as the one shown was passed over (incomplete or disputed). */
+export function newerSkipped(rows: SpecialistGame[], featured: SpecialistGame | null) {
+  return !!featured && rows.find((game) => game.lane === featured.lane) !== featured
 }
 
 // During a game prefer an actual shop timeline even if only the runes are incomplete.
@@ -98,17 +132,19 @@ export function inGameBuild(
   games: SpecialistGame[],
   id: number,
   startedAt: number | null,
-  conflicts: number[] = []
+  conflicts: number[] = [],
+  lane: SpecialistLane | null = null
 ) {
   const { rows } = matchupGames(games, id)
   const selected =
     startedAt === null ? null : rows.find((game) => Math.abs(game.startedAt - startedAt) <= 2)
-  const consistent = rows.filter((game) => !conflicts.includes(game.startedAt))
+  const ranked = byLane(rows, lane)
+  const consistent = ranked.filter((game) => !conflicts.includes(game.startedAt))
   const recent =
     consistent.find((game) => game.purchases?.length && game.runes) ??
     consistent.find((game) => game.purchases?.length) ??
     consistent[0] ??
-    rows[0] ??
+    ranked[0] ??
     null
   return { rows, featured: selected ?? recent, selected: !!selected }
 }
@@ -118,8 +154,13 @@ export function compareGames(
   games: SpecialistGame[],
   isLarge: (id: number) => boolean
 ) {
+  // Like for like: the same opponent, patch and lane.
   const rows = games.filter(
-    (g) => g.opponentId === game.opponentId && game.patch && g.patch === game.patch
+    (g) =>
+      g.opponentId === game.opponentId &&
+      g.lane === game.lane &&
+      game.patch &&
+      g.patch === game.patch
   )
   const firstItem = (g: SpecialistGame) =>
     g.purchases?.find((p) => p.action === 'buy' && isLarge(p.itemId))?.itemId

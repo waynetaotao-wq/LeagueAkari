@@ -8,10 +8,27 @@ opgg:
       spells: 召唤师技能
       noFlash: 这局无闪现
       preferFlash: 有闪现时用我的 D/F 偏好
-      description: 窗口可见且锁定中单劫后，按卡片这局导入，接受上一版和无闪现组合。默认照抄技能顺序。勾选项取代通用自动推荐，个人预设优先。仅使用专用符文页，关闭不会撤销已导入的内容。
+      description: 窗口可见且锁定劫后，按卡片这局导入，接受上一版和无闪现组合。默认照抄技能顺序，打野与线上的实战不互相导入。勾选的项目先留给 Zed99，确定导不了时交回通用自动推荐，个人预设优先。仅使用专用符文页，关闭不会撤销已导入的内容。
       result: '{{name}} {{status}}'
       preview: 临时查看，暂停导入
       prediction: 等敌方选完并确认对位，或在对位面板指定
+      lane: 分路未知，先在对位面板选分路
+      otherLane: 打野与线上不通用，未导入
+      handBack:
+        lane: 分路未知，交回通用推荐；在对位面板选分路后可导入
+        noSample: 无同对位实战，交回通用推荐
+        conflict: 两站记录有出入，交回通用推荐
+        prediction: 对位未能确认，交回通用推荐；在对位面板指定后可导入
+        preview: 临时查看未结束，交回通用推荐
+        unavailable: 未能及时导入，交回通用推荐
+        wrongPatch: 实战版本不符，交回通用推荐
+        unknownPatch: 版本未确认，交回通用推荐
+        invalid: 与客户端数据不匹配，交回通用推荐
+        otherLane: 打野与线上不通用，交回通用推荐
+        noRoom: 符文页已满，交回通用推荐
+        pageConflict: 专用页重名或受保护，交回通用推荐
+        failed: 读取失败，交回通用推荐
+        newer: 实战已更新，交回通用推荐
       lock: 等待双方锁定
       client: 等待客户端就绪
       noSample: 无同对位实战，保留当前配置
@@ -39,8 +56,8 @@ opgg:
       changed: 选人有变化，请核对
       newer: 实战已更新，保留原配置
       retry: 重新导入
-    title: Zed99 中单劫实战
-    queue: 韩服中单劫
+    title: Zed99 劫实战
+    queue: 韩服单双排
     wait: 等待敌方锁定英雄
     choose: 查看对手
     follow: 跟随对位判断
@@ -49,6 +66,7 @@ opgg:
       preview: 临时查看
       assigned: 客户端分路
       predicted: 推测
+      assumed: '按{{lane}}推测'
       pending: 对位待确认
     live:
       how: 局内怎么看
@@ -71,7 +89,7 @@ opgg:
       pinned: 已选实战
       follow: 跟随最新
       wait: 正在读取本局阵容
-      choose: 中路待确认，可先选对手
+      choose: 对位待确认，可先选对手
       sell: 卖
       previous: 较新的战绩待核实，展示较早一场有购买记录的实战。
       conflict: 两站对这局的记录有出入，仅供参考。
@@ -93,18 +111,25 @@ opgg:
     unavailable: 战绩源暂时不可用，稍后自动重试
     offline: 当前使用本地缓存
     noCachedMatch: '缓存里暂无对阵{{champion}}的记录，联网后自动更新'
-    pendingMid: 等待敌方中路锁定
-    unconfirmed: 中路待确认
+    pendingLane: '等待敌方{{lane}}锁定'
+    unconfirmed: 对位待确认
     updated: 已同步
     partial: 部分记录待补
-    noMatch: '已收录 {{count}} 场中单劫，暂无对阵{{champion}}的实战'
+    noMatch: '已收录 {{count}} 场劫，暂无对阵{{champion}}的实战'
     newerIncomplete: 最新一局资料待补，当前展示最近一场资料完整的实战。
     incomplete: 部分细节暂缺，仅展示这局已核实的内容。
     oldPatch: 这局与当前资源版本不同，装备和符文效果可能有变化。
     versus: 'Zed#99KR1 · 劫 对 {{champion}}'
     selectGame: 切换对局
     count: '共 {{count}} 场'
-    solo: 韩服单双排 · 中单
+    solo: '韩服单双排 · {{lane}}'
+    otherLane: 'Zed99 这局打的是{{lane}}，不是{{mine}}'
+    lanes:
+      top: 上路
+      jungle: 打野
+      middle: 中路
+      bottom: 下路
+      utility: 辅助
     side:
       BLUE: 蓝方
       RED: 红方
@@ -128,7 +153,7 @@ opgg:
     sold: '卖出 {{item}}'
     endInventory: 结算装备 · 按物品栏排列
     method: 大件按当前装备总价至少 2200 金筛选。首件统计只计已买出大件的对局。自动升级可能没有单独的购买记录。时间采用本机时区。
-    gameOption: '{{when}} · {{patch}} · {{result}} {{score}} · {{rune}}'
+    gameOption: '{{when}} · {{lane}} · {{patch}} · {{result}} {{score}} · {{rune}}'
     stats: 属性碎片
     spells: 召唤师技能
     shards:
@@ -173,6 +198,16 @@ opgg:
       ambiguous-starter: 存在多个出门装图标，未自动选择
       catalog-unavailable: 当前资源库未能核对，未自动应用
       unavailable-in-patch: 图标对应内容不在当前峡谷资源库中
+  matchup:
+    population: '{{region}} · {{tier}}'
+    populationOnPatch: '{{region}} · {{tier}} · {{patch}}'
+    patch: '{{patch}} 版本'
+    widened: '{{selected}} 本版本的该对位样本不足，对位数据取自 {{population}}'
+    widenedIncomplete: '{{selected}} 本版本的该对位数据不全，对位数据取自 {{population}}'
+    widenSwitch: 对位数据不够时，自动改用同段位上个版本的完整对位构筑（会标明来源）
+    widenedHint: 胜率、场次和对位构筑都是这一人群自己的数据。
+    unchecked: 其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。
+    header: '对位数据取自 {{population}}'
   titlebar:
     title: 英雄数据
     close: 关闭

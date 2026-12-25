@@ -60,6 +60,9 @@ export class ChampionDataIpcHandlers {
         await settingService.set('preferences', { ...settings.preferences, ...preferences })
       }
     )
+    this._ipc.onCall(namespace, 'setWidenMatchupPopulation', async (_, enabled: boolean) => {
+      await settingService.set('widenMatchupPopulation', enabled)
+    })
   }
 
   dispose() {
