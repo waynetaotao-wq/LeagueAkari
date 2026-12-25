@@ -1338,6 +1338,99 @@ describe('automatic loadout in one ranked champion select', () => {
       .filter(([, method]) => method === 'counterIntel/matchupBuild')
       .map(([, , query]) => query)
 
+  /** The client's own runes, items and spells have not reached the window yet. */
+  const noCatalogue = () => ({
+    items: {},
+    perks: {},
+    perkstyles: { schemaVersion: 0, styles: {} },
+    summonerSpells: {}
+  })
+
+  it('writes a previous-patch build once the client’s catalogue arrives after the answer, without asking again', async () => {
+    const game = open()
+    await settle()
+    // League Akari was started a moment ago: the matchup answer is faster than the client's data.
+    Object.assign(game.lcs.gameData, noCatalogue())
+    game.data.incomplete.add(41)
+    game.data.widened.set(41, { region: 'kr', tier: 'emerald_plus', version: '16.17' })
+    game.enterRanked([22, 41, 86])
+    await settle()
+
+    // Not checked yet: on screen and labelled, not written, and no rune or item is called unknown.
+    expect(matchupOverlayPopulation.value?.version).toBe('16.17')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(game.widget.matchupIdsUnverified).toBe(false)
+    expect(game.runePages()).toEqual(['general'])
+    const asked = matchupRequests(game).length
+
+    // The parts of the catalogue arrive one after another; with the last one the build passes.
+    const catalogue = draftCatalogue()
+    game.lcs.gameData.items = catalogue.items
+    await settle()
+    expect(game.runePages()).toEqual(['general'])
+    Object.assign(game.lcs.gameData, catalogue)
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(game.widget.matchupIdsUnverified).toBe(false)
+    expect(game.runePages()).toEqual(['general', 'vs 41'])
+    expect(game.client.itemSets[0].uid).toContain('-vs41-opgg')
+    expect(matchupRequests(game)).toHaveLength(asked)
+
+    // Session pushes and another sync of the same catalogue: nothing is written or asked again.
+    // (Both builds take the same two summoner spells, so those were written once.)
+    game.enemiesLocked([22, 41, 86])
+    await settle()
+    Object.assign(game.lcs.gameData, draftCatalogue())
+    await settle()
+    expect(game.runePages()).toEqual(['general', 'vs 41'])
+    expect(game.writes()).toEqual({ runes: 2, spells: 1, items: 2 })
+    expect(matchupRequests(game)).toHaveLength(asked)
+  })
+
+  it('keeps a previous-patch build out of the client when the catalogue that arrives lacks one of its items', async () => {
+    const game = open()
+    await settle()
+    Object.assign(game.lcs.gameData, noCatalogue())
+    game.data.widened.set(41, { region: 'global', tier: 'emerald_plus', version: '16.17' })
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.widget.matchupIdsUnverified).toBe(false)
+
+    const catalogue = draftCatalogue()
+    delete catalogue.items[6694]
+    Object.assign(game.lcs.gameData, catalogue)
+    await settle()
+
+    // Now it is known: the item is not in the client. Shown with the reason, never written.
+    expect(game.widget.matchupIdsUnverified).toBe(true)
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(game.runePages()).toEqual(['general'])
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
+  it('with the widening switch off, a catalogue that arrives late changes nothing', async () => {
+    const game = open()
+    game.championDataStore.settings.widenMatchupPopulation = false
+    await settle()
+    Object.assign(game.lcs.gameData, noCatalogue())
+    game.data.incomplete.add(41)
+    game.data.widened.set(41, { region: 'kr', tier: 'emerald_plus', version: '16.17' })
+    game.enterRanked([22, 41, 86])
+    await settle()
+    const before = { writes: game.writes(), status: game.widget.displayMatchupStatus }
+    expect(game.runePages()).toEqual(['general'])
+
+    Object.assign(game.lcs.gameData, draftCatalogue())
+    await settle()
+
+    expect(matchupRequests(game)).toHaveLength(1)
+    expect(matchupRequests(game)[0]).not.toHaveProperty('widen')
+    expect(game.widget.matchupPopulation).toBeNull()
+    expect(game.widget.matchupIdsUnverified).toBe(false)
+    expect({ writes: game.writes(), status: game.widget.displayMatchupStatus }).toEqual(before)
+    expect(game.runePages()).toEqual(['general'])
+  })
+
   it('writes the complete build of another population when the selected one has an incomplete build', async () => {
     const game = open()
     await settle()

@@ -230,8 +230,8 @@ export interface LoadoutCatalogue {
 /**
  * [lolps] 一份对位构筑里，当前客户端资料中查不到的符文、符文系、装备和召唤师技能编号（没有则为空）。
  * 用在取自上个补丁的构筑上：那时还在的东西现在可能已经删掉或换了编号，自动写进客户端会失败或留下
- * 空格子。有查不到的编号（或客户端资料还没到）时，构筑带上 `__matchupIdsUnverified`，只展示、
- * 不交给自动配置。装备按写入时的换算（restoreRecipe）查；属性碎片在符文系的 kStatMod 行里。
+ * 空格子。没有通过核对的构筑带上 `__matchupIdsUnverified`，只展示、不交给自动配置（见
+ * checkLoadoutIds）。装备按写入时的换算（restoreRecipe）查；属性碎片在符文系的 kStatMod 行里。
  */
 export function findUnknownLoadoutIds(
   patch: Record<string, unknown>,
@@ -272,6 +272,30 @@ export function findUnknownLoadoutIds(
   return [...unknown]
 }
 
+/**
+ * 上个补丁的构筑对客户端当前资料的核对结论：
+ *   - `pending` 资料还没到齐（主进程连上客户端后分四份取：装备、符文、符文系、召唤师技能），
+ *     现在什么都说不准——既不能交给自动配置，也不能说「客户端查不到」；
+ *   - `known` 每个编号都查得到，可以交给自动配置；
+ *   - `unknown` 资料到齐了，确实有查不到的编号。
+ */
+export type LoadoutIdCheck = 'pending' | 'known' | 'unknown'
+
+const hasEntries = (record: unknown) => isRecord(record) && Object.keys(record).length > 0
+
+export function checkLoadoutIds(
+  patch: Record<string, unknown>,
+  catalogue: LoadoutCatalogue
+): LoadoutIdCheck {
+  const arrived =
+    hasEntries(catalogue.items) &&
+    hasEntries(catalogue.perks) &&
+    hasEntries(catalogue.perkstyles.styles) &&
+    hasEntries(catalogue.summonerSpells)
+  if (!arrived) return 'pending'
+  return findUnknownLoadoutIds(patch, catalogue).length > 0 ? 'unknown' : 'known'
+}
+
 export function setMatchupOverlay(
   patch: Record<string, unknown> | null,
   label = '',
@@ -310,6 +334,28 @@ export function setMatchupOverlayPreviewOnly(previewOnly: boolean) {
   const patch = matchupOverlay.value
   if (!patch || (patch.__matchupPreviewOnly === true) === previewOnly) return
   matchupOverlay.value = { ...patch, __matchupPreviewOnly: previewOnly }
+}
+
+/**
+ * [lolps] 客户端资料变了（晚到，或重新同步）：对着屏幕上这份构筑再核对一次编号，不重新请求。
+ * 只有取自别的补丁的构筑才需要核对，其余返回 null。写入资格（`__matchupIdsUnverified`）随结论
+ * 更新；结论没变时不动 overlay，免得同一套构筑被当成新的再写一遍。
+ */
+export function recheckMatchupOverlayIds(catalogue: LoadoutCatalogue): LoadoutIdCheck | null {
+  const patch = matchupOverlay.value
+  const identity = matchupOverlayIdentity.value
+  const population = matchupOverlayPopulation.value
+  if (!patch || !identity || !population || population.version === identity.version) return null
+
+  const check = checkLoadoutIds(patch, catalogue)
+  const unverified = check !== 'known'
+  if ((patch.__matchupIdsUnverified === true) !== unverified) {
+    const next: Record<string, unknown> = { ...patch }
+    if (unverified) next.__matchupIdsUnverified = true
+    else delete next.__matchupIdsUnverified
+    matchupOverlay.value = next
+  }
+  return check
 }
 
 export function matchesMatchupOverlayIdentity(

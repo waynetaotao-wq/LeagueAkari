@@ -393,11 +393,13 @@ import {
   type MatchupSessionIdentity
 } from '../../matchup-lifecycle'
 import {
+  type LoadoutIdCheck,
   type MatchupOverlayIdentity,
-  findUnknownLoadoutIds,
+  checkLoadoutIds,
   hasCompleteMatchupLoadout,
   matchesMatchupOverlayIdentity,
   opggPositionToMatchupLane,
+  recheckMatchupOverlayIds,
   setMatchupOverlayPreviewOnly,
   useMatchupOverlay
 } from '../../matchup-overlay'
@@ -771,10 +773,13 @@ function setWidenOn(enabled: boolean) {
 }
 const matchupStatus = ref('')
 /**
- * 上个补丁的构筑里有客户端当前资料查不到的符文或装备：只展示，不交给自动配置。原因写在人群标注
- * 那一行下面（状态行是单行、会被截断，写在末尾看不到）。
+ * 上个补丁的构筑对客户端当前资料的核对结论（null：数据就在所选补丁上，不用核对）。没通过核对的
+ * 构筑只展示、不交给自动配置。只有资料到齐后确实查不到编号（unknown）才写出原因——写在人群标注
+ * 那一行下面（状态行是单行、会被截断，写在末尾看不到）；资料还没到（pending）时什么都不说，
+ * 等它到了再核对一次（见下面对 lcs.gameData 的 watch）。
  */
-const matchupIdsUnverified = computed(() => matchupOverlay.value?.__matchupIdsUnverified === true)
+const matchupIdCheck = ref<LoadoutIdCheck | null>(null)
+const matchupIdsUnverified = computed(() => matchupIdCheck.value === 'unknown')
 const displayMatchupStatus = computed(() => {
   const fallback = matchupOverlay.value && !hasCompleteMatchupLoadout(matchupOverlay.value)
   return `${matchupStatus.value}${fallback ? ' · 自动配置暂用通用构筑' : ''}`
@@ -994,6 +999,7 @@ function clearMatchupOverlay(status = '') {
   bzRuneFilterStatus.value = 'not-requested'
   matchupSections.value = []
   matchupPopulation.value = null
+  matchupIdCheck.value = null
   setMatchupLoadoutPending(false)
   setMatchupOverlay(null)
   syncAutomaticLoadout()
@@ -1143,16 +1149,16 @@ async function loadMatchupForIdentity(
       .filter(Boolean)
       .join(' · ')
     // 取自上个补丁的构筑：符文、装备、召唤师技能的编号要在客户端当前资料里都查得到，才交给
-    // 自动配置；查不到（或资料还没到）就只展示。
-    const idsUnverified =
-      !!population &&
-      population.version !== options.query.version &&
-      findUnknownLoadoutIds(merged.overlay, lcs.gameData).length > 0
+    // 自动配置；查不到、或资料还没到，就先只展示。资料之后到了会再核对（不重新请求）。
+    const idCheck =
+      population && population.version !== options.query.version
+        ? checkLoadoutIds(merged.overlay, lcs.gameData)
+        : null
     setMatchupOverlay(
       {
         ...merged.overlay,
         __matchupPreviewOnly: draftPreviewOnly.value,
-        ...(idsUnverified ? { __matchupIdsUnverified: true } : {})
+        ...(idCheck && idCheck !== 'known' ? { __matchupIdsUnverified: true } : {})
       },
       labelText,
       identity,
@@ -1163,6 +1169,7 @@ async function loadMatchupForIdentity(
     )
     matchupPopulation.value = population
     matchupWidenReason.value = (population && result?.widenedBecause) || 'refused'
+    matchupIdCheck.value = idCheck
     const previousLock = matchupLock.value
     matchupLock.value = {
       owner: { ...options.requestToken.owner },
@@ -1442,6 +1449,25 @@ watch(matchupRefreshGeneration, () => refreshAll())
 watch(widenOn, () => {
   void refreshMatchupOverlay(false, true)
 })
+
+// [lolps] 客户端的装备、符文、召唤师技能资料变了（比对位答复晚到，或重新同步）：屏幕上若是一份
+// 上个补丁的构筑，对着新的资料再核对一次编号，不发任何请求。结论变了（最常见的是「还没到」变成
+// 「都查得到」）才让自动配置重新看一眼，同一套构筑因此只会写一次。
+watch(
+  () => [
+    lcs.gameData.items,
+    lcs.gameData.perks,
+    lcs.gameData.perkstyles,
+    lcs.gameData.summonerSpells
+  ],
+  () => {
+    const before = matchupOverlay.value
+    const check = recheckMatchupOverlayIds(lcs.gameData)
+    if (check === null) return
+    matchupIdCheck.value = check
+    if (matchupOverlay.value !== before) syncAutomaticLoadout()
+  }
+)
 
 // 窗口没有展示给用户时不做下面两种后台刷新（窗口关闭了后台节流，隐藏时
 // document.visibilityState 仍是 visible，所以看窗口管理器的状态）；错过的在重新展示时各补一次。

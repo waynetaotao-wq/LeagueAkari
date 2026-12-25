@@ -785,6 +785,69 @@ describe('matchup data from a wider population', () => {
     expect(shown(view)).toContain('7/7 项） · 自动配置暂用通用构筑')
   })
 
+  /** The client's own runes, items and spells have not reached the window yet. */
+  const noCatalogue = () => ({
+    items: {},
+    perks: {},
+    perkstyles: { schemaVersion: 0, styles: {} },
+    summonerSpells: {}
+  })
+
+  it('waits for the client’s catalogue instead of calling runes and items unknown, then hands the build over once', async () => {
+    const view = mount([22, 41, 86])
+    Object.assign(view.state.gameData, noCatalogue())
+    answerFrom({ region: 'kr', tier: 'emerald_plus', version: '16.17' }, 'incomplete')
+    await settle()
+
+    // Shown and labelled, not handed to the automatic loadout yet — and nothing untrue is said.
+    expect(shown(view)).toContain('对位数据取自 韩国 · 翡翠 + · 16.17 版本')
+    expect(shown(view)).not.toContain('查不到')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    const asked = requests('counterIntel/matchupBuild').length
+    mocks.sync.mockClear()
+
+    // The parts of the catalogue arrive one after another: still waiting until all are there.
+    view.state.gameData.items = draftCatalogue().items
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(shown(view)).not.toContain('查不到')
+    expect(mocks.sync).not.toHaveBeenCalled()
+
+    // All there: the build on screen is checked against it and handed over, once, with no request.
+    Object.assign(view.state.gameData, draftCatalogue())
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(shown(view)).not.toContain('查不到')
+    expect(shown(view)).not.toContain('自动配置暂用通用构筑')
+    expect(mocks.sync).toHaveBeenCalledTimes(1)
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(asked)
+
+    // The same catalogue synced again changes nothing.
+    Object.assign(view.state.gameData, draftCatalogue())
+    await settle()
+    expect(mocks.sync).toHaveBeenCalledTimes(1)
+    expect(requests('counterIntel/matchupBuild')).toHaveLength(asked)
+  })
+
+  it('still holds the build back, and says why, when the catalogue that arrives lacks one of its ids', async () => {
+    const view = mount([22, 41, 86])
+    Object.assign(view.state.gameData, noCatalogue())
+    answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.17' })
+    await settle()
+    expect(shown(view)).not.toContain('查不到')
+
+    const late = draftCatalogue()
+    delete late.items[3142]
+    Object.assign(view.state.gameData, late)
+    await settle()
+
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(shown(view)).toContain(
+      '其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。'
+    )
+    expect(shown(view)).toContain('7/7 项） · 自动配置暂用通用构筑')
+  })
+
   it('does not check a build of the selected patch against the catalogue', async () => {
     const view = mount([22, 41, 86])
     delete view.state.gameData.items[3142]

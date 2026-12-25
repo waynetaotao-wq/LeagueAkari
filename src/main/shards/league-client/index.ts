@@ -265,7 +265,9 @@ export class LeagueClientMain implements IAkariShardInitDispose {
       try {
         gone = !(await getPidsByName(LeagueClientMain.PROCESS_NAME)).includes(last.pid)
       } catch {
-        // 查不了进程：没法确认，口令不用，也不删
+        // 查进程时出错：没法确认，口令不用，也不删。
+        // 注意 Windows 上系统的进程快照失败时，底层返回的是空列表而不是出错，和「进程没了」分不出来，
+        // 那种情况会走下面「已经不是它了」的分支（两样都删，等客户端界面打开后照常连接）。
         return null
       }
     }

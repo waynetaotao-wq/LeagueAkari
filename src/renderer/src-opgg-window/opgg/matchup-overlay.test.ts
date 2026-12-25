@@ -4,6 +4,7 @@ import {
   type LoadoutCatalogue,
   type MatchupOverlayIdentity,
   applyMatchupOverlay,
+  checkLoadoutIds,
   findUnknownLoadoutIds,
   formatMatchupLoadoutSuffix,
   getMatchupLoadoutIdentity,
@@ -13,6 +14,7 @@ import {
   matchupOverlayMeta,
   matchupRefreshGeneration,
   opggPositionToMatchupLane,
+  recheckMatchupOverlayIds,
   requestMatchupRefresh,
   resolveMatchupLoadoutSource,
   setMatchupOverlay,
@@ -279,13 +281,69 @@ describe('a build of the previous patch against the client’s current catalogue
     expect(findUnknownLoadoutIds(build, current)).toEqual(expect.arrayContaining(unknown))
   })
 
+  const empty = (): LoadoutCatalogue => ({
+    items: {},
+    perks: {},
+    perkstyles: { styles: {} },
+    summonerSpells: {}
+  })
+
   it('cannot vouch for anything while the client’s catalogue is not there', () => {
-    const empty = { items: {}, perks: {}, perkstyles: { styles: {} }, summonerSpells: {} }
-    expect(findUnknownLoadoutIds(build, empty).length).toBeGreaterThan(0)
+    expect(findUnknownLoadoutIds(build, empty()).length).toBeGreaterThan(0)
+  })
+
+  it('tells a catalogue that has not arrived from one that lacks an id', () => {
+    // Nothing can be vouched for yet, and nothing is called unknown either.
+    expect(checkLoadoutIds(build, empty())).toBe('pending')
+    // The main process loads the four parts one after another: waiting until all are there.
+    for (const part of ['items', 'perks', 'perkstyles', 'summonerSpells'] as const) {
+      expect(checkLoadoutIds(build, { ...catalogue(), [part]: empty()[part] })).toBe('pending')
+    }
+    expect(checkLoadoutIds(build, catalogue())).toBe('known')
+    const current = catalogue()
+    delete current.items[6694]
+    expect(checkLoadoutIds(build, current)).toBe('unknown')
   })
 
   it('keeps a build marked as unchecked out of the automatic loadout', () => {
     expect(hasCompleteMatchupLoadout(build)).toBe(true)
     expect(hasCompleteMatchupLoadout({ ...build, __matchupIdsUnverified: true })).toBe(false)
+  })
+
+  it('checks the build on screen again when the catalogue changes, and only a build of another patch', () => {
+    const previousPatch = { region: 'kr', tier: 'emerald_plus', version: '16.16' }
+    // Published before the catalogue arrived: on screen, not handed to the automatic loadout.
+    setMatchupOverlay(
+      { ...build, __matchupIdsUnverified: true },
+      '',
+      identity,
+      null,
+      'OP.GG',
+      previousPatch
+    )
+    expect(recheckMatchupOverlayIds(empty())).toBe('pending')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+
+    // The catalogue arrives and knows every id: the same build may now be written.
+    expect(recheckMatchupOverlayIds(catalogue())).toBe('known')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(matchupOverlay.value?.core_items).toEqual(build.core_items)
+    // Checked again with nothing changed: the overlay is left alone, so nothing is written twice.
+    const checked = matchupOverlay.value
+    expect(recheckMatchupOverlayIds(catalogue())).toBe('known')
+    expect(matchupOverlay.value).toBe(checked)
+
+    // An id the client does not have takes the build out again.
+    const lacking = catalogue()
+    delete lacking.items[6694]
+    expect(recheckMatchupOverlayIds(lacking)).toBe('unknown')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+
+    // A build of the selected patch is never checked, whatever the catalogue looks like.
+    setMatchupOverlay(build, '', identity)
+    expect(recheckMatchupOverlayIds(empty())).toBeNull()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    setMatchupOverlay(null)
+    expect(recheckMatchupOverlayIds(catalogue())).toBeNull()
   })
 })
