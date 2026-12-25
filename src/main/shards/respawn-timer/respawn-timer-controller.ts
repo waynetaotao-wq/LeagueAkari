@@ -1,11 +1,17 @@
 import { riotId, summonerName } from '@shared/utils/name'
 import { compareShallow, runInAction } from 'mobx'
 
-import { RESPAWN_TIMER_POLL_INTERVAL, type RespawnTimerMainContext } from './context'
+import {
+  RESPAWN_TIMER_POLL_INTERVAL,
+  RESPAWN_TIMER_REQUEST_TIMEOUT,
+  type RespawnTimerMainContext
+} from './context'
 
 export class RespawnTimerController {
   private _timerId: NodeJS.Timeout | null = null
   private _isStarted = false
+  /** [lolps] 还没有答复的查询；到时限或停止轮询时放弃，放弃之后才到的答复不再采用。 */
+  private readonly _openRequests = new Set<AbortController>()
 
   constructor(private readonly context: RespawnTimerMainContext) {}
 
@@ -58,8 +64,20 @@ export class RespawnTimerController {
       return
     }
 
+    // [lolps] 每次查询都有时限。停止轮询（对局结束、关掉开关）也会放弃它：之后才到的答复
+    // 会把已经清空的计时重新写成「阵亡中」，等下一次清空时界面就又报一次「已复活」。
+    const request = new AbortController()
+    const timeout = setTimeout(() => request.abort(), RESPAWN_TIMER_REQUEST_TIMEOUT)
+    this._openRequests.add(request)
+
     try {
-      const playerList = (await gameClient.api.getLiveClientDataPlayerList()).data
+      const playerList = (
+        await gameClient.api.getLiveClientDataPlayerList({ signal: request.signal })
+      ).data
+      if (request.signal.aborted) {
+        return
+      }
+
       const self = playerList.find((p) => {
         if (p.riotId) {
           return p.riotId === riotId(leagueClient.data.summoner.me)
@@ -85,7 +103,11 @@ export class RespawnTimerController {
           }
         })
       }
-    } catch {}
+    } catch {
+    } finally {
+      clearTimeout(timeout)
+      this._openRequests.delete(request)
+    }
   }
 
   private _startRespawnTimerPoll() {
@@ -112,7 +134,13 @@ export class RespawnTimerController {
       clearInterval(this._timerId)
       this._timerId = null
     }
+    for (const request of this._openRequests) {
+      request.abort()
+    }
+    this._openRequests.clear()
 
+    // [lolps] 全部归零表示「不再跟踪」。界面靠 totalTime 把它和真正的复活分开
+    // （@shared/shards/respawn-timer 的 hasRespawned），这里不要留下上一次阵亡的时长。
     runInAction(() => {
       this.context.state.info = {
         isDead: false,

@@ -1,4 +1,4 @@
-import type { UxCommandLine } from '@shared/shards/league-client-ux'
+import type { UxClientSelector } from '@shared/shards/league-client-ux'
 import type { AxiosRequestConfig } from 'axios'
 
 import type { LeagueClientMainContext } from './context'
@@ -13,8 +13,9 @@ export class LeagueClientIpcHandlers {
       return leagueClient.requestForRenderer(config)
     })
 
-    ipc.onCall(namespace, 'connect', async (_, auth: UxCommandLine & { force?: boolean }) => {
-      return leagueClient.connect(auth)
+    // [lolps] 界面只发进程号（见 UxClientSelector）；这里只取这一个字段，别的一概不往下传
+    ipc.onCall(namespace, 'connect', async (_, target: UxClientSelector) => {
+      return leagueClient.connect({ pid: Number(target?.pid) })
     })
 
     ipc.onCall(namespace, 'disconnect', async () => {
@@ -41,8 +42,13 @@ export class LeagueClientIpcHandlers {
       return leagueClient.unsubscribeLcuEndpoint(subId)
     })
 
-    ipc.onCall(namespace, 'peekClient', async (_, auth: UxCommandLine) => {
-      return leagueClient.peekClient(auth)
+    ipc.onCall(namespace, 'peekClient', async (_, target: UxClientSelector) => {
+      return leagueClient.peekClient({ pid: Number(target?.pid) })
+    })
+
+    // [lolps] 连接口令不再随状态同步给各个窗口；设置里的调试页要显示它时从这里取
+    ipc.onCall(namespace, 'getAuthToken', async () => {
+      return leagueClient.getAuthToken()
     })
   }
 }

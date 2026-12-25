@@ -112,6 +112,7 @@ import { SelfUpdateRenderer } from '@renderer-shared/shards/self-update'
 import { useSelfUpdateStore } from '@renderer-shared/shards/self-update/store'
 import { WindowManagerRenderer } from '@renderer-shared/shards/window-manager'
 import { useMainWindowStore } from '@renderer-shared/shards/window-manager/store'
+import { hasRespawned } from '@shared/shards/respawn-timer'
 import { SummonerInfo } from '@shared/types/league-client/summoner'
 import {
   PlugDisconnected20Filled as PlugDisconnected20FilledIcon,
@@ -168,9 +169,9 @@ const handleStartUpdate = () => {
 const notification = useNotification()
 
 watch(
-  () => rts.info.isDead,
-  (isDead, prevIsDead) => {
-    if (!isDead && prevIsDead && mws.focus === 'focused') {
+  () => rts.info,
+  (info, previous) => {
+    if (hasRespawned(previous, info) && mws.focus === 'focused') {
       notification.success({
         title: () => t('navigation.sidebar.status.respawned'),
         content: () => t('navigation.sidebar.status.respawnedContent'),

@@ -201,7 +201,7 @@ import { useLeagueClientStore } from '@renderer-shared/shards/league-client/stor
 import { profileIconUri } from '@renderer-shared/shards/league-client/game-data-assets'
 import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { useSgpStore } from '@renderer-shared/shards/sgp/store'
-import { UxCommandLine } from '@shared/shards/league-client-ux'
+import type { UxClientInfo } from '@shared/shards/league-client-ux'
 import { getSgpServerId } from '@shared/utils/sgp'
 import { PlugDisconnected24Filled as PlugDisconnected24FilledIcon } from '@vicons/fluent'
 import { RefreshSharp as RefreshIcon } from '@vicons/ionicons5'
@@ -270,7 +270,7 @@ const actions = computed(() => {
   ]
 })
 
-const handleConnect = (cmd: UxCommandLine) => {
+const handleConnect = (cmd: UxClientInfo) => {
   if (lcs.connectingClient?.pid === cmd.pid) {
     lc.disconnect()
     return

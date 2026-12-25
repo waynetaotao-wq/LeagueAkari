@@ -1,5 +1,5 @@
-import { UxCommandLine } from '@shared/shards/league-client-ux'
-import { makeAutoObservable, observableRef, observableStruct } from 'mobx'
+import { type UxClientInfo, UxCommandLine, toUxClientInfo } from '@shared/shards/league-client-ux'
+import { computedStruct, makeAutoObservable, observableRef, observableStruct } from 'mobx'
 
 export type LcConnectionStateType = 'connecting' | 'connected' | 'disconnected'
 
@@ -53,5 +53,33 @@ export class LeagueClientState {
 
   setConnectingClient(c: UxCommandLine | null) {
     this.connectingClient = c
+  }
+}
+
+/**
+ * [lolps] What the renderers are told about the connection: the same properties under the same
+ * names, but the connected client and the one being connected to only as port, process id,
+ * region and platform. The command lines with the two passwords stay in
+ * {@link LeagueClientState}, where the other main-process modules read them.
+ */
+export class LeagueClientSyncedState {
+  constructor(private readonly _state: LeagueClientState) {
+    makeAutoObservable<this, '_state'>(this, {
+      _state: false,
+      auth: computedStruct,
+      connectingClient: computedStruct
+    })
+  }
+
+  get connectionState() {
+    return this._state.connectionState
+  }
+
+  get auth(): UxClientInfo | null {
+    return this._state.auth && toUxClientInfo(this._state.auth)
+  }
+
+  get connectingClient(): UxClientInfo | null {
+    return this._state.connectingClient && toUxClientInfo(this._state.connectingClient)
   }
 }

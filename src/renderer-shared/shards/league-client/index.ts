@@ -1,6 +1,6 @@
 import { Config, Dep, Shard } from '@shared/akari-shard'
 import { LeagueClientHttpApiAxiosHelper } from '@shared/http-api-axios-helper/league-client'
-import { UxCommandLine } from '@shared/shards/league-client-ux'
+import type { UxClientSelector } from '@shared/shards/league-client-ux'
 import type { LcuEvent } from '@shared/types/league-client/event'
 import { SummonerInfo } from '@shared/types/league-client/summoner'
 import { RadixEventEmitter } from '@shared/utils/event-emitter'
@@ -98,8 +98,12 @@ export class LeagueClientRenderer {
     return this._ipc.call(MAIN_SHARD_NAMESPACE, 'disconnect')
   }
 
-  connect(auth: UxCommandLine) {
-    return this._ipc.call(MAIN_SHARD_NAMESPACE, 'connect', auth)
+  /**
+   * [lolps] 只告诉主进程要连哪个进程；口令在主进程那边，界面拿不到也不需要。
+   * @returns 这个客户端还在运行、已经开始连接时为 true
+   */
+  connect(client: UxClientSelector): Promise<boolean> {
+    return this._ipc.call(MAIN_SHARD_NAMESPACE, 'connect', { pid: client.pid })
   }
 
   writeItemSetsToDisk(items: any[] | null, clearPrevious?: boolean) {
@@ -110,7 +114,17 @@ export class LeagueClientRenderer {
     return this._ipc.call(MAIN_SHARD_NAMESPACE, 'fixWindowMethodA', config)
   }
 
-  peekClient(auth: UxCommandLine): Promise<{ summoner: SummonerInfo; profileIcon: string } | null> {
-    return this._ipc.call(MAIN_SHARD_NAMESPACE, 'peekClient', auth)
+  peekClient(
+    client: UxClientSelector
+  ): Promise<{ summoner: SummonerInfo; profileIcon: string } | null> {
+    return this._ipc.call(MAIN_SHARD_NAMESPACE, 'peekClient', { pid: client.pid })
+  }
+
+  /**
+   * [lolps] 当前连接的客户端的口令，只给设置里的调试页显示用：它不再随连接状态同步过来，
+   * 要看的时候才向主进程取。没有连接时是 null。
+   */
+  getAuthToken(): Promise<string | null> {
+    return this._ipc.call(MAIN_SHARD_NAMESPACE, 'getAuthToken')
   }
 }

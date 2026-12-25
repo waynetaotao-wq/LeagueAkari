@@ -1,5 +1,5 @@
 import { InitializationProgress, LcConnectionStateType } from '@shared/shards/league-client'
-import { UxCommandLine } from '@shared/shards/league-client-ux'
+import type { UxClientInfo } from '@shared/shards/league-client-ux'
 import {
   ChampSelectSession,
   GridChamp,
@@ -29,8 +29,9 @@ import { computed, shallowReactive, shallowRef } from 'vue'
 
 export const useLeagueClientStore = defineStore('shard:league-client-renderer', () => {
   const connectionState = shallowRef<LcConnectionStateType>('disconnected')
-  const auth = shallowRef<UxCommandLine | null>(null)
-  const connectingClient = shallowRef<UxCommandLine | null>(null)
+  // [lolps] 只有端口、进程号、大区和平台：客户端的口令留在主进程，不同步到界面。
+  const auth = shallowRef<UxClientInfo | null>(null)
+  const connectingClient = shallowRef<UxClientInfo | null>(null)
 
   const isConnected = computed(() => connectionState.value === 'connected')
   const isConnecting = computed(() => connectionState.value === 'connecting')

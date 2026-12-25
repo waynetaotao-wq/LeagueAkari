@@ -142,7 +142,7 @@ import { useLeagueClientStore } from '@renderer-shared/shards/league-client/stor
 import { profileIconUri } from '@renderer-shared/shards/league-client/game-data-assets'
 import { useSelfUpdateStore } from '@renderer-shared/shards/self-update/store'
 import { useSgpStore } from '@renderer-shared/shards/sgp/store'
-import { UxCommandLine } from '@shared/shards/league-client-ux'
+import type { UxClientInfo } from '@shared/shards/league-client-ux'
 import { getSgpServerId } from '@shared/utils/sgp'
 import { ChevronRight20Filled, PlugConnected24Filled } from '@vicons/fluent'
 import { useTranslation } from 'i18next-vue'
@@ -248,19 +248,19 @@ const otherClients = computed(() => {
   return lcuxs.launchedClients.filter((c) => c.pid !== lcs.auth?.pid)
 })
 
-const otherClientName = (client: UxCommandLine, index: number) => {
+const otherClientName = (client: UxClientInfo, index: number) => {
   const summoner = lcps.connectableClientExtraInfo[client.pid]?.summoner
   const name = summoner?.gameName || summoner?.displayName || '—'
   const seed = summoner?.gameName || summoner?.puuid || String(client.pid)
   return masked(name, () => streamerSummonerName(seed, index))
 }
 
-const otherClientTagLine = (client: UxCommandLine) => {
+const otherClientTagLine = (client: UxClientInfo) => {
   const summoner = lcps.connectableClientExtraInfo[client.pid]?.summoner
   return masked(summoner ? `#${summoner.tagLine}` : '—', '#####')
 }
 
-const handleConnect = (cmd: UxCommandLine) => {
+const handleConnect = (cmd: UxClientInfo) => {
   if (lcs.connectingClient?.pid === cmd.pid) {
     lc.disconnect()
     return

@@ -18,7 +18,7 @@ import {
   type LeagueClientUxMainContext
 } from './context'
 import { LeagueClientUxIpcHandlers } from './ipc-handlers'
-import { LeagueClientUxSettings, LeagueClientUxState } from './state'
+import { LeagueClientUxSettings, LeagueClientUxState, LeagueClientUxSyncedState } from './state'
 import { LeagueClientUxCommandLineReader } from './ux-command-line-reader'
 
 const execAsync = util.promisify(cp.exec)
@@ -36,6 +36,8 @@ export class LeagueClientUxMain implements IAkariShardInitDispose {
 
   public readonly settings = new LeagueClientUxSettings()
   public readonly state = new LeagueClientUxState()
+  /** [lolps] What the renderers see of `state`: the clients without their passwords. */
+  public readonly syncedState = new LeagueClientUxSyncedState(this.state)
 
   private readonly _logger: AkariLogger
   private readonly _settingService: SetterSettingService
@@ -135,7 +137,8 @@ export class LeagueClientUxMain implements IAkariShardInitDispose {
     await this._settingService.applyToState()
 
     this._mobxUtils.propSync(LeagueClientUxMain.id, 'settings', this.settings, ['useWmi'])
-    this._mobxUtils.propSync(LeagueClientUxMain.id, 'state', this.state, [
+    // [lolps] 同步给界面的是不含口令的那一份；完整的命令行只留在主进程的 this.state 里。
+    this._mobxUtils.propSync(LeagueClientUxMain.id, 'state', this.syncedState, [
       'launchedClients',
       'hasClientButNoCommandLine'
     ])

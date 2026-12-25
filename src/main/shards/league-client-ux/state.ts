@@ -1,5 +1,5 @@
-import { UxCommandLine } from '@shared/shards/league-client-ux'
-import { makeAutoObservable, observableStruct } from 'mobx'
+import { type UxClientInfo, UxCommandLine, toUxClientInfo } from '@shared/shards/league-client-ux'
+import { computedStruct, makeAutoObservable, observableStruct } from 'mobx'
 
 export class LeagueClientUxSettings {
   useWmi = false
@@ -31,5 +31,27 @@ export class LeagueClientUxState {
 
   setHasClientButNoCommandLine(has: boolean) {
     this.hasClientButNoCommandLine = has
+  }
+}
+
+/**
+ * [lolps] What the renderers are told about the running clients: the same properties under the
+ * same names, but each client only as its port, process id, region and platform. The command
+ * lines with the two passwords stay in {@link LeagueClientUxState}, in the main process.
+ */
+export class LeagueClientUxSyncedState {
+  constructor(private readonly _state: LeagueClientUxState) {
+    makeAutoObservable<this, '_state'>(this, {
+      _state: false,
+      launchedClients: computedStruct
+    })
+  }
+
+  get launchedClients(): UxClientInfo[] {
+    return this._state.launchedClients.map(toUxClientInfo)
+  }
+
+  get hasClientButNoCommandLine() {
+    return this._state.hasClientButNoCommandLine
   }
 }

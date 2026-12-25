@@ -4,12 +4,18 @@ import { AKARI_PROXY_REQUEST_ID_HEADER } from '@shared/akari-protocol/proxy-requ
 import { IAkariShardInitDispose, Shard } from '@shared/akari-shard'
 import { SUBSCRIBED_LCU_ENDPOINTS } from '@shared/constants/subscribed-lcu-endpoints'
 import { LeagueClientHttpApiAxiosHelper } from '@shared/http-api-axios-helper/league-client'
-import { UxCommandLine } from '@shared/shards/league-client-ux'
+import {
+  type UxClientInfo,
+  type UxClientSelector,
+  UxCommandLine,
+  toUxClientInfo
+} from '@shared/shards/league-client-ux'
 import { SummonerInfo } from '@shared/types/league-client/summoner'
 import { RadixEventEmitter } from '@shared/utils/event-emitter'
 import { sleep } from '@shared/utils/sleep'
 import axios, { AxiosInstance, AxiosRequestConfig, isAxiosError } from 'axios'
 import { AxiosRetry } from 'axios-retry'
+import { app, safeStorage } from 'electron'
 import { compareShallow } from 'mobx'
 import fs from 'node:fs'
 import { ClientRequestArgs } from 'node:http'
@@ -28,12 +34,15 @@ import { SettingFactoryMain } from '../setting-factory'
 import { SetterSettingService } from '../setting-factory/setter-setting-service'
 import {
   LEAGUE_CLIENT_MAIN_NAMESPACE,
+  LEAGUE_CLIENT_RESUME_CREDENTIAL_FILE,
   LeagueClientLcuUninitializedError,
   type LeagueClientMainContext
 } from './context'
 import { LeagueClientIpcHandlers } from './ipc-handlers'
+import { LAST_CONNECTED_CLIENT_KEY, readLastConnectedClient } from './last-connected-client'
 import { LeagueClientData } from './lc-state'
-import { LeagueClientSettings, LeagueClientState } from './state'
+import { LeagueClientResumeCredentialLoader } from './resume-credential-loader'
+import { LeagueClientSettings, LeagueClientState, LeagueClientSyncedState } from './state'
 
 const axiosRetry = require('axios-retry').default as AxiosRetry
 
@@ -56,11 +65,18 @@ export class LeagueClientMain implements IAkariShardInitDispose {
 
   public readonly settings = new LeagueClientSettings()
   public readonly state = new LeagueClientState()
+  /** [lolps] What the renderers see of `state`: the clients without their passwords. */
+  public readonly syncedState = new LeagueClientSyncedState(this.state)
 
   private readonly _logger: AkariLogger
   private readonly _settingService: SetterSettingService
   private readonly _context: LeagueClientMainContext
   private readonly _ipcHandlers: LeagueClientIpcHandlers
+  /**
+   * [lolps] 上次连接的客户端的连接信息（含口令），加密后单独存一个文件，只有这个模块碰它：
+   * 不进设置表、不同步给窗口、没有任何调用能把它读出去、不写日志。见 resume-credential-loader.ts。
+   */
+  private readonly _resumeCredentialLoader: LeagueClientResumeCredentialLoader
 
   private _httpClient: AxiosInstance | null = null
   private _webSocket: WebSocket | null = null
@@ -75,8 +91,6 @@ export class LeagueClientMain implements IAkariShardInitDispose {
 
   private _assetLimiter = new PQueue({ concurrency: 8 })
 
-  // 处理仅关闭 UX 而 LeagueClient 未关闭的情况
-  private _shouldHaveOneAttempt = false
   private _manuallyDisconnected = false
 
   get http() {
@@ -129,15 +143,26 @@ export class LeagueClientMain implements IAkariShardInitDispose {
     }
     this._ipcHandlers = new LeagueClientIpcHandlers(this._context)
     this._leagueClientData = new LeagueClientData(this._context)
+    this._resumeCredentialLoader = new LeagueClientResumeCredentialLoader(
+      path.join(app.getPath('userData'), LEAGUE_CLIENT_RESUME_CREDENTIAL_FILE),
+      safeStorage
+    )
 
     this._registerProtocol()
   }
 
   async onInit() {
     this._leagueClientData.init()
-    this._setupState()
+    const settingsApplied = this._setupState()
     this._ipcHandlers.register()
-    this._watchConnection()
+    // [lolps] 旧版把上次连接的整条命令行（连口令）存在设置里。先把它清干净再往下走：
+    // 这一步做完之前这个模块不算启动完，窗口来读设置、用户导出设置都在它之后。
+    const lastConnectedClient = await this._scrubLastConnectedClient()
+    if (!lastConnectedClient) {
+      // 不记得上次连的是哪个客户端，加密留着的那份口令也就对不上号了：不留
+      await this._resumeCredentialLoader.clear()
+    }
+    this._watchConnection(settingsApplied, lastConnectedClient)
   }
 
   async onDispose() {
@@ -145,31 +170,144 @@ export class LeagueClientMain implements IAkariShardInitDispose {
     this._disconnect()
     this.events.clear()
     this._protocol.unregisterDomain('league-client')
+    // [lolps] 刚连上就退出时，加密留着的那份连接信息可能还没写完：等它写完（或删完）再算清理结束
+    await this._resumeCredentialLoader.whenIdle()
   }
 
   /**
-   * 有的时候可能只会关闭 UX，但命令行是通过 UX 获取的
+   * [lolps] 读出设置里记的「上次连接的客户端」，顺手把旧版留下的口令清掉。
    *
-   * 我们先缓存一次已经连接的信息。如果软件启动时没找到 UX 但客户端存在，则尝试连接一次
+   * 现在只存端口、进程号、大区和平台（last-connected-client.ts）。存着别的东西（旧版的整条命令行）
+   * 就改写成这四项，认不出来就删掉；返回的也只有这四项，存着的口令无论如何不会被拿去连接。
    */
-  private async _tryResumeConnection() {
-    const lastConnectedClient = await this._settingService._getFromStorage('lastConnectedClient')
+  private async _scrubLastConnectedClient(): Promise<UxClientInfo | null> {
+    try {
+      const stored = await this._settingService._getFromStorage(LAST_CONNECTED_CLIENT_KEY)
+      if (stored === undefined || stored === null) {
+        return null
+      }
 
-    if (lastConnectedClient !== null) {
-      const p1 = await getPidsByName(LeagueClientUxMain.UX_PROCESS_NAME)
-      const p2 = await getPidsByName(LeagueClientMain.PROCESS_NAME)
+      const { client, clean } = readLastConnectedClient(stored)
+      if (clean) {
+        return client
+      }
 
-      if (p1.length === 0 && p2.length === 1) {
-        // [lolps] 日志只记端口、pid 和大区；authToken / riotClientAuthToken 是客户端密码，不能进日志
-        const { port, pid, region, rsoPlatformId } = lastConnectedClient
-        this._logger.info('Trying to resume connection', { port, pid, region, rsoPlatformId })
+      if (client) {
+        const rewritten = await this._settingService
+          ._saveToStorage(LAST_CONNECTED_CLIENT_KEY, client)
+          .then(
+            () => true,
+            () => false
+          )
+        if (rewritten) {
+          return client
+        }
+      }
 
-        this._shouldHaveOneAttempt = true
-        this.state.setConnectingClient(lastConnectedClient)
-      } else {
-        await this._settingService._removeFromStorage('lastConnectedClient').catch(() => {})
+      // 认不出来，或者改写没成功：整条删掉，不让带口令的那一份留着
+      await this._settingService._removeFromStorage(LAST_CONNECTED_CLIENT_KEY)
+      return null
+    } catch (error) {
+      // 只记报错的那句话：整个错误对象里可能带着正在处理的那条设置
+      this._logger.warn(
+        'Failed to clean up the stored last connected client',
+        error instanceof Error ? error.message : String(error)
+      )
+      return null
+    }
+  }
+
+  /**
+   * [lolps] 启动时接着连上次连接的那个客户端。
+   *
+   * 设置里只记着它的端口和进程号。口令先从主进程自己读到的命令行里取：同一个进程号、同一个端口的
+   * 客户端还开着就连它，连的是自己读到的那一条。
+   *
+   * 读不到它的命令行时（只关了客户端的界面、客户端还开着——对局中常见；命令行是从界面进程上
+   * 读的），改用程序自己加密留着的那份连接信息试一次，条件见 _takeResumeCredential。
+   * 上游这时用的是存在设置里的整条命令行；设置里现在不存口令，所以另留了这一份。
+   */
+  private async _tryResumeConnection(last: UxClientInfo) {
+    await this._leagueClientUx.update()
+    const client = this._leagueClientUx.state.launchedClients.find(
+      (c) => c.pid === last.pid && c.port === last.port
+    )
+
+    if (client) {
+      // 日志只记端口、pid 和大区；authToken / riotClientAuthToken 是客户端密码，不能进日志
+      this._logger.info('Trying to resume connection', toUxClientInfo(client))
+      this.state.setConnectingClient(client)
+      return
+    }
+
+    const kept = await this._takeResumeCredential(last)
+    if (kept) {
+      this._logger.info('Trying to resume connection', toUxClientInfo(kept))
+      // 不等它连完：和上面一样，后面的自动连接、日志这些监听照常挂上
+      void this._resumeOnce(kept)
+    }
+  }
+
+  /**
+   * [lolps] 加密留着的那份连接信息现在能不能用；能用就返回它，其余情况返回 null。
+   *
+   * 三条都成立才用：读不到这个进程号的命令行；这个进程号现在仍然是一个客户端进程
+   * （LeagueClient.exe）；留着的那一份说的正是它（进程号和端口都对得上）。
+   *
+   * 确定已经不是它了（进程没了、进程号上换了别的程序或别的客户端）：口令和设置里的记录都删掉。
+   * 对不上号的口令也删掉。只是没留口令（系统加密不可用、旧版升级上来）：什么都不动。
+   */
+  private async _takeResumeCredential(last: UxClientInfo): Promise<UxCommandLine | null> {
+    // 读得到这个进程号的命令行，端口却不是记着的那个：这个进程号上已经是另一个客户端
+    let gone = this._leagueClientUx.state.launchedClients.some((c) => c.pid === last.pid)
+
+    if (!gone) {
+      try {
+        gone = !(await getPidsByName(LeagueClientMain.PROCESS_NAME)).includes(last.pid)
+      } catch {
+        // 查不了进程：没法确认，口令不用，也不删
+        return null
       }
     }
+
+    if (gone) {
+      await this._forgetLastConnectedClient()
+      return null
+    }
+
+    const kept = await this._resumeCredentialLoader.load()
+    if (kept && kept.pid === last.pid && kept.port === last.port) {
+      return kept
+    }
+
+    if (kept) {
+      await this._resumeCredentialLoader.clear()
+    }
+    return null
+  }
+
+  /**
+   * [lolps] 用加密留着的连接信息连一次。连不上（被拒绝、口令不认、超时，不管哪种）就把它删掉，
+   * 不重试；之后等客户端界面打开，照常按读到的命令行连接。
+   */
+  private async _resumeOnce(kept: UxCommandLine) {
+    try {
+      await this._connectToLcu(kept)
+    } catch (error) {
+      await this._forgetLastConnectedClient()
+      // 只记原因的代号（如 ECONNREFUSED）：错误对象和它的说明文字里可能带着连接地址
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      this._logger.info(
+        'Could not resume connection, the kept connection is dropped',
+        ...(typeof code === 'string' && /^\w+$/.test(code) ? [code] : [])
+      )
+    }
+  }
+
+  /** [lolps] 上次连接的那个客户端已经不作数了：加密留着的口令和设置里记的那四项都删掉。 */
+  private async _forgetLastConnectedClient() {
+    await this._resumeCredentialLoader.clear()
+    await this._settingService._removeFromStorage(LAST_CONNECTED_CLIENT_KEY).catch(() => {})
   }
 
   private _registerProtocol() {
@@ -227,7 +365,8 @@ export class LeagueClientMain implements IAkariShardInitDispose {
   private async _setupState() {
     await this._settingService.applyToState()
 
-    this._mobxUtils.propSync(LeagueClientMain.id, 'state', this.state, [
+    // [lolps] 同步给界面的是不含口令的那一份；完整的连接信息只留在主进程的 this.state 里。
+    this._mobxUtils.propSync(LeagueClientMain.id, 'state', this.syncedState, [
       'auth',
       'connectionState',
       'connectingClient'
@@ -255,22 +394,41 @@ export class LeagueClientMain implements IAkariShardInitDispose {
     }
   }
 
-  async connect(auth: UxCommandLine & { force?: boolean }) {
+  /**
+   * [lolps] 连接界面里选中的那个客户端。界面只说进程号，口令由主进程从自己读到的命令行里取：
+   * 命令行不再同步给界面，界面发来的其它字段一概不用。
+   * @returns 这个客户端还在运行、已经开始连接时为 true
+   */
+  async connect(target: UxClientSelector) {
     if (this.state.connectionState === 'connected') {
       this._disconnect()
     }
 
-    if (auth.force) {
-      this._shouldHaveOneAttempt = true
-    }
-
     await this._leagueClientUx.update()
-    this.state.setConnectingClient(auth)
+    const client = this._findLaunchedClient(target)
+    // 刚刷新过的列表里已经没有它（客户端关掉了）：不连，也不留下连接目标
+    this.state.setConnectingClient(client)
+    return client !== null
+  }
+
+  private _findLaunchedClient(target: UxClientSelector) {
+    return this._leagueClientUx.state.launchedClients.find((c) => c.pid === target.pid) ?? null
+  }
+
+  /**
+   * [lolps] 当前连接的客户端的口令，只给设置里的调试页显示用。它不再随连接状态同步到各个窗口，
+   * 要看的时候才取。
+   */
+  getAuthToken() {
+    return this.state.auth?.authToken ?? null
   }
 
   disconnect() {
     this._manuallyDisconnected = true
     this._disconnect()
+    // [lolps] 用户自己断开的：加密留着的口令随之删掉，下次启动不会拿它去连。
+    // （程序退出走的是 onDispose，不经过这里，那一份留着给下次启动用。）
+    void this._resumeCredentialLoader.clear()
   }
 
   subscribeLcuEndpoint(uri: string) {
@@ -314,7 +472,10 @@ export class LeagueClientMain implements IAkariShardInitDispose {
     this.state.setDisconnected()
   }
 
-  private async _watchConnection() {
+  private async _watchConnection(
+    settingsApplied: Promise<unknown>,
+    lastConnectedClient: UxClientInfo | null
+  ) {
     this._mobxUtils.reaction(
       () => this.state.connectingClient,
       (auth) => {
@@ -326,8 +487,11 @@ export class LeagueClientMain implements IAkariShardInitDispose {
       }
     )
 
-    if (this.settings.autoConnect) {
-      await this._tryResumeConnection()
+    // [lolps] 设置读完才知道自动连接开没开（原来不等，存着「关」的时候启动时也会去接着连）
+    await settingsApplied.catch(() => {})
+
+    if (this.settings.autoConnect && lastConnectedClient) {
+      await this._tryResumeConnection(lastConnectedClient)
     }
 
     // 当客户端唯一时，自动连接到该 LeagueClient
@@ -402,8 +566,10 @@ export class LeagueClientMain implements IAkariShardInitDispose {
       }
 
       // 目标连接对象已不在当前启动列表中，停止连接
+      // [lolps] 原来这里和循环末尾有一条「只试一次、不看启动列表」的旁路，给「按存下来的口令重连」
+      // 用。这个循环里的连接目标现在一定是主进程自己读到的命令行里的一条；启动时用加密留着的
+      // 连接信息试的那一次不走这个循环，见 _resumeOnce。
       if (
-        !this._shouldHaveOneAttempt &&
         !this._leagueClientUx.state.launchedClients.find(
           (c) => c.pid === this.state.connectingClient?.pid
         )
@@ -422,12 +588,6 @@ export class LeagueClientMain implements IAkariShardInitDispose {
           this._logger.warn(`Error connecting to LC`, error)
           break
         }
-      }
-
-      if (this._shouldHaveOneAttempt) {
-        this._shouldHaveOneAttempt = false
-        this.state.setConnectingClient(null)
-        break
       }
 
       await sleep(LeagueClientMain.CONNECT_TO_LC_RETRY_INTERVAL)
@@ -532,7 +692,12 @@ export class LeagueClientMain implements IAkariShardInitDispose {
       await initWs()
       await this._initHttpInstance(cmd)
       this.state.setConnected(cmd)
-      this._settingService._saveToStorage('lastConnectedClient', cmd).catch(() => {})
+      // [lolps] 设置里只记认得出它的四项，不记口令：设置表任何窗口都读得到，导出设置时也会写进文件
+      this._settingService
+        ._saveToStorage(LAST_CONNECTED_CLIENT_KEY, toUxClientInfo(cmd))
+        .catch(() => {})
+      // [lolps] 完整的连接信息另外加密留一份，换掉上一个客户端的；只在启动时接着连用得上
+      void this._resumeCredentialLoader.save(cmd)
     } catch (error) {
       this.state.setDisconnected()
       this._cleanup()
@@ -640,8 +805,15 @@ export class LeagueClientMain implements IAkariShardInitDispose {
 
   /**
    * 在连接之前, 先尝试获取一些召唤师信息
+   *
+   * [lolps] 界面只说进程号，口令由主进程自己取（同 connect）。
    */
-  async peekClient(auth: UxCommandLine) {
+  async peekClient(target: UxClientSelector) {
+    const auth = this._findLaunchedClient(target)
+    if (!auth) {
+      return null
+    }
+
     const c = axios.create({
       baseURL: `https://127.0.0.1:${auth.port}`,
       headers: {

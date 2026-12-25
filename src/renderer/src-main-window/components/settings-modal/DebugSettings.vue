@@ -134,7 +134,7 @@
               </tr>
               <tr>
                 <td>{{ t('settings.debug.lcuConnection.auth') }}</td>
-                <td><CopyableText :text="lc.auth?.authToken ?? '-'" /></td>
+                <td><CopyableText :text="lcuAuthToken ?? '-'" /></td>
               </tr>
               <tr>
                 <td>{{ t('settings.debug.lcuConnection.rsoPlatform') }}</td>
@@ -258,6 +258,7 @@ import SettingsSection from '@main-window/settings-navigation/NavigableSettingsS
 import { useInstance } from '@renderer-shared/shards'
 import { AppCommonRenderer } from '@renderer-shared/shards/app-common'
 import { useAppCommonStore } from '@renderer-shared/shards/app-common/store'
+import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { RendererDebugRenderer } from '@renderer-shared/shards/renderer-debug'
@@ -298,6 +299,21 @@ const mui = useMainWindowUiStore()
 const log = useInstance(LoggerRenderer)
 const app = useInstance(AppCommonRenderer)
 const rd = useInstance(RendererDebugRenderer)
+const leagueClient = useInstance(LeagueClientRenderer)
+
+// [lolps] 客户端的连接口令不再随连接状态同步到各个窗口：这一页开着、并且连上了客户端时，
+// 才向主进程取来显示。
+const lcuAuthToken = shallowRef<string | null>(null)
+watch(
+  () => lc.auth?.pid,
+  async (pid) => {
+    lcuAuthToken.value = null
+    if (pid === undefined) return
+    const token = await leagueClient.getAuthToken().catch(() => null)
+    if (lc.auth?.pid === pid) lcuAuthToken.value = token
+  },
+  { immediate: true }
+)
 
 const gameflowText = computed(() => {
   return {
