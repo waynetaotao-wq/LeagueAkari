@@ -41,6 +41,8 @@ import { type OpggWorkspace, useWorkspaceTab } from './workspace-tab'
 // write a real client would receive is recorded. Nothing here proves real LCU or Electron behaviour.
 const mocks = vi.hoisted(() => ({
   instance: vi.fn(),
+  personal: vi.fn(),
+  warning: vi.fn(),
   championDataStore: vi.fn(),
   opggStore: vi.fn(),
   leagueClientStore: vi.fn(),
@@ -63,7 +65,7 @@ vi.mock('@renderer-shared/shards/window-manager/store', () => ({
   useOpggWindowStore: mocks.windowStore
 }))
 vi.mock('@renderer-shared/shards/auto-champ-config/store', () => ({
-  useAutoChampConfigStore: () => ({ settings: { runesV2: {}, summonerSpells: {} } })
+  useAutoChampConfigStore: mocks.personal
 }))
 vi.mock('@renderer-shared/providers/akari-resource', () => ({
   useAkariResourceProvider: () => ({ champions: { name: (id: number) => `英雄 ${id}` } })
@@ -75,11 +77,13 @@ vi.mock('@renderer-shared/components/bz-guide/BzImageLoadout.vue', () => ({
   default: { render: () => null }
 }))
 vi.mock('@vicons/ionicons5', () => ({ RefreshSharp: { render: () => null } }))
-vi.mock('i18next-vue', () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+vi.mock('i18next-vue', () => ({
+  useTranslation: () => ({ t: (key: string) => (key === 'appName' ? 'League Akari' : key) })
+}))
 vi.mock('naive-ui', async () => {
   const { defineComponent, h } = await import('vue')
   return {
-    useMessage: () => ({ error: vi.fn(), warning: vi.fn(), success: vi.fn() }),
+    useMessage: () => ({ error: vi.fn(), warning: mocks.warning, success: vi.fn() }),
     ...Object.fromEntries(
       ['NButton', 'NIcon', 'NScrollbar', 'NSelect', 'NSpin', 'NSwitch'].map((name) => [
         name,
@@ -174,7 +178,12 @@ function createWorld(options: WorldOptions = {}) {
   /** What the stand-in League client holds, and every write it received. */
   const client = {
     spells: { spell1Id: 6, spell2Id: 7 },
-    pages: [] as Array<{ id: number; name: string; selectedPerkIds?: number[] }>,
+    pages: [] as Array<{
+      id: number
+      name: string
+      selectedPerkIds?: number[]
+      [key: string]: unknown
+    }>,
     currentPageId: 0,
     itemSets: [] as Array<{ uid: string; title: string; blocks: unknown[] }>,
     spellWrites: [] as Array<{ spell1Id: number; spell2Id: number }>,
@@ -353,7 +362,7 @@ function createWorld(options: WorldOptions = {}) {
     api: {
       champSelect: {
         action: vi.fn(),
-        getMySelections: async () => ({ data: { ...client.spells } }),
+        getMySelections: vi.fn(async () => ({ data: { ...client.spells } })),
         setSummonerSpells: vi.fn(async (spells: { spell1Id: number; spell2Id: number }) => {
           await wait(LATENCY_MS)
           client.spells = { ...spells }
@@ -361,11 +370,23 @@ function createWorld(options: WorldOptions = {}) {
         })
       },
       perks: {
-        getPerkInventory: async () => ({ data: { canAddCustomPage: true } }),
-        getPerkPages: async () => ({ data: client.pages }),
+        getPerkInventory: vi.fn(async () => ({ data: { canAddCustomPage: true } })),
+        getPerkPages: vi.fn(async () => ({
+          data: client.pages.map((page) => ({
+            ...structuredClone(page),
+            current: page.id === client.currentPageId
+          }))
+        })),
         postPerkPage: vi.fn(async (page: { name: string }) => {
           await wait(LATENCY_MS)
-          const created = { id: ++nextPageId, name: page.name }
+          const created = {
+            id: ++nextPageId,
+            name: page.name,
+            isEditable: true,
+            isTemporary: false,
+            isRecommendationOverride: false,
+            selectedPerkIds: []
+          }
           client.pages.push(created)
           return { data: created }
         }),
@@ -384,6 +405,12 @@ function createWorld(options: WorldOptions = {}) {
     }
   }
   mocks.instance.mockReturnValue(shards)
+  const personal = reactive({
+    enabled: false,
+    runesV2: {} as Record<number, Record<string, object>>,
+    summonerSpells: {} as Record<number, Record<string, object>>
+  })
+  mocks.personal.mockReturnValue({ settings: personal })
   mocks.championDataStore.mockReturnValue(championDataStore)
   const opggStore = reactive({
     savedPreferences: { flashPosition: 'auto' },
@@ -400,16 +427,18 @@ function createWorld(options: WorldOptions = {}) {
   const windowStore = reactive({ show: true, status: 'normal', settings: { enabled: true } })
   mocks.windowStore.mockReturnValue(windowStore)
   const lcs = reactive({
+    isConnected: true,
     champSelect: {
       session: null as any,
       disabledChampionIds: new Set<number>(),
       currentPickableChampionIds: new Set<number>()
     },
     gameflow: { session: null as any, phase: 'None' },
-    summoner: { me: null as any },
+    summoner: { me: { puuid: 'self' } as any },
     chat: { conversations: { championSelect: null as any } },
     gameData: {
       championName: (id: number) => `英雄 ${id}`,
+      champions: { 103: { name: '英雄 103' }, 238: { name: '英雄 238' } },
       summonerSpellName: (id: number) => `技能 ${id}`,
       // The client's current runes, items and spells: a build of the previous patch is checked
       // against them before it may be written automatically.
@@ -545,6 +574,7 @@ function createWorld(options: WorldOptions = {}) {
   return {
     client,
     data,
+    personal,
     lcs,
     shards,
     opggStore,
@@ -725,7 +755,7 @@ function zedClient(game: World) {
   Object.assign(game.lcs.gameData, {
     perkstyles: { schemaVersion: 0, styles: ZED_STYLES },
     summonerSpells: Object.fromEntries(
-      [4, 14].map((id) => [id, { id, gameModes: ['CLASSIC'], summonerLevel: 1 }])
+      [1, 4, 12, 14].map((id) => [id, { id, gameModes: ['CLASSIC'], summonerLevel: 1 }])
     )
   })
   const pages: Array<{ id: number; name: string; current: boolean } & Record<string, unknown>> = [
@@ -757,13 +787,17 @@ function zedClient(game: World) {
         if (url === '/lol-patch/v1/game-version') return response('16.24.1')
         if (url === '/lol-champ-select/v1/session') return response(game.lcs.champSelect.session)
         if (url === '/lol-champ-select/v1/session/my-selection')
-          return response({ cellId: 0, championId: 238, spell1Id: 6, spell2Id: 7 })
+          return response({ cellId: 0, championId: 238, ...game.client.spells })
         if (url === '/lol-perks/v1/pages') return response(pages)
         if (url === '/lol-perks/v1/inventory')
           return response({ canAddCustomPage: true, isCustomPageCreationUnlocked: true })
       } else {
         const data = JSON.parse(config.data)
         writes.push(`${method} ${url}`)
+        if (method === 'patch' && url === '/lol-champ-select/v1/session/my-selection') {
+          game.client.spells = data
+          return response(null)
+        }
         if (method === 'post' && url === '/lol-perks/v1/pages') {
           const created = { ...data, id: 9, current: false, isValid: true }
           pages.push(created)
@@ -779,6 +813,7 @@ function zedClient(game: World) {
   })
   Object.assign(game.shards, { httpClient: http })
   return {
+    http,
     writes,
     /** The name of the rune page that is active in the client. */
     currentPage: () => pages.find((page) => page.current)?.name
@@ -881,6 +916,544 @@ describe('automatic loadout outside Summoner’s Rift', () => {
 })
 
 describe('automatic loadout in one ranked champion select', () => {
+  it('keeps the recorded no-Flash pair over Bz, restores it after trading back, and still applies Bz items', async () => {
+    const game = open({ zed99: true })
+    const zed = zedClient(game)
+    game.zed99.games.push({ ...zedGame(41, 'middle'), patch: '16.23', spells: [1, 12] })
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    game.data.bzGuide = () => ({
+      found: true,
+      row: {
+        champion: 'Example',
+        fetchedAt: Date.now(),
+        coreItemBuilds: [[6692, 3142]],
+        imageLoadout: { status: 'ready', catalogVersion: '16.24', spellIds: [4, 12], issues: [] }
+      }
+    })
+    await settle()
+    const draft = () => pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+    draft()
+    await settle()
+    const expected = { spell1Id: 1, spell2Id: 12 }
+    expect(game.client.spells).toEqual(expected)
+    expect(game.writes()).toEqual({ runes: 1, spells: 0, items: 1 })
+    expect(game.client.itemSets[0].uid).toContain('-vs41-opgg-bz')
+    expect(game.client.itemSets[0].blocks).toContainEqual(
+      expect.objectContaining({
+        type: 'opgg.champion.bzCoreItem',
+        items: [
+          { id: '6692', count: 1 },
+          { id: '3142', count: 1 }
+        ]
+      })
+    )
+    game.emit('bz-guide-updated')
+    await settle()
+    expect(game.client.spells).toEqual(expected)
+    expect(zed.writes).toHaveLength(1)
+
+    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+    await settle()
+    expect(game.writes().spells).toBe(1)
+    expect(game.client.spells).not.toEqual(expected)
+    draft()
+    await settle()
+    expect(game.client.spells).toEqual(expected)
+    expect(zed.writes).toHaveLength(2)
+    expect(game.writes().spells).toBe(1)
+  })
+
+  it('uses the active Bz pair only when Zed99 hands it back and the regular switch is enabled', async () => {
+    const game = open({ zed99: true })
+    const zed = zedClient(game)
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    game.opggStore.frontendSettings.autoApplySpells = false
+    game.data.bzGuide = () => ({
+      found: true,
+      row: {
+        champion: 'Example',
+        fetchedAt: Date.now(),
+        imageLoadout: { status: 'ready', catalogVersion: '16.24', spellIds: [4, 12], issues: [] }
+      }
+    })
+    await settle()
+    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+    await settle()
+    expect(game.zed99.card.display.value.handedBack).toEqual({ spells: 'noSample' })
+    expect(game.writes().spells).toBe(0)
+    game.opggStore.frontendSettings.autoApplySpells = true
+    await settle()
+    expect(game.client.spells).toEqual({ spell1Id: 4, spell2Id: 12 })
+    expect(zed.writes).toHaveLength(0)
+    game.emit('bz-guide-updated')
+    await settle()
+    expect(game.writes().spells).toBe(1)
+  })
+
+  it('uses only enabled personal presets and resolves each slot separately before Zed99 or the general build', async () => {
+    const game = open({ zed99: true })
+    const zed = zedClient(game)
+    game.zed99.games.push(zedGame(41, 'middle'))
+    game.personal.runesV2[238] = { 'ranked-default': {} }
+    game.personal.summonerSpells[238] = { 'ranked-middle': {} }
+    game.personal.enabled = true
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    await settle()
+    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+    await settle()
+    expect(game.zed99.card.display.value.report).toEqual({ runes: 'personal', spells: 'personal' })
+    expect(zed.writes).toEqual([])
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+
+    game.leaveChampSelect()
+    await settle()
+    game.personal.enabled = false
+    game.opggStore.frontendSettings.autoZed99Runes = false
+    game.opggStore.frontendSettings.autoZed99Spells = false
+    game.enterRanked([], 202)
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 2 })
+  })
+
+  it.each(['switch', 'account', 'spectator', 'disconnect', 'clock'])(
+    'drops outstanding rune and spell writes after a change of %s during the client reads',
+    async (change) => {
+      const game = open()
+      await settle()
+      let answer!: () => void
+      const waiting = new Promise<void>((resolve) => (answer = resolve))
+      const { perks, champSelect } = game.shards.api
+      perks.getPerkInventory.mockImplementation(async () => {
+        await waiting
+        return { data: { canAddCustomPage: true } }
+      })
+      champSelect.getMySelections.mockImplementation(async () => {
+        await waiting
+        return { data: { ...game.client.spells } }
+      })
+      game.enterRanked()
+      game.lcs.champSelect.session.myTeam[0].puuid = 'self'
+      await settle()
+      expect(perks.getPerkInventory).toHaveBeenCalled()
+      expect(champSelect.getMySelections).toHaveBeenCalled()
+      if (change === 'switch') {
+        game.opggStore.frontendSettings.autoApplyRunes = false
+        game.opggStore.frontendSettings.autoApplySpells = false
+      }
+      if (change === 'account') game.lcs.summoner.me = { puuid: 'another' }
+      if (change === 'spectator') game.lcs.champSelect.session.isSpectating = true
+      if (change === 'disconnect') game.lcs.isConnected = false
+      if (change === 'clock')
+        game.lcs.champSelect.session.timer = { phase: 'FINALIZATION', adjustedTimeLeftInPhase: 0 }
+      answer()
+      await settle()
+      expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+    }
+  )
+
+  it('keeps manual rune and spell edits when a different matchup build or a late game ID arrives', async () => {
+    const game = open()
+    await settle()
+    game.enterRanked()
+    game.lcs.champSelect.session.gameId = 0
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    game.client.pages[0].selectedPerkIds![0] = 8128
+    game.client.spells = { spell1Id: 6, spell2Id: 7 }
+    game.enemiesLocked([])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    game.context.setFlashPosition('f')
+    game.enemiesLocked([22, 41, 86])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 2 })
+    expect(game.client.pages[0].selectedPerkIds![0]).toBe(8128)
+    expect(game.client.spells).toEqual({ spell1Id: 6, spell2Id: 7 })
+  })
+
+  it.each(['opponent', 'catalogue', 'widening'] as const)(
+    'rechecks the approved matchup after a slow client read and a change of %s',
+    async (change) => {
+      const game = open()
+      await settle()
+      game.data.widened.set(41, { region: 'global', tier: 'emerald_plus', version: '16.17' })
+      let answer!: () => void
+      const waiting = new Promise<void>((resolve) => (answer = resolve))
+      const { perks, champSelect } = game.shards.api
+      perks.getPerkInventory.mockImplementationOnce(async () => {
+        await waiting
+        return { data: { canAddCustomPage: true } }
+      })
+      champSelect.getMySelections.mockImplementationOnce(async () => {
+        await waiting
+        return { data: { ...game.client.spells } }
+      })
+      game.enterRanked([22, 41, 86])
+      await settle()
+      expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(41)
+      expect(perks.getPerkInventory).toHaveBeenCalledOnce()
+      expect(champSelect.getMySelections).toHaveBeenCalledOnce()
+      if (change === 'opponent') game.widget.updateManualTarget(22)
+      if (change === 'catalogue') {
+        const catalogue = draftCatalogue()
+        Object.assign(catalogue.items[6694], { inStore: false })
+        game.lcs.gameData.items = catalogue.items
+      }
+      if (change === 'widening') {
+        game.data.matchupDelayMs = 3000
+        game.widget.setWidenOn(false)
+      }
+      game.context.setFlashPosition('f')
+      await settle()
+      answer()
+      await settle()
+
+      // The old task was already running. It must not spend a rune page or set D/F
+      // from the superseded build, even when the new response is still on its way.
+      expect(game.runePages()).toEqual([change === 'opponent' ? 'vs 22' : 'general'])
+      expect(game.client.spellWrites).toEqual([{ spell1Id: 14, spell2Id: 4 }])
+      expect(game.writes().runes).toBe(1)
+    }
+  )
+
+  it('waits for the queue before deciding whether ranked personal presets own the slots', async () => {
+    const game = open()
+    game.personal.runesV2[238] = { 'ranked-default': {} }
+    game.personal.summonerSpells[238] = { 'ranked-middle': {} }
+    game.personal.enabled = true
+    await settle()
+    game.enterRanked([22, 41, 86])
+    game.lcs.gameflow.session.gameData.queue.type = ''
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 0 })
+    game.lcs.gameflow.session.gameData.queue.type = 'RANKED_SOLO_5x5'
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+  })
+
+  it('waits through conflicting champions but accepts a seat when currentChampion has no value', async () => {
+    const game = open()
+    await settle()
+    game.enterRanked()
+    Object.assign(game.lcs.champSelect, { currentChampion: OTHER_CHAMPION })
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 0 })
+    Object.assign(game.lcs.champSelect, { currentChampion: 0 })
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
+  it('keeps a manual spell selection made while the first automatic read is pending', async () => {
+    const game = open()
+    await settle()
+    let answer!: () => void
+    const waiting = new Promise<void>((resolve) => (answer = resolve))
+    const { champSelect } = game.shards.api
+    champSelect.getMySelections.mockImplementationOnce(async () => {
+      await waiting
+      return { data: { ...game.client.spells } }
+    })
+    game.enterRanked()
+    await settle()
+    expect(champSelect.getMySelections).toHaveBeenCalledOnce()
+    const manual = game.applyButtons.setSummonerSpells([12, 4], 'auto')
+    await settle()
+    expect(await manual).toBe(true)
+    answer()
+    await settle()
+    game.enemiesLocked([22, 41, 86])
+    await settle()
+    expect(game.client.spellWrites).toEqual([{ spell1Id: 12, spell2Id: 4 }])
+    expect(game.runePages()).toEqual(['general', 'vs 41'])
+    game.enterRanked([], 202)
+    await settle()
+    expect(game.writes().spells).toBe(2)
+  })
+
+  it('uses the final Flash preference without starting a second automatic write', async () => {
+    const game = open()
+    await settle()
+    let answer!: () => void
+    const waiting = new Promise<void>((resolve) => (answer = resolve))
+    const { champSelect } = game.shards.api
+    champSelect.getMySelections.mockImplementationOnce(async () => {
+      await waiting
+      return { data: { ...game.client.spells } }
+    })
+    game.enterRanked()
+    await settle()
+    expect(champSelect.getMySelections).toHaveBeenCalledOnce()
+    game.context.setFlashPosition('f')
+    answer()
+    await settle()
+    game.context.syncAutomaticLoadout()
+    await settle()
+    expect(game.client.spellWrites).toEqual([{ spell1Id: 14, spell2Id: 4 }])
+  })
+
+  it.each(['lane', 'map'] as const)(
+    'reserves both Zed99 slots while the client is still supplying the %s',
+    async (late) => {
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push({ ...zedGame(41, 'middle'), spells: [1, 12] })
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      await settle()
+      const enemies = [89, 22, 86, 41, 64]
+      pushDraft(game, late === 'lane' ? '' : 'middle', enemies)
+      if (late === 'map') game.lcs.gameflow.session.gameData.queue.mapId = 0
+      // The regular 500 ms debounce ends before Zed99's 600 ms hand-back delay.
+      await vi.advanceTimersByTimeAsync(late === 'lane' ? 560 : 1500)
+      pushDraft(game, 'middle', enemies)
+      game.lcs.gameflow.session.gameData.queue.mapId = 11
+      await settle()
+      expect(game.writes().spells).toBe(0)
+      expect(game.writes().runes).toBe(0)
+      expect(zed.currentPage()).toBe('[League Akari] Zed99')
+      expect(game.client.spells).toEqual({ spell1Id: 1, spell2Id: 12 })
+    }
+  )
+
+  it('keeps the imported Zed99 page when the switch is turned off and Bz refreshes', async () => {
+    const game = open({ zed99: true })
+    const zed = zedClient(game)
+    game.zed99.games.push(zedGame(41, 'middle'))
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    await settle()
+    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+    await settle()
+    expect(zed.currentPage()).toBe('[League Akari] Zed99')
+    game.opggStore.frontendSettings.autoZed99Runes = false
+    game.emit('bz-guide-updated')
+    await settle()
+    expect(game.writes().runes).toBe(0)
+    expect(zed.writes).toHaveLength(2)
+  })
+
+  it('keeps the rune slot reserved when Zed99 is disabled after submitting its page', async () => {
+    const game = open({ zed99: true })
+    const zed = zedClient(game)
+    game.zed99.games.push(zedGame(41, 'middle'))
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    const { http } = zed
+    const adapter = axios.getAdapter(http.defaults.adapter)
+    let answer!: () => void
+    const waiting = new Promise<void>((resolve) => (answer = resolve))
+    http.defaults.adapter = async (config) => {
+      const result = await adapter(config)
+      if (config.method === 'post') await waiting
+      return result
+    }
+    await settle()
+    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+    await settle()
+    expect(zed.writes).toEqual(['post /lol-perks/v1/pages'])
+    game.opggStore.frontendSettings.autoZed99Runes = false
+    await settle()
+    answer()
+    await settle()
+    expect(zed.writes).toEqual(['post /lol-perks/v1/pages'])
+    expect(game.writes().runes).toBe(0)
+  })
+
+  it('checks refreshed local resources if the Zed99 version check is still in flight', async () => {
+    const game = open({ zed99: true })
+    const zed = zedClient(game)
+    game.zed99.games.push({ ...zedGame(41, 'middle'), spells: [1, 12] })
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    const { http } = zed
+    const adapter = axios.getAdapter(http.defaults.adapter)
+    let answer!: () => void
+    const waiting = new Promise<void>((resolve) => (answer = resolve))
+    const version = vi.fn(() => waiting)
+    http.defaults.adapter = async (config) => {
+      if (config.url === '/lol-patch/v1/game-version') await version()
+      return adapter(config)
+    }
+    await settle()
+    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+    await settle(420)
+    expect(version).toHaveBeenCalled()
+    const data = game.lcs.gameData
+    Object.assign(data, {
+      summonerSpells: {
+        ...data.summonerSpells,
+        1: { id: 1, gameModes: ['ARAM'], summonerLevel: 1 }
+      },
+      perkstyles: { styles: { ...ZED_STYLES, 8100: { ...ZED_STYLES[8100], allowedSubStyles: [] } } }
+    })
+    answer()
+    await settle(1000)
+    expect(zed.writes).toEqual([])
+    expect(game.zed99.card.display.value.handedBack).toEqual({
+      runes: 'invalid',
+      spells: 'invalid'
+    })
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
+  it('finishes an unchanged page only once when the guide refreshes during creation', async () => {
+    const game = open()
+    await settle()
+    const { perks } = game.shards.api
+    const create = perks.postPerkPage.getMockImplementation()!
+    let answer!: () => void
+    const waiting = new Promise<void>((resolve) => (answer = resolve))
+    perks.postPerkPage.mockImplementationOnce(async (page) => {
+      const created = await create(page)
+      await waiting
+      return created
+    })
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(perks.postPerkPage).toHaveBeenCalledOnce()
+    game.emit('bz-guide-updated')
+    await settle()
+    answer()
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.runePages()).toEqual(['vs 41'])
+  })
+
+  it('restores the general build after submitted matchup writes finish late', async () => {
+    const game = open()
+    await settle()
+    game.enterRanked([])
+    await settle()
+    const { perks, champSelect } = game.shards.api
+    const setSpells = champSelect.setSummonerSpells.getMockImplementation()!
+    const activate = perks.putCurrentPage.getMockImplementation()!
+    const saveItems = game.shards.writeItemSetsToDisk.getMockImplementation()!
+    let answer!: () => void
+    const waiting = new Promise<void>((resolve) => (answer = resolve))
+    champSelect.setSummonerSpells.mockImplementationOnce(async (spells) => {
+      await waiting
+      await setSpells(spells)
+    })
+    perks.putCurrentPage.mockImplementationOnce(async (id) => {
+      await waiting
+      await activate(id)
+    })
+    game.shards.writeItemSetsToDisk.mockImplementationOnce(async (items) => {
+      await waiting
+      await saveItems(items)
+    })
+    game.data.bzGuide = () => ({
+      found: true,
+      row: {
+        champion: 'Example',
+        fetchedAt: Date.now(),
+        imageLoadout: { status: 'ready', catalogVersion: '16.24', spellIds: [4, 12], issues: [] }
+      }
+    })
+    game.enemiesLocked([22, 41, 86])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 2, spells: 2, items: 2 })
+    expect(perks.putCurrentPage).toHaveBeenCalledTimes(2)
+    game.enemiesLocked([])
+    await settle()
+    answer()
+    await settle()
+    expect(game.client.spells).toEqual({ spell1Id: 4, spell2Id: 14 })
+    expect(game.client.pages[game.client.currentPageId - 1].name).not.toContain('vs')
+    expect(game.client.itemSets[0].uid).not.toContain('-vs')
+  })
+
+  it('does not overwrite the user’s page, a protected page or Zed99 on a full account', async () => {
+    const game = open()
+    const perks = game.shards.api.perks
+    const editable = {
+      isEditable: true,
+      isTemporary: false,
+      isRecommendationOverride: false,
+      selectedPerkIds: []
+    }
+    perks.getPerkInventory.mockResolvedValue({ data: { canAddCustomPage: false } })
+    game.client.pages = [
+      { ...editable, id: 2, name: 'Keep' },
+      { ...editable, id: 3, name: '[League Akari] Zed99' },
+      { ...editable, id: 4, name: '[League Akari] 英雄 238', quickPlayChampionIds: [238] },
+      { ...editable, id: 6, name: '[League Akari] 英雄 103 - Keep this custom build' }
+    ]
+    game.client.currentPageId = 2
+    const before = structuredClone(game.client.pages)
+    await settle()
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    game.enterRanked([])
+    await settle()
+    game.context.handBackZed99({ sessionId: 'draft-101', gameId: 101, runes: true, spells: false })
+    await settle()
+    expect(perks.putPage).not.toHaveBeenCalled()
+    expect(perks.putCurrentPage).not.toHaveBeenCalled()
+    expect(game.client.pages).toEqual(before)
+    expect(mocks.warning).toHaveBeenCalledWith('opgg.view.autoRunePageUnavailable')
+
+    game.client.pages.push({
+      ...editable,
+      id: 5,
+      name: '[League Akari] 英雄 103 - opgg.filters.positions.mid - vs 英雄 238 · OP.GG+BZ'
+    })
+    await pressRefresh(game)
+    expect(game.client.currentPageId).toBe(5)
+    expect(game.client.pages.slice(0, before.length)).toEqual(before)
+    expect(perks.putPage).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores malformed saved settings instead of treating the string false as consent', async () => {
+    const game = open()
+    await settle()
+    Object.assign(game.opggStore.frontendSettings, {
+      autoApplySpells: 'false',
+      autoApplyRunes: 'false',
+      autoApplyItems: 'false'
+    })
+    game.enterRanked()
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 0 })
+  })
+
+  it('does not rewrite an item set when a refreshed Bz alternative is outside the four saved core builds', async () => {
+    const game = open()
+    await settle()
+    let extra = [3142, 6694]
+    game.data.bzGuide = () => ({
+      found: true,
+      row: {
+        champion: 'Example',
+        fetchedAt: Date.now(),
+        coreItemBuilds: [[6692, 3142], [3142, 6692], [6694, 3142], [6694, 6692], extra]
+      }
+    })
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    const before = structuredClone(game.client.itemSets)
+    extra = [6692, 6694]
+    game.emit('bz-guide-updated')
+    await settle()
+    expect(game.client.itemSets).toEqual(before)
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
+  it('does not write with mismatched gameflow and champion select IDs or a game already running', async () => {
+    const game = open()
+    await settle()
+    game.enterRanked()
+    game.lcs.gameflow.session.gameData.gameId = 999
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 0 })
+    game.lcs.gameflow.session.gameClient = { running: true }
+    game.lcs.gameflow.session.gameData.gameId = 101
+    await settle()
+    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 0 })
+    game.lcs.gameflow.session.gameClient.running = false
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+  })
+
   it('leaves only the enabled mid Zed slots to Zed99 and resumes regular writes after a trade', async () => {
     const game = open()
     await settle()
@@ -1330,6 +1903,27 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.runePages()).toEqual(['general'])
     expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
     expect(game.client.itemSets[0].uid).not.toContain('-vs41-')
+  })
+
+  it('rechecks purchasability when a previous-patch item is present but unavailable in the shop', async () => {
+    const game = open()
+    await settle()
+    game.data.widened.set(41, { region: 'global', tier: 'emerald_plus', version: '16.17' })
+    Object.assign(game.lcs.gameData.items[6694], { inStore: false })
+    game.enterRanked([22, 41, 86])
+    await settle()
+    expect(game.widget.matchupIdsUnverified).toBe(true)
+    expect(game.runePages()).toEqual(['general'])
+    expect(game.client.itemSets[0].uid).not.toContain('-vs41-')
+
+    const catalogue = draftCatalogue()
+    Object.assign(catalogue.items[6694], { inStore: true })
+    game.lcs.gameData.items = catalogue.items
+    await settle()
+    expect(game.widget.matchupIdsUnverified).toBe(false)
+    expect(game.runePages()).toEqual(['general', 'vs 41'])
+    expect(game.client.itemSets[0].uid).toContain('-vs41-opgg')
+    expect(game.requested('counterIntel/matchupBuild')).toEqual([41])
   })
 
   /** The matchup requests sent so far, as the main process received them. */
@@ -1860,6 +2454,23 @@ describe('requests for champion data while my champion changes', () => {
 
 describe('how old the patch list and the champion list may get', () => {
   const HOURS = 60 * 60_000
+
+  it('does not apply last game’s page during the debounce when I lock the same champion again', async () => {
+    const game = open()
+    await settle()
+    game.enterRanked([22, 41, 86])
+    await settle()
+    game.leaveChampSelect()
+    await settle()
+    game.data.patches = ['16.19', '16.18']
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    game.enterRanked([], 202)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    await settle()
+    expect(game.writes()).toEqual({ runes: 2, spells: 2, items: 2 })
+    expect(game.client.itemSets[0].uid).toContain('-16.19')
+  })
 
   // With automatic showing switched off (or the window never opened) the window stays hidden
   // through whole champion selects: the 10-minute refresh of a shown window never runs.

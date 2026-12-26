@@ -4,9 +4,11 @@ import { useInstance } from '@renderer-shared/shards'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { opggPopulation } from '@renderer-shared/utils/opgg-population'
+import { type DraftAdviceRecordDto, matchesDraftSeat } from '@shared/shards/draft-journal'
+import type { DraftReviewGame } from '@shared/shards/draft-journal/review'
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
-import { pickKind } from './advice-journal'
+import { calibrateOpponent, pickKind } from './advice-journal'
 import {
   type DraftMeta,
   blindCandidates,
@@ -15,6 +17,8 @@ import {
   opponentChampionId,
   rankBlindBans
 } from './blind-model'
+import { learnDraft } from './learning'
+import { draftLearningGames } from './learning-history'
 import { DraftMatchupLoader, type DraftMatchups } from './matchup-loader'
 import {
   type ChampionMastery,
@@ -56,6 +60,13 @@ export interface DraftOwnAccountsSource {
 }
 
 export interface DraftAdvisorOptions {
+  journal?: {
+    enabled: () => boolean
+    available: () => boolean
+    revision: () => number
+    query: () => Promise<DraftAdviceRecordDto[]>
+    review?: () => Promise<DraftReviewGame[]>
+  }
   /** The ongoing game data; injected from the surrounding provider when left out. */
   game?: OngoingGameProviderValue
   /** [lolps] "These are mine too": read on every use, so ticking and unticking apply at once. */
@@ -78,7 +89,22 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
   const resultScope = ref<string | null>(null)
   const meta = shallowRef<DraftMeta | null>(null)
   const metaFailed = ref(false)
-  const context = computed(() => getDraftContext(game, leagueClient.champSelect.session))
+  const context = computed(() => {
+    const seat = leagueClient.champSelect.session
+    const me = leagueClient.summoner.me
+    if ((me && me.puuid !== game.selfPuuid) || !matchesDraftSeat(seat, game.selfPuuid)) return null
+    return getDraftContext(game, seat)
+  })
+  // Hold the reference time for recency fixed throughout a select. Identical cards must not
+  // get a different score every time the client sends a timer tick or the switch is toggled.
+  const draftTime = ref(Date.now())
+  watch(
+    () => context.value?.key,
+    () => {
+      draftTime.value = Date.now()
+    },
+    { flush: 'sync' }
+  )
   const blind = computed(() => context.value?.mode === 'blind')
   // [lolps] Statistics are read for the local player's own server and rank. The rank arrives a
   // moment after the draft starts; reading "all ranks" first and the right rank a second later
@@ -153,7 +179,7 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
     const current = context.value
     if (!current) return {}
     const queues = DRAFT_HISTORY_QUEUES[current.queueId]
-    const now = Date.now()
+    const now = draftTime.value
     return Object.fromEntries(
       historyPlayers.value.map((player) => [
         player.puuid,
@@ -179,7 +205,7 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
       readPlayerHistory(
         current.self.puuid,
         draftGames(current.self.puuid),
-        Date.now(),
+        draftTime.value,
         DRAFT_HISTORY_QUEUES[current.queueId]
       )
     )
@@ -191,7 +217,128 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
       ownAccountRole.value ??
       inferRole(histories.value[context.value?.self.puuid ?? ''])
   )
-  const target = computed(() => {
+  // One read per history change, even when the main panel isn't mounted. Never keep an old
+  // account's data on screen during a switch, or accept late reads after a seat/link changed.
+  const records = shallowRef<DraftAdviceRecordDto[] | null>(null)
+  const recordScope = computed(() =>
+    context.value && options.journal?.available()
+      ? JSON.stringify([
+          context.value.key,
+          leagueClient.auth?.region,
+          leagueClient.auth?.rsoPlatformId,
+          linkedAccounts.value
+        ])
+      : null
+  )
+  watch(
+    [recordScope, () => options.journal?.revision()],
+    ([scope], previous, onCleanup) => {
+      if (!scope || previous?.[0] !== scope) records.value = null
+      if (!scope || !options.journal) return
+      let valid = true
+      onCleanup(() => {
+        valid = false
+      })
+      void options.journal
+        .query()
+        .then((rows) => {
+          if (valid && recordScope.value === scope) records.value = rows
+        })
+        .catch(() => {
+          if (valid) records.value = null
+        })
+    },
+    { immediate: true, flush: 'sync' }
+  )
+  // Do not rebuild the replay model on timer ticks, hovers or new enemy locks.
+  const learningQueue = computed(() => context.value?.queueId)
+  // Solo and flex are the only draft queues archived by Review Studio. Re-read only
+  // for a new select / account group, not when the evolving draft bumps its revision.
+  const archived = shallowRef<DraftReviewGame[] | null>([])
+  const catalogue = computed(() => Object.keys(leagueClient.gameData.champions).join(','))
+  const archiveScope = computed(() => {
+    const flow = leagueClient.gameflow.session
+    const queueId = learningQueue.value
+    if (
+      !recordScope.value ||
+      !options.journal?.enabled() ||
+      !options.journal.review ||
+      (queueId !== 420 && queueId !== 440) ||
+      !catalogue.value ||
+      leagueClient.gameflow.phase !== 'ChampSelect' ||
+      flow?.phase !== 'ChampSelect' ||
+      flow.gameData?.queue?.id !== queueId
+    )
+      return null
+    return JSON.stringify([
+      recordScope.value,
+      flow.gameData?.gameId,
+      leagueClient.champSelect.session?.gameId,
+      catalogue.value
+    ])
+  })
+  watch(
+    archiveScope,
+    (scope, _, onCleanup) => {
+      if (!scope || !options.journal?.review) {
+        archived.value = []
+        return
+      }
+      archived.value = null
+      let live = true
+      onCleanup(() => {
+        live = false
+      })
+      void options.journal
+        .review()
+        .then((rows) => {
+          if (live && archiveScope.value === scope) archived.value = rows
+        })
+        .catch(() => {
+          if (live) archived.value = []
+        })
+    },
+    { immediate: true, flush: 'sync' }
+  )
+  const learningGame = computed(() => {
+    const select = leagueClient.champSelect.session?.gameId
+    return select && select > 0
+      ? select
+      : game.queryStage.phase === 'champ-select'
+        ? game.queryStage.gameInfo.gameId
+        : 0
+  })
+  const learningAccounts = computed<string[]>((previous) => {
+    const ids = game.selfPuuid ? [game.selfPuuid, ...linkedAccounts.value] : []
+    return previous?.length === ids.length && ids.every((id, i) => id === previous[i])
+      ? previous
+      : ids
+  })
+  const learning = computed(() => {
+    const queueId = learningQueue.value
+    if (
+      !options.journal?.enabled() ||
+      !recordScope.value ||
+      !queueId ||
+      !role.value ||
+      !records.value ||
+      !archived.value ||
+      !ownHistorySettled.value
+    )
+      return null
+    const now = draftTime.value
+    const games = draftLearningGames(
+      { queueId, role: role.value, gameId: learningGame.value, now },
+      records.value,
+      learningAccounts.value.map((puuid) => {
+        const entry = game.draftMatchHistory[puuid]
+        return { puuid, history: entry?.queueId === queueId ? entry.data : undefined }
+      }),
+      archived.value
+    )
+    return learnDraft(games, now)
+  })
+  const rawTarget = computed(() => {
     const current = context.value
     if (!current) return null
     if (current.mode === 'blind')
@@ -210,6 +357,11 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
       leagueClient.champSelect.disabledChampionIds
     )
   })
+  const target = computed(() =>
+    context.value && rawTarget.value
+      ? calibrateOpponent(context.value, rawTarget.value, learning.value)
+      : null
+  )
   const currentScope = computed(() =>
     context.value && role.value
       ? `${context.value.key}:${role.value}:${population.value?.bracket ?? ''}`
@@ -304,7 +456,7 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
           leagueClient.champSelect.disabledChampionIds,
           lanes,
           ownMastery.value,
-          Date.now(),
+          draftTime.value,
           false
         )
   }
@@ -331,6 +483,7 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
     context.value && target.value ? pickCounterExposure(context.value, target.value) : 0
   )
   const rankingOptions = computed<DraftRankingOptions>(() => ({
+    learning: learning.value,
     context: context.value ?? undefined,
     selfRole: role.value,
     championRoles: Object.fromEntries(
@@ -433,7 +586,8 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
       samples.value,
       meta.value,
       leagueClient.champSelect.currentBannableChampionIds,
-      leagueClient.champSelect.disabledChampionIds
+      leagueClient.champSelect.disabledChampionIds,
+      learning.value
     )
   })
   const picks = computed(() =>
@@ -651,6 +805,8 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
 
   return {
     context,
+    learning,
+    records,
     histories,
     role,
     target,

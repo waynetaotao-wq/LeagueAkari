@@ -1,4 +1,4 @@
-# LeagueAkari 定制版 · 功能说明与维护速查（全量版 2026-12-24）
+# LeagueAkari 定制版 · 功能说明与维护速查（全量版 2026-12-26）
 
 > 这是**唯一权威文档**，取代旧的《项目说明书》与《维护速查手册》正文。旧手册的逐条变更记录（10.1–10.38）
 > 保留在《维护速查手册_历史变更归档.md》里，需要考古细节时再翻。
@@ -11,6 +11,10 @@
 ---
 
 ## 0. 三十秒速览
+
+**2026-12-26 选人助手开始根据本人的历史表现微调建议。** 选人时打开「对局」，在「建议准不准」旁看「个人学习」。默认开启，分开检验选人、禁用和对位推测。刚开始就能看有效战绩，只有过去多次提前试算确实更准，才对当前建议做小幅调整。关闭后恢复原排序，保留成绩单。数据来自已有战绩、选人记录和本机的本人复盘档案，详见 §3.17。
+
+这一版还会检查上一版对位构筑的可用性（§3.1.2），防止选人时迟到的自动配置覆盖手选或抢用其他符文页（§3.26、§3.28），收紧赛后补弹和胜点归属（§3.7、§3.20）。验证结果与仍需真机确认的项目见 §6、§7。
 
 **2026-12-24 Zed99 不限中路；赛后小结带胜点；对位构筑数据不全时也能自动写；选人助手有了记录、成绩单和「这几个号都是我」；AI 教练不用密钥也能用**。动手前先看了安装版两天的真实日志（26 次选人、25 局），然后五路同时改、四路互不知情的独立审查逐块复查，审查查出的近三十处问题全部修完才交付。你能感觉到的六件事：① 玩劫不管走哪一路都有 Zed99 卡片，对手取你这一路的敌人；Zed99 的上路、打野对局也收录了，优先给同一路的那局，不同路时卡片写明；勾了自动导入的项目只要 Zed99 导不了就立刻交回通用自动配置，不会再出现什么都没写（§3.28）。② 赛后小结多了胜点一行（这局涨跌、之后的段位、今天净胜点、连胜连败）和一句「和你平时比」；服务器慢时先显示客户端的数据；客户端在对局末尾关掉的那种局回大厅后补弹（§3.7）。上分日志开始用客户端自己的胜点通知做核对（§3.20）。③ 对位构筑：真实日志里 32 次对位结果只有 1 次六项齐全，其余自动配置写的其实都是通用构筑——来源在补丁进行中的对位数据不全。现在所选人群给不出齐全的对位构筑时，改用它自己上个版本、再是全球同段位上个版本的齐全构筑，界面写明来源；实测 370 组对位里自动配置能用上对位构筑的从 1 组变成 355 组。对位面板里有一个默认开着的开关（§3.1.2）。④ 选人助手在主窗口里常驻运行，给每次选人留一条记录，赛后自动补上真实对位和胜负，面板底部有「建议准不准」的成绩单；同一大区登录过的其他号可以勾成「这些也是我的号」合起来算英雄池；英雄数据窗口里多一条「禁选建议」（§3.17）。⑤ AI 教练页不用密钥也能用：点「复制给 AI」，到 Claude、豆包这类聊天应用里粘贴发送（§3.22）。⑥ 修掉了手册里剩下的已知问题：复活计时器误报、客户端口令不再同步到各个窗口也不再存进设置、战绩页隐藏后还在刷新、英雄数据窗口换英雄的重复请求、选人中途才启动程序时不写对位构筑（§3.29）。真实日志同时证明了几项以前写着「待验收」的功能没有问题：对局时隐藏桌面图标、复活切回、Mini 窗黑屏修复、自动存档、上分日志的胜点归属（§3.29）。这一轮的新改动没有在真实对局里验证过，最需要看的几点列在 §6.4 和 §7。上游自带的三个功能按用户 2026-12-24 的决定保持原样（§5）。
 
@@ -130,37 +134,37 @@
 
 ## 2. 功能总览
 
-| 功能                                        | 在哪看到                                                                                 | 开关 / 入口                                                                                                          | 核心文件                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **对位构筑（OP.GG 窗口）**                  | 选人/加载/对局中 OP.GG 窗口顶部"对位克制"区 + 各区块置换                                 | 对位替换开关（默认开）；数据不够时改用上个版本完整构筑的开关（默认开，§3.1.2）                                       | `src/main/shards/champion-data/{counter-intel,matchup-build}.ts`、`src/renderer/src-opgg-window/opgg/widgets/counter-intel/OpggCounterIntel.vue`、`matchup-overlay.ts`、`matchup-lifecycle.ts`                                                                                                                                                                                                                |
-| **Bz 劫攻略**                               | 玩劫时 OP.GG 窗口置顶卡片/区块；对局面板徽章                                             | 仅劫（238）自动                                                                                                      | `champion-data/bz-guide/`、`opgg/bz-overlay.ts`、`player-info-card/BzSummaryBadge.vue`、`bz-summary-zh.ts`                                                                                                                                                                                                                                                                                                    |
-| **Zed99 同对位实战**                        | 英雄数据窗口、主窗口「对局」及已启用的对局叠加窗口顶部                                   | 峡谷经典模式的劫，任意分路，对手取自己这一路的敌人；选人可导入符文及技能（导不了即交回通用配置），局内可查逐分钟出装 | `specialist-builds/` 主进程、公共卡片和选人组件，见 §3.28                                                                                                                                                                                                                                                                                                                                                     |
-| **中文对线心得（其他英雄）**                | 加载/对局后本人同位置的敌方玩家标题行                                                    | 自动出现「心得」；悬停或点击                                                                                         | `player-info-card/matchup-tips/`、`PlayerInfoCardHeader.vue`，详见 §3.14                                                                                                                                                                                                                                                                                                                                      |
-| **克制榜 / 单杀率**                         | OP.GG 窗口"对位克制"展开区                                                               | 随对位构筑                                                                                                           | `champion-data/counter-intel-web.ts`                                                                                                                                                                                                                                                                                                                                                                          |
-| **自动应用符文/召唤师/出装**                | 选人期自动写入 LCU                                                                       | 官方开关                                                                                                             | `opgg/auto-loadout-queue.ts`、`opgg/context.ts`                                                                                                                                                                                                                                                                                                                                                               |
-| **默认地区/段位 = 韩国·翡翠+**              | OP.GG 窗口顶部下拉                                                                       | 一次性迁移                                                                                                           | `champion-data/{state,index}.ts`、`renderer-shared/shards/champion-data/store.ts`                                                                                                                                                                                                                                                                                                                             |
-| **大乱斗换取推荐**                          | 大乱斗选人期 OP.GG 窗口                                                                  | 自动                                                                                                                 | `opgg/widgets/OpggMayhemPicker.vue`、`opgg/utils/mayhem-picker.ts`                                                                                                                                                                                                                                                                                                                                            |
-| **绝活研究**                                | 战绩页侧栏                                                                               | 手动开始                                                                                                             | `player-tab/mastery-research.ts`、`widgets/MasteryResearch.vue`                                                                                                                                                                                                                                                                                                                                               |
-| **中单研究速读**                            | 中单头像/研究条悬停，先看队友提醒                                                        | 自动（SGP + 中单位）                                                                                                 | `player-info-card/midlane-research/`                                                                                                                                                                                                                                                                                                                                                                          |
-| **对局评分（评分/MVP/SVP/标签/名次/成就）** | 战绩卡片、展开表、赛后弹窗                                                               | 无开关；权重可校准                                                                                                   | `match-card/utils/akari-score*.ts`、`widgets/AkariScoreBadge.vue`、`AchievementIcon.vue`、`shards/match-rating`                                                                                                                                                                                                                                                                                               |
-| **评分权重校准**                            | 设置 → 杂项 → 对局评分；战绩页侧栏"评分权重校准"                                         | 按钮                                                                                                                 | `utils/akari-score-calibration.ts`、`akari-score-calibrate-runner.ts`、`use-rating-calibration.ts`、`RatingCalibrateFromPlayer.vue`                                                                                                                                                                                                                                                                           |
-| **赛后小结弹窗**                            | 结算时屏幕右下角；排位局带胜点一行和一句「和你平时比」，没走结算的对局回大厅后补弹       | 设置 → 杂项 → 赛后小结弹窗                                                                                           | `window-manager/post-game-window/`、`src/renderer/src-post-game-window/`                                                                                                                                                                                                                                                                                                                                      |
-| **复活自动切回游戏**                        | 对局中                                                                                   | 设置 → 杂项（默认开）                                                                                                | `src/main/shards/game-refocus/`、`renderer-shared/shards/game-refocus/`                                                                                                                                                                                                                                                                                                                                       |
-| **对局时保持桌面干净**                      | 对局中：游戏窗口在最前面时桌面图标消失，可选把游戏以外的区域盖成纯黑                     | 设置 → 其他（隐藏图标默认开，纯黑背景默认关），带预览和手动恢复                                                      | `src/main/shards/desktop-focus/`（`helper/` 里是小助手的源码）、`resources/akari-desktop-focus.exe`、`scripts/build-desktop-focus-helper.mjs`、`renderer-shared/shards/desktop-focus/`，详见 §3.25                                                                                                                                                                                                            |
-| **选人助手（单双 / 灵活 / 五排 / Clash）**  | 选人阶段，对局页玩家卡片的上方（底部有成绩单）；英雄数据窗口标题栏下另有一条「禁选建议」 | 随对局页自动出现；只给建议，不代为禁用或选择                                                                         | `renderer-shared/components/ongoing-game-panel/flex-draft-advisor/`（`model.ts` 看得到对手时的算法、`blind-model.ts` 匿名排位的算法、`renderer-shared/utils/opgg-population/` 取哪一组统计、`matchup-loader.ts` 读统计、`use-draft-advisor.ts` 串起来）、`src/main/shards/ongoing-game/draft-history-loader.ts`；选人记录与本人其他号在 `src/{main,shared,renderer-shared}/shards/draft-journal/`，详见 §3.17 |
-| **Mini 窗时机 + 黑屏自愈**                  | 大厅小窗                                                                                 | 官方开关                                                                                                             | `window-manager/aux-window/window.ts`                                                                                                                                                                                                                                                                                                                                                                         |
-| **团队之选窗口**                            | 独立窗口（默认关）                                                                       | 设置 → 杂项                                                                                                          | `window-manager/draftgap-window/`、`src/renderer/src-draftgap-window/`                                                                                                                                                                                                                                                                                                                                        |
-| **自动举报**                                | 结算后                                                                                   | 官方举报开关                                                                                                         | `auto-gameflow/report-controller.ts`（Codex 重写，37 测试）                                                                                                                                                                                                                                                                                                                                                   |
-| **对局复盘台**                              | 战绩页侧栏、展开战绩卡、赛后小结                                                         | 手动打开；历史分析手动读取                                                                                           | `src/renderer-shared/components/review-studio/`，详见 §3.11                                                                                                                                                                                                                                                                                                                                                   |
-| **死亡地图 / 胜负差异**                     | 复盘台弹窗的「死亡地图」「胜负差异」页签                                                 | 手动读取并分析历史后查看                                                                                             | `review-studio/{match-facts,death-map,outcome-gap}.ts`、`ReviewDeathMap.vue`、`ReviewOutcomeGap.vue`，详见 §3.18                                                                                                                                                                                                                                                                                              |
-| **单局完整数据**                            | 复盘台「单局复盘」里的「完整数据」子页                                                   | 打开一局后查看                                                                                                       | `review-studio/{match-report,match-digest}.ts`、`ReviewReportPanel.vue`，详见 §3.19                                                                                                                                                                                                                                                                                                                           |
-| **上分日志**                                | 复盘台弹窗的「上分日志」页签（仅本人）                                                   | 页签里的「自动记录」（默认开）                                                                                       | `src/main/shards/rank-log/`、`src/shared/shards/rank-log/`、`renderer-shared/shards/rank-log/`、`review-studio/ReviewRankLog.vue`，详见 §3.20                                                                                                                                                                                                                                                                 |
-| **对局自动存档**                            | 无界面；每局结束后自动把对局读进复盘台的本机档案                                         | 同上分日志的「自动记录」                                                                                             | `review-studio/{auto-archive,use-review-auto-archive}.ts`，挂在 `ReviewStudioHost.vue`，详见 §3.20                                                                                                                                                                                                                                                                                                            |
-| **与平时的对比（个人基线）**                | 复盘台「单局复盘」→「完整数据」最上面的分区                                              | 本机档案里同位置满 5 局后自动出现                                                                                    | `review-studio/baseline.ts`、`ReviewBaselinePanel.vue`，详见 §3.21                                                                                                                                                                                                                                                                                                                                            |
-| **教练资料包**                              | AI 教练里点「查看发送的内容」可以看到全文                                                | —                                                                                                                    | `review-studio/{coach-context,coach-form,minute-table,coach-loadout,coach-catalogue,coach-statistics,game-text}.ts`，详见 §3.21、§3.23、§3.24                                                                                                                                                                                                                                                                 |
-| **符文、召唤师技能与出装分析**              | AI 教练第一次回答的第五部分；开始页多三行说明                                            | 随 AI 教练；同段位统计自动读取                                                                                       | `review-studio/{coach-loadout,coach-catalogue,coach-statistics,coach-statistics-loader,game-text}.ts`、`coach-prompt.ts`（第 4 版），详见 §3.24                                                                                                                                                                                                                                                               |
-| **AI 教练**                                 | 复盘台「单局复盘」里的「AI 教练」子页                                                    | 不填密钥可直接点「复制给 AI」贴到聊天应用；有密钥时在「接口设置」里填好再点「开始复盘」                              | `src/main/shards/ai-coach/`、`src/shared/shards/ai-coach/`、`renderer-shared/shards/ai-coach/`、`review-studio/{coach-prompt,coach-markdown,coach-session,use-review-coach}.ts`、`ReviewCoachPanel.vue`、`ReviewCoachSetup.vue`，详见 §3.22                                                                                                                                                                   |
-| **Typecheck 预检**                          | GitHub Actions                                                                           | 自动                                                                                                                 | `.github/workflows/typecheck.yml`                                                                                                                                                                                                                                                                                                                                                                             |
+| 功能                                        | 在哪看到                                                                                       | 开关 / 入口                                                                                                          | 核心文件                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **对位构筑（OP.GG 窗口）**                  | 选人/加载/对局中 OP.GG 窗口顶部"对位克制"区 + 各区块置换                                       | 对位替换开关（默认开）；数据不够时改用上个版本完整构筑的开关（默认开，§3.1.2）                                       | `src/main/shards/champion-data/{counter-intel,matchup-build}.ts`、`src/renderer/src-opgg-window/opgg/widgets/counter-intel/OpggCounterIntel.vue`、`matchup-overlay.ts`、`matchup-lifecycle.ts`                                                                                                                                                                                                                |
+| **Bz 劫攻略**                               | 玩劫时 OP.GG 窗口置顶卡片/区块；对局面板徽章                                                   | 仅劫（238）自动                                                                                                      | `champion-data/bz-guide/`、`opgg/bz-overlay.ts`、`player-info-card/BzSummaryBadge.vue`、`bz-summary-zh.ts`                                                                                                                                                                                                                                                                                                    |
+| **Zed99 同对位实战**                        | 英雄数据窗口、主窗口「对局」及已启用的对局叠加窗口顶部                                         | 峡谷经典模式的劫，任意分路，对手取自己这一路的敌人；选人可导入符文及技能（导不了即交回通用配置），局内可查逐分钟出装 | `specialist-builds/` 主进程、公共卡片和选人组件，见 §3.28                                                                                                                                                                                                                                                                                                                                                     |
+| **中文对线心得（其他英雄）**                | 加载/对局后本人同位置的敌方玩家标题行                                                          | 自动出现「心得」；悬停或点击                                                                                         | `player-info-card/matchup-tips/`、`PlayerInfoCardHeader.vue`，详见 §3.14                                                                                                                                                                                                                                                                                                                                      |
+| **克制榜 / 单杀率**                         | OP.GG 窗口"对位克制"展开区                                                                     | 随对位构筑                                                                                                           | `champion-data/counter-intel-web.ts`                                                                                                                                                                                                                                                                                                                                                                          |
+| **自动应用符文/召唤师/出装**                | 选人期自动写入 LCU                                                                             | 官方开关                                                                                                             | `opgg/auto-loadout-queue.ts`、`opgg/context.ts`                                                                                                                                                                                                                                                                                                                                                               |
+| **默认地区/段位 = 韩国·翡翠+**              | OP.GG 窗口顶部下拉                                                                             | 一次性迁移                                                                                                           | `champion-data/{state,index}.ts`、`renderer-shared/shards/champion-data/store.ts`                                                                                                                                                                                                                                                                                                                             |
+| **大乱斗换取推荐**                          | 大乱斗选人期 OP.GG 窗口                                                                        | 自动                                                                                                                 | `opgg/widgets/OpggMayhemPicker.vue`、`opgg/utils/mayhem-picker.ts`                                                                                                                                                                                                                                                                                                                                            |
+| **绝活研究**                                | 战绩页侧栏                                                                                     | 手动开始                                                                                                             | `player-tab/mastery-research.ts`、`widgets/MasteryResearch.vue`                                                                                                                                                                                                                                                                                                                                               |
+| **中单研究速读**                            | 中单头像/研究条悬停，先看队友提醒                                                              | 自动（SGP + 中单位）                                                                                                 | `player-info-card/midlane-research/`                                                                                                                                                                                                                                                                                                                                                                          |
+| **对局评分（评分/MVP/SVP/标签/名次/成就）** | 战绩卡片、展开表、赛后弹窗                                                                     | 无开关；权重可校准                                                                                                   | `match-card/utils/akari-score*.ts`、`widgets/AkariScoreBadge.vue`、`AchievementIcon.vue`、`shards/match-rating`                                                                                                                                                                                                                                                                                               |
+| **评分权重校准**                            | 设置 → 杂项 → 对局评分；战绩页侧栏"评分权重校准"                                               | 按钮                                                                                                                 | `utils/akari-score-calibration.ts`、`akari-score-calibrate-runner.ts`、`use-rating-calibration.ts`、`RatingCalibrateFromPlayer.vue`                                                                                                                                                                                                                                                                           |
+| **赛后小结弹窗**                            | 结算时屏幕右下角；排位局带胜点一行和一句「和你平时比」，没走结算的对局回大厅后补弹             | 设置 → 杂项 → 赛后小结弹窗                                                                                           | `window-manager/post-game-window/`、`src/renderer/src-post-game-window/`                                                                                                                                                                                                                                                                                                                                      |
+| **复活自动切回游戏**                        | 对局中                                                                                         | 设置 → 杂项（默认开）                                                                                                | `src/main/shards/game-refocus/`、`renderer-shared/shards/game-refocus/`                                                                                                                                                                                                                                                                                                                                       |
+| **对局时保持桌面干净**                      | 对局中：游戏窗口在最前面时桌面图标消失，可选把游戏以外的区域盖成纯黑                           | 设置 → 其他（隐藏图标默认开，纯黑背景默认关），带预览和手动恢复                                                      | `src/main/shards/desktop-focus/`（`helper/` 里是小助手的源码）、`resources/akari-desktop-focus.exe`、`scripts/build-desktop-focus-helper.mjs`、`renderer-shared/shards/desktop-focus/`，详见 §3.25                                                                                                                                                                                                            |
+| **选人助手（单双 / 灵活 / 五排 / Clash）**  | 选人阶段，对局页玩家卡片的上方（含个人学习和成绩单）；英雄数据窗口标题栏下另有一条「禁选建议」 | 随对局页自动出现；只给建议，不代为禁用或选择                                                                         | `renderer-shared/components/ongoing-game-panel/flex-draft-advisor/`（`model.ts` 看得到对手时的算法、`blind-model.ts` 匿名排位的算法、`renderer-shared/utils/opgg-population/` 取哪一组统计、`matchup-loader.ts` 读统计、`use-draft-advisor.ts` 串起来）、`src/main/shards/ongoing-game/draft-history-loader.ts`；选人记录与本人其他号在 `src/{main,shared,renderer-shared}/shards/draft-journal/`，详见 §3.17 |
+| **Mini 窗时机 + 黑屏自愈**                  | 大厅小窗                                                                                       | 官方开关                                                                                                             | `window-manager/aux-window/window.ts`                                                                                                                                                                                                                                                                                                                                                                         |
+| **团队之选窗口**                            | 独立窗口（默认关）                                                                             | 设置 → 杂项                                                                                                          | `window-manager/draftgap-window/`、`src/renderer/src-draftgap-window/`                                                                                                                                                                                                                                                                                                                                        |
+| **自动举报**                                | 结算后                                                                                         | 官方举报开关                                                                                                         | `auto-gameflow/report-controller.ts`（Codex 重写，37 测试）                                                                                                                                                                                                                                                                                                                                                   |
+| **对局复盘台**                              | 战绩页侧栏、展开战绩卡、赛后小结                                                               | 手动打开；历史分析手动读取                                                                                           | `src/renderer-shared/components/review-studio/`，详见 §3.11                                                                                                                                                                                                                                                                                                                                                   |
+| **死亡地图 / 胜负差异**                     | 复盘台弹窗的「死亡地图」「胜负差异」页签                                                       | 手动读取并分析历史后查看                                                                                             | `review-studio/{match-facts,death-map,outcome-gap}.ts`、`ReviewDeathMap.vue`、`ReviewOutcomeGap.vue`，详见 §3.18                                                                                                                                                                                                                                                                                              |
+| **单局完整数据**                            | 复盘台「单局复盘」里的「完整数据」子页                                                         | 打开一局后查看                                                                                                       | `review-studio/{match-report,match-digest}.ts`、`ReviewReportPanel.vue`，详见 §3.19                                                                                                                                                                                                                                                                                                                           |
+| **上分日志**                                | 复盘台弹窗的「上分日志」页签（仅本人）                                                         | 页签里的「自动记录」（默认开）                                                                                       | `src/main/shards/rank-log/`、`src/shared/shards/rank-log/`、`renderer-shared/shards/rank-log/`、`review-studio/ReviewRankLog.vue`，详见 §3.20                                                                                                                                                                                                                                                                 |
+| **对局自动存档**                            | 无界面；每局结束后自动把对局读进复盘台的本机档案                                               | 同上分日志的「自动记录」                                                                                             | `review-studio/{auto-archive,use-review-auto-archive}.ts`，挂在 `ReviewStudioHost.vue`，详见 §3.20                                                                                                                                                                                                                                                                                                            |
+| **与平时的对比（个人基线）**                | 复盘台「单局复盘」→「完整数据」最上面的分区                                                    | 本机档案里同位置满 5 局后自动出现                                                                                    | `review-studio/baseline.ts`、`ReviewBaselinePanel.vue`，详见 §3.21                                                                                                                                                                                                                                                                                                                                            |
+| **教练资料包**                              | AI 教练里点「查看发送的内容」可以看到全文                                                      | —                                                                                                                    | `review-studio/{coach-context,coach-form,minute-table,coach-loadout,coach-catalogue,coach-statistics,game-text}.ts`，详见 §3.21、§3.23、§3.24                                                                                                                                                                                                                                                                 |
+| **符文、召唤师技能与出装分析**              | AI 教练第一次回答的第五部分；开始页多三行说明                                                  | 随 AI 教练；同段位统计自动读取                                                                                       | `review-studio/{coach-loadout,coach-catalogue,coach-statistics,coach-statistics-loader,game-text}.ts`、`coach-prompt.ts`（第 4 版），详见 §3.24                                                                                                                                                                                                                                                               |
+| **AI 教练**                                 | 复盘台「单局复盘」里的「AI 教练」子页                                                          | 不填密钥可直接点「复制给 AI」贴到聊天应用；有密钥时在「接口设置」里填好再点「开始复盘」                              | `src/main/shards/ai-coach/`、`src/shared/shards/ai-coach/`、`renderer-shared/shards/ai-coach/`、`review-studio/{coach-prompt,coach-markdown,coach-session,use-review-coach}.ts`、`ReviewCoachPanel.vue`、`ReviewCoachSetup.vue`，详见 §3.22                                                                                                                                                                   |
+| **Typecheck 预检**                          | GitHub Actions                                                                                 | 自动                                                                                                                 | `.github/workflows/typecheck.yml`                                                                                                                                                                                                                                                                                                                                                                             |
 
 ---
 
@@ -211,6 +215,12 @@
 
 #### 3.1.2 对位数据不够时改用上个版本的完整对位构筑（2026-12-24）
 
+**2026-12-26 更新**。上版构筑到达时，先用英雄数据窗口已同步的客户端资料检查。资料迟到会触发复核，沿用同一份对位结果。检查包含峡谷装备的可用性、主副系和符文槽位、属性碎片、召唤师技能的模式、分路与已知等级限制。保留上一版及原地区、段位标识。纯 OP.GG 方案里不合适的备选装备组合按整行略过，不拿备选去替换首选。首选不适用时仍可查看，这套方案不自动写入。Bz 混合方案保留原内容，Zed99 使用自己的检查流程。
+
+对照相邻两个版本时，只在同地区、同段位、双方都通过资料检查、每版对位和对应热门选择分别至少 30 局且第一名没有并列时比较。单独看基石与副系、鞋子、核心装备顺序、召唤师技能和出门装。这里比较的是选用率排名。跨地区回退、样本太少、资料不齐，均不推断上版沿用至今。缓存过期时重新确认最新版本，版本列表缺档也不能跨过中间补丁。
+
+用公开的 16.23、16.24 资料回放了 45 组对位，覆盖五路及韩服翡翠以上、北美翡翠以上、韩服大师以上、全球黄金以上。42 组取本区上版，2 组取全球同段位上版，悠米辅助缺鞋的一组未强行补齐。44 组通过 16.24 公开静态资料核对。符合上述同区比较条件的 99 项中，97 项热门选择相同，奥恩对杰斯的基石与副系、男刀打野对盲僧的核心装备顺序有变化。结果仅代表这批样本，无法证明某套打法更强。
+
 > **2026-12-24 起有变更**：自动配置只写「六项齐全」的对位构筑。所选人群（默认韩国 · 翡翠 +）给不出这样的构筑时——样本不足，或者有数据但六项不全（补丁进行中时几乎都是后一种，以前这时自动配置实际写的是通用构筑）——主进程会依次看「所选大区和段位的上个补丁」「全球同段位的上个补丁」，那边的对位构筑六项齐全且不少于 30 场就改用它，并在窗口里写明数据取自哪里、为什么。段位始终是用户选的那一档。对位面板里有一个开关可以整个关掉，关掉后与以前完全一样。
 
 **怎么用**：不用操作。选人时对面的对位确定后，对位面板（折叠时也在）多一行黄字，两种说法：
@@ -226,14 +236,14 @@
 
 > 开关的文字没有照搬「同段位更大样本」：实测后阶梯两档都是上个补丁，第一档就是用户自己选的人群，说「更大样本」不准确。
 
-**上个补丁的构筑先核对编号**：上个补丁的对位构筑（现在几乎每一份都是）在交给自动配置前，要对一遍客户端当前的资料（装备、符文、符文系、属性碎片、召唤师技能，窗口已同步的 `gameData`）。这一步不只在拿到构筑的那一刻做：客户端资料比对位答复晚到时（例如选人中途才启动程序），窗口先只展示这份构筑、不说「查不到」，自动配置暂用通用构筑；四份资料到齐后，窗口对着屏幕上这份构筑再核对一次（`matchup-overlay.ts` 的 `checkLoadoutIds` / `recheckMatchupOverlayIds`，结果分「资料未到 / 都认得 / 有不认得的」三种），不发任何请求，通过就把对位构筑写进客户端，只写这一次。资料到齐而确实有查不到的编号时，才在黄字下面显示 `其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。`。主进程一直取不到其中某一份资料时，这份构筑会一直只展示。
+**资料到达的先后顺序**。窗口先展示上一版对位构筑。客户端资料未齐时，自动配置可沿用符合条件的通用构筑。资料到齐后，`matchup-overlay.ts` 重新核对当前对位，只有仍符合本局自动配置条件的项目才允许写入。持续缺少必要资料时保留展示，等待下次资料变化，不额外请求补丁数据。
 
 **阶梯**（`champion-data/matchup-population.ts`，按顺序，最多两档）：
 
 1. **所选大区 · 所选段位 · 上个补丁**；
 2. **全球 · 所选段位 · 上个补丁**（所选大区已经是全球时与第一档是同一个人群，只有一档）。
 
-「上个补丁」是该大区版本列表里紧挨着的上一个；跨赛季不取（例如 17.1 不会回到 16.24），所选补丁已是最旧的一个时没有可看的档。没有「更宽段位」的档，也没有「全球同补丁」的档（见下面的实测）。
+「上个补丁」须在该大区版本列表中紧邻所选版本，且同一赛季的小版本号恰好少一；跨赛季不取（例如 17.1 不会回到 16.24），所选补丁已是最旧的一个时没有可看的档。没有「更宽段位」的档，也没有「全球同补丁」的档（见下面的实测）。
 
 取用规则（`isUsableWidenedBuild`，与第二轮相同）：按顺序走，**先遇到「通过校验 + 六项齐全（召唤师技能、符文、出门装、鞋、核心装、后续装备）+ 对位场次 ≥ 30」的那一档就用它；没有够格的，结果就是所选人群自己的答复——与没有这项功能时完全一样**（它有几项就显示几项、自动配置写通用构筑；它拒绝就仍是「该对位样本不足，显示通用构筑」）。只通过了几项的半套、或场次不到 30 的整套，一律不用。所选人群自己的构筑如果已经六项齐全，直接用它，不看别的人群，也不管它有多少场（场次下限只管别的人群）。每一档走的是与所选人群完全相同的校验（`matchup-build.ts` 的 `verifyMatchupBuild`：counters 锚点、区块母体对齐与缩减、冷门对位互证与榜末上限，一条没放松）。一次结果整份取自一个人群：胜负、场次和七个区块都属于同一档，不同人群的区块不拼接。
 
@@ -279,7 +289,7 @@
 
 **边界**：
 
-- 现在选人时自动写入的对位构筑几乎都来自上个补丁。上个补丁的构筑不一定适合当前补丁（英雄或装备刚改动时）：界面始终写明补丁；同赛季内才取；编号核对只能拦住「已经不存在」的东西，拦不住「还在但被改弱了」。新赛季第一个补丁没有可看的档，那时与以前一样。
+- 上一版通过兼容性检查，依然可能受当前版本数值改动影响。新赛季第一个补丁不回退到上赛季。
 - 这是按 16.24 进行到 12 月下旬时的数据定的：来源在补丁进行中把那几个区块补全以后，所选人群自己就会齐全，不再改看别的人群（规则里已经如此）；「全球同补丁」那一档是否值得加回，要到时再测。
 - 每组对位的请求数比以前多（常见对位 2 → 4 次），自动写入前多等一次往返（实测两次往返合计约 0.75 秒，其中含测试脚本自己加的请求间隔）。
 - 编号核对用的是窗口手里的客户端资料：资料没到齐时先只展示、不写；到齐后自动再核对一次（终检后改的，§3.29）。某一份资料一直取不到时这份构筑一直只展示，面板上没有另外的说明。
@@ -387,6 +397,10 @@
 **测试**：`akari-score.test.ts`、`akari-score-input.test.ts`、`akari-score-calibration.test.ts`、`akari-score-calibrate-runner.test.ts`、`akari-achievements.test.ts`、`match-card/context.test.ts`；当前与中单及赛后摘要测试合计 80 项通过，旧逐文件计数不再适用。
 
 ### 3.7 赛后小结弹窗（`post-game-window`）
+
+**2026-12-26 补弹与胜点**。赛后窗口以大区、本人账号和局号去重，只在本次运行内记住最近 20 局。客户端提前清空会话时，保留同账号刚打完的局号。窗口还没就绪就错过结算时，回到大厅后可补弹。主进程在窗口可见时核对当前账号和局号，窗口收到 `show-missed-game` 后再次通过 `getMissedGame` 确认。已关闭的窗口不会因旧响应再次打开。切号、观战、下一局选人或名单不能唯一确认本人时，旧结果不能直接显示。
+
+LCU 和 SGP 单次请求上限各 8 秒。超时、关窗或流程结束时取消仍在等待的请求。仅在大区支持并取得所需凭据时使用 SGP，凭据迟到可再补齐。胜点指向的胜负与小结冲突时先显示待结算，核准后再显示数值。重启后不保证重放错过的窗口，已写入上分日志的记录仍可继续核对。
 
 - 独立窗口（照团队之选模板）：440×780，不可缩放、跳过任务栏、默认置顶、暗色钉死。结算（PreEndOfGame/EndOfGame）自动弹在主屏工作区右下角（`_moveToBottomRight`，`showOrRestore(true)` 不抢焦点）；回大厅保持；关闭 / 自动收起（默认 120 秒，可选 60/120/300/不收起）/ 进入选人、对局或观战时隐藏；LCU 断连隐藏。2026-12-09 起高度不超过工作区高度、上沿不超出工作区（矮屏幕上以前会把标题和关闭按钮顶出屏幕）。
 - 数据：`post-game-summary-loader.ts` 每 3 秒轮询最多 20 次，优先 SGP；取得 LCU 后先显示暂评并继续等同局 SGP，成功后升级。包装及原始 gameId 都须匹配，取消后不发布旧结果。若一直只有 LCU，分数可能与 SGP 战绩不同。
@@ -687,6 +701,31 @@
 
 ### 3.17 选人助手：积分五排 / Clash / 单双排位 / 灵活排位（2026-09-18；09-20 扩展 Clash；11-30 扩展单双与灵活；12-09 成就点数）
 
+#### 2026-12-26 个人学习、建议理由与历史对线表现
+
+**从哪里看**。选人时打开「对局」，在选人助手「建议准不准」旁展开「个人学习」。默认开启，开关会保存。要立即恢复原来的建议，关掉这个开关即可。成绩单仍会记录选人和赛果。需要调整参考账号时，在「这些也是我的号」中勾选或取消同区本人账号。
+
+- 先看首选和理由。前两名有可比依据时，面板解释排在前面的主要原因。窄窗口压缩次要信息，锁定后不再建议换人。英雄数据窗口的「禁选建议」也会提示本次是否参考了个人历史。
+- 没确定对位时，可看本人用该英雄打这一路的胜负。手选或确认对位后，按「我用谁对谁」单独统计。禁用候选也能看自己遇到它时的战绩，已亮英雄时只看这组交手。交换双方英雄会得到另一组数据。10 分钟经济差取本人减对手，至少 3 份有效快照才显示中位数，旁边标出局数。经济差只帮助看懂对线情况，不参与打分。
+- 「积累样本」表示还没有足够的可比记录。「检验中」表示正在检查历史表现。「整体验证通过」后，还要检查当前英雄、对位组合或推测把握区间。只有「本次微调」列出的项目实际改变了评分或把握，箭头表示评分方向，排序不一定改变。证据变弱、趋势反过来时会减小调整或回退。「建议准不准」只统计选人记录，因此局数可以少于个人学习。
+- 选人、禁用与推测分别检验。选人和禁用参考实际交手的赛果，无法知道一局里改选或改禁另一位英雄会有什么结果。卡片上的公开胜率和场次保持原值。推测只修正把握，保留第一候选和原有先后关系。手选、客户端已给出或已经确认的对位不参与把握调整。
+
+**哪些记录能用**。只在本机重算，按大区、本人账号范围、队列、本人分路分别取近 90 天最多 300 局。单双、灵活、积分五排和 Clash 各自积累。当前登录账号和手动勾选的同区本人账号可参与，排除本局其他座位上已知的账号。切号、换区、改分路、勾选变化或座位补齐时重新核验，过期答复不能带回旧范围。无明确本人身份、大区或分路时先等客户端。国服还需要确定子区。观战、自定义或本人座位有冲突时不认领。
+
+1. 合并本来就读取的本人战绩、能核对的选人记录和本机复盘档案。只把已结束、有可核对本人和对面同位置英雄的对局交给学习。重开、少于 5 分钟、重复或相互矛盾的证据、当前局、未来时间及不可靠的换人记录不参与相应计算。相同局号的多份有效来源合并为一条。客户端只给出本人胜负、没有对位信息时，可用本人复盘补充。要求该局已经确认，且局号、队列、本人英雄、分路、胜负、时间和已知禁选都相符。这种补充只影响个人交手记录，不补造锁前猜测。缺少经济快照仍可用赛果。
+2. 本人档案仅补充单双和灵活排位。主进程 `draft-journal/queryReviewGames` 自行确定授权范围，不接受渲染端传入查询对象。按本人目标和同一大区精确读取 `review-studio/archive:`，仅取版本 1、每账号最多 200 局，单档案上限 32 MiB。复用已有数据库，合并同时到达的读取，逐号让出主线程。核验局号、时间、队列、位置和英雄。经济差只接纳距离第 10 分钟不超过 10 秒、绝对值不超过 20,000 的快照，缺失保留空值，实际持平保留零。
+3. 选人锁定前的推测以本人锁定之前已展示的最后一帧为准。锁定同帧发生的变化只能更新最终推测。锁后才接入、锁后换人换路、手选、客户端指定、旧记录缺锁前依据等情况不计锁前命中率，也不训练推测把握。成绩单可继续显示有依据的赛果和同路最终自动推测。
+4. 选人直接提供的局号优先，核验本人唯一对应及队列，支持真实换人。局号为零时先跟随同一次本人的游戏补号。过渡时出现互相冲突的临时编号，撤掉存疑编号，等待战绩。补号被别的记录占用或开局时间矛盾时，只为待确认记录寻找同一本人、队列、锁定英雄、唯一时间窗内且尚未认领的对局。缺时间、多个候选或跨到下一局边界时继续等待。大厅瞬变但会话仍同局时暂保留，超过 20 分钟再由战绩核对。已完成的旧记录不改写。成绩单列出冲突记录，同局多份不参加汇总。
+
+**怎样自检**。按开局时间逐场回放。试算一场时只能使用在它开局前已经结束的记录，两个账号时间重叠也要等到前局真正结束。SGP 优先用结束时刻，其次用开局时刻加时长，最后用创建时刻加时长。LCU 按唯一有效的参与者编号对应本人和结算行。历史表现每 30 天权重减半，小样本向同路平均水平收缩。每次读取有效的新赛果后重新计算，无需手动训练、另建模型文件或请求新的网络服务。
+
+- 选人分别检验自己用某位英雄的表现和这位英雄打特定对手的表现，扣除已经由熟练度解释的部分。只微调已有对局依据的候选。单组公开样本至少 50 局、总覆盖至少 60% 等原门槛继续生效。单组调整上限为正负 0.012 分，不改变公开胜率，不给只按版本补入的英雄加个人分。
+- 禁用比较自己遇到特定对位和遇到其他对位时的表现，只调整原本有依据的本路威胁部分，最多上下 12%。能看到对手的模式还要按对手使用该英雄的可能性折算。正亮出的英雄对它有足够且相反的交手证据时，停用这项修正。团队英雄池、队友预选和替代选择的限制继续有效。
+- 对位推测按推测来源和原把握分组，分界为 50% 和 80%。只有原始把握在 10% 至不足 90% 的有效自动猜测才参加，最多增减 8 个百分点，保持原有候选顺序，推测显示不会越过确定门槛。
+- 每项比较试算前后的平均平方误差（Brier 分数，越低越好）。近 45 天最多回看 48 次有效预测，整体至少 8 次，具体英雄、组合或把握区间同方向至少 4 次。有效历史权重、对照样本、误差改善幅度和最近一段表现都要过关。样本少或方向冲突时保留原建议。试算误差衡量上述预测与实际记录的一致性，无法证明选用建议会提升胜率。
+
+**维护入口**。`flex-draft-advisor/learning-history.ts` 核对来源与去重，`learning.ts` 计算回放与调整，`use-draft-advisor.ts` 管理范围和异步更新，`DraftLearningPanel.vue` 展示明细。主进程在 `src/main/shards/draft-journal/` 处理本人授权、复盘读取和归属。数据库沿用现有结构。下文按日期保留先前版本的做法。
+
 #### 2026-12-24：这几个号都是我、选人记录与成绩单、英雄数据窗口里的禁选建议
 
 本轮不同步上游、不新增外部数据源、不加依赖。新增一个主进程模块 `draft-journal`（选人记录）和定制表结构第 3 版（两张新表）。
@@ -794,7 +833,7 @@
   - 我禁的在建议里（最近列表里）：拿我的**第一次禁用**和**那一次禁用之前屏幕上的名单**比，不是和最后一次禁用前的名单比。
   - 建议禁但没人禁的英雄被对面选了：禁用卡片里没被任何人禁掉的英雄，逐个数对面有没有选；百分比要等**至少 20 次选人**（不是 20 个英雄）。
   - 门槛：命中类 20 次选人（`SCOREBOARD_MIN_RATE_SAMPLE`）、胜率每一边 30 局（`SCOREBOARD_MIN_WIN_SAMPLE`）才写百分比，否则「x / y · 样本不足」；最近列表 8 条（`SCOREBOARD_RECENT`）。
-  - **这一轮不做任何自动调参**：成绩单只是把记录数出来给人看，所有权重和系数仍是 §10 里手定的那些。
+  - 2026-12-24 的成绩单仅作统计。2026-12-26 起，单独的「个人学习」在通过回放检验后微调个别建议，成绩单本身继续按原口径展示。
 - 能看到谁的记录：当前登录账号，加上已勾选的本人其他账号（同大区）。没勾选的账号的记录留在库里但不显示。
 
 **禁选建议与手动选择（D3）**
@@ -881,7 +920,7 @@
 
 - **没有连接真实客户端验证过任何一项**：真实选人里记录是否按时写入、赛后是否补全、「禁选建议」是否出现、勾选其他号后战绩和成就点数是否读得到，都要实机看。
   下一局排位之后可以直接查应用日志里的 `Draft advisor:` 那一行和面板底部的成绩单。
-- 界面只做过无浏览器环境的渲染检查，本人没有在真实窗口或预览页里看过排版（「禁选建议」换行对齐是按两列布局做的，需要在预览页里确认）。
+- 2026-12-24 只做过无浏览器环境的渲染检查。2026-12-26 已另用隔离的 Electron 窗口和模拟对局检查布局，真实选人仍待核验。
 - 用当前登录账号的凭据读另一个本人账号的战绩和成就点数，走的是程序读取其他玩家时同一个接口（五排 / Clash 一直这样读），但「读自己的另一个号」本身没有实测过；只支持同一大区。
 - 主窗口里的选人助手常驻之后，每次支持的选人都会向 OP.GG 读统计（一份各路总览 + 每个候选英雄一张对位表，五分钟刷新一次），以前只有开着「对局」页才读；勾选的每个账号每次选人多两次战绩请求。
 - 记录和「禁选建议」跟的是**主窗口**里那一个选人助手。独立的对局窗口仍有它自己的一份计算，手动选择已经共用，但两边各自读统计，数据到达有先后，短时间内两个面板显示的可能不完全一样；以主窗口的为准。
@@ -893,7 +932,7 @@
 - 成绩单数的是「建议和结果对不对得上」，不是建议本身的因果效果：选了建议里的英雄赢得多，也可能只是因为建议里本来就是你最拿手的英雄。不到门槛不写百分比，到了门槛也只是相关。
 - 没被勾选的账号的记录不显示、赛后也只在那个号登录时补全；超过 300 条删最旧的，不区分账号。
 - 记录里的 `draftKey` 含客户端给这次选人的会话编号（不是任何玩家的标识）；本人账号的标识只在数据库的 `puuid` 列里。
-- 没有做的：按记录自动调整任何权重；把「用户当时有没有看到面板」记进记录；跨大区合并；删除已记住的账号的入口。
+- 当时尚未按记录微调建议。2026-12-26 已加入本节开头的个人学习。仍不记录用户当时是否看见面板，不跨大区合并，不提供删除已记住账号的入口。
 
 #### 2026-12-09：成就点数补充熟练度
 
@@ -1183,6 +1222,10 @@ ARAM Clash 720、匹配、大乱斗等仍不启用。四个模式都只给建议
 
 ### 3.20 上分日志与对局自动存档（2026-11-23）
 
+**2026-12-26 赛后核对**。按账号、大区、队列和局号隔离胜点通知。通知只帮助核对，日志里的胜点仍来自排位读数。定位进度和正式排位要分别对应。缺定位状态的旧记录不能靠通知认领。确认时间必须晚于最近已确认的对局或最新的起点、漏记、非对局调整。较晚一局先确认后，较早的读数不能挪给之后结束的对局。
+
+战绩中本人应能唯一对应参与者和结算行。匿名、临时身份、重复编号或多个尚不能排除的候选都会保留待核对。全员提前投降或战绩明示 Remake 时按重开处理。如果先读到后一局重开，而前一局还没同步，继续按 3、10、30、90、240 秒的计划核对。
+
 > **2026-12-09 起有变更**：两局都可能是某次胜点变化的主人时不再按先后认领，先记成未确认；时钟回调不再重复记录；统计不把未确认的变化算成第二局；自动存档连续失败三次跳过。本节下面的「一次变化认领哪一局」「重开」「统计口径」「连败提醒」「对局自动存档」几段以 §3.26 为准。
 
 **基线与范围**：从干净且与 `origin/dev` 一致的 `2976ed73f4428c6625ac75cb252c1d7e2aca4c8b` 出发，未同步上游，未新增依赖。新增内容：主进程 shard `rank-log-main`、渲染层 shard `rank-log-renderer`、本机数据库的一张表 `RankLogEntries`、两个 IPC（`queryEntries`、`syncNow`）、一个设置（`rank-log-main/enabled`，默认开）。新增的读取：LCU `GET /lol-ranked/v1/current-ranked-stats` 及该地址的事件；战绩仍走已有的 SGP 摘要接口。全部只读，不向客户端写任何东西。
@@ -1235,7 +1278,7 @@ ARAM Clash 720、匹配、大乱斗等仍不启用。四个模式都只给建议
 **尚未验证**：
 
 - **真实打完一局排位后胜点是否记到正确的对局上**，只有装上新版实际打一局才能确认；目前这条路径只有测试覆盖。验收方法：打一局排位，结束后看「上分日志」最上面一行的英雄、胜负、胜点是否与客户端结算一致。
-- 客户端 `current-lp-change-notification` 的结构没有样本（空闲时返回 204）。程序会在收到时往日志里写一行它的字段名和类型（不写数值，最多三次），供以后核对；现在不依赖它。
+- 客户端 `current-lp-change-notification` 可辅助核对已知字段，空闲时可能返回 204。字段含义和到达次序还需真实结算样本确认。通知值不直接写作排位读数。
 - 客户端刚启动时是否真的会先给一份全空的段位没有实测，「忽略全空读数」是预防措施。它的代价：从未打过排位的账号要打完第一局才会出现起点，新赛季第一局定位赛会被记成起点而不是一局。
 - 大师及以上的连续胜点、定位赛结束那一刻的读数变化、国服，都没有真实样本。
 - 没有在安装包里连接真实客户端走完整界面流程；自动存档在真实客户端里的触发时机没有实测。Actions 与发布包按实际推送的提交另行核对。
@@ -1249,10 +1292,10 @@ ARAM Clash 720、匹配、大乱斗等仍不启用。四个模式都只给建议
 **规则**（`src/shared/shards/rank-log/lp-notification.ts`、`src/main/shards/rank-log/lp-notification-controller.ts`）
 
 - **读取**：用到的 9 个字段（`gameId`、`queueType`、`leaguePointsDelta`、`tier`、`division`、`leaguePoints`、`wins`、`losses`、`provisionalGamesRemaining`）逐个核对类型和范围，有一个不对整份作废。别的排位队列、不带对局编号的（衰减、秒退）也不用。读取出错不影响读数那条路。
-- **保存**：按「账号 + 对局编号」记在内存里，保留 `RANK_LOG_LP_NOTIFICATION_TTL_MS = 6 小时`、最多 `RANK_LOG_LP_NOTIFICATION_MAX = 40` 份。换号不丢（同一次运行里切回来还能用），关掉「自动记录」全部丢掉；重启程序后没有了。
+- **保存**：按「账号 + 大区 + 队列 + 对局编号」记在内存里，保留 `RANK_LOG_LP_NOTIFICATION_TTL_MS = 6 小时`、最多 `RANK_LOG_LP_NOTIFICATION_MAX = 40` 份。换号不丢（同一次运行里切回来还能用），关掉「自动记录」全部丢掉；重启程序后没有了。
 - **什么时候用它认领**：只对「读数变化没认出是哪一局」的记录。条件全部满足才认：
   1. 通知和读数同一个队列；
-  2. 两边带的每一项都相等——胜负场数必须相等，胜点变化、之后的段位 / 小段 / 胜点只要读数有就必须相等（定位赛期间只比胜负场数）；
+  2. 两边须同为定位或正式排位，且胜负场数相等。正式排位还要核对双方持有的胜点变化、结算后的段位、小段和胜点。
   3. **战绩已经说明这一局是真打完的一局**：日志里有它从战绩来的那一行，没有读数、明确不是重开、胜负与读数相同、结束时间不晚于读数。只是「这台电脑看着打完」还不够——重开的对局自己也可能推一份通知，带的是当时的段位和场数；前一局的变化如果正好也是 0（0 胜点时输掉、定位赛期间没有胜点），它就和读数处处相等，会把读数认到重开那一局上；
   4. 读数记下时存了候选对局（`pendingGames`，重启后仍在）的，只在候选里认；候选名单损坏的不认；
   5. 满足条件的恰好一局。
@@ -1262,7 +1305,7 @@ ARAM Clash 720、匹配、大乱斗等仍不启用。四个模式都只给建议
 - **日志**（都不含胜点、段位和任何人的标识，只有对局编号和队列）：
   - `LP change notification matched game <编号> (<队列>)`——这份通知对上了一局已知的对局，每局一行；
   - `LP change notification agrees with the rank reading of game <编号>`——和读数一致；
-  - `LP change notification differs from the rank reading of game <编号>: <差在哪>`——差在哪只会是 `sign`（一涨一跌）、`size:1-2 / 3-5 / 6-10 / 11+`（差了多少的档位）、`tier`、`division`、`points`（之后的胜点）、`counters`（胜负场数）；
+  - `LP change notification differs from the rank reading of game <编号>: <差在哪>`——差在哪只会是 `sign`（一涨一跌）、`size:1-2 / 3-5 / 6-10 / 11+`（差了多少的档位）、`tier`、`division`、`points`（之后的胜点）、`counters`（胜负场数）、`placements`（定位状态）；
   - `LP change notification settled the rank change of game <编号>`——靠通知认领了一次变化；
   - `LP change notification ignored: not readable / another queue / not about a game`——每种原因每次运行只写一行。
     原来「只记字段名、最多三次」的日志已经去掉。以后数一数 `agrees` 和 `differs` 的行数，就知道这些字段的含义猜得对不对。
@@ -1660,6 +1703,10 @@ ARAM Clash 720、匹配、大乱斗等仍不启用。四个模式都只给建议
 
 ### 3.26 全面检查与修复（2026-12-09）
 
+**2026-12-26 选人配置补充**。普通推荐、个人预设和 Zed99 分开管理。关闭普通推荐的自动应用不关闭个人预设。分路技能预设可以独立于符文生效。普通推荐的「应用」保留主动写入能力。手动应用的项目会在本英雄、本局受保护，其余项目可继续自动配置。切换英雄或进入下局后重新判断。新一局即使英雄相同也等待本局资料，队列类型或经典模式已知的本人英雄与座位冲突时暂缓。
+
+自动配置只复用可编辑且符合内置命名规则的对应符文页。预设使用 `[Akari]`，普通推荐使用 `[League Akari]`。采用当前语言的英雄、分路和对位名称核对，不借用快速模式、临时、受保护或其他专用页。页已满又无可安全复用的页时，提示先腾出一页。自建页若完全模仿程序命名，客户端资料仍可能无法区分。Zed99 的二次确认见 §3.28。
+
 **做了什么**：用户要求「全面升级优化」。做法是先看真实使用日志（三次运行、约 30 局），再让八路互不知情的独立审查分别通读各模块（第一轮：英雄数据、OP.GG 窗口、AI 教练与上分日志、窗口与时机；第二轮：复盘台数据层、对局分析、安全边界与小模块、性能），每条发现都要求给出位置、能复现的场景和把握程度，大部分是直接运行真实模块复现的。然后五路并行修复、各自补测试，最后由本人抽查风险最高的改动、跑整仓验证。本轮从 `b9d2c573` 开始，不同步上游。
 
 **OP.GG 窗口（自动配置符文 / 技能 / 出装）**
@@ -1777,6 +1824,12 @@ ARAM Clash 720、匹配、大乱斗等仍不启用。四个模式都只给建议
 **验收边界**。没有使用真实账号开局、执行禁选或提交 AI 请求。未验证真实客户端的选人切换、跨区权限、赛后胜点延迟和模型回答。推荐权重、基线分级及预测效果还需独立实战样本校准。构建成功、发布成功和连上客户端的实际效果分别核对，发布结果以同一提交的 Actions 和 Release 为准。
 
 ### 3.28 Zed99 同对位实战、选人自动导入和局内出装（2026-12-23；12-24 起不限中路）
+
+#### 2026-12-26 自动导入与手动选择
+
+Zed99 继续按用户勾选的符文、召唤师技能分别接管，保留允许上一版和原样使用无闪现方案的选择。Bz 攻略内容、来源和个人预设优先顺序保持原样。地图、位置或客户端资料未齐时等待复核。交接保留 600 毫秒缓冲，换走劫再换回来重新确认，关闭后也不能因迟到的 Bz 数据把刚导入的配置冲掉。手点「应用」保护相应项目到本局结束或换英雄。
+
+发起写入前复核账号、选人阶段、本人英雄、对位、资料和开关。修改 D/F 偏好、调整对位范围、切换手动选择后，过期的读取结果不能继续应用。已提交给客户端的请求无法撤销。如创建专用页的请求已经成功，保留该页，后续激活前再次核对。条件变化时不再激活或提示旧结果。相同内容刷新不重复建页。页满时「指定一页」仍需用户选择并再次确认。
 
 #### 2026-12-24：任意分路都显示，按「我这一路的对手」来
 
@@ -2132,6 +2185,7 @@ Google/Data Dragon 等外部站点能否访问取决于当前网络。自 2026-0
 - 允许：读 LCU/SGP/Live Client 官方接口、操作系统层窗口激活（等价 Alt+Tab）、只读战绩计算。2026-11-29 起另有一项：看「最前面的窗口属于哪个程序」，显示或隐藏资源管理器的桌面图标列表，并把程序自己的一块黑色窗口垫在游戏窗口**下面**（§3.25）。动的是资源管理器和程序自己的窗口，不碰游戏进程和游戏窗口。
 - 禁止：读游戏内存、注入、**模拟任何按键/鼠标到游戏**（复活切回明确不用"先按 Alt"手法；`refocus-logic.test.ts` 断言脚本不含 SendKeys/keybd_event/SendInput/mouse_event；`desktop-focus/helper-binary.test.ts` 断言小助手的源码里没有输入模拟、跨进程消息和进程内存相关的调用）。也不在游戏窗口上面盖任何东西。
 - 选人助手（§3.17）只给建议，不代为禁用或选择。单双排位和灵活排位里对面是匿名的：只读本人自己的战绩——当前登录的账号，加上用户在面板里亲手勾选为「这些也是我的号」的本人其他账号（只限在这台电脑上登录过、与当前账号同一大区的；默认都不勾，程序从不自行认定两个账号是同一个人，取消勾选立即停止读取，此刻正坐在这局选人里的账号不读）；不读、不还原任何隐藏或混淆过的身份（上游的还原功能在选人助手里不用），对面没锁定时亮出的英雄也不用；发往 OP.GG 的请求只含来源、模式、大区、段位档、版本、分路和英雄编号。本人账号的名字和标识、每次选人的记录只存在本机数据库里：记录里只有英雄编号、分数和固定代码，不写进日志（读战绩失败的日志也只写来源、队列和状态码），也不发往任何外部服务；窗口之间共用的手动对位只按英雄编号或座位号传递；读取已勾选账号的战绩和成就点数走的是读取登录账号时同一条官方 LCU / SGP 通道。这几条都有测试断言。
+- 个人学习沿用上述身份边界。本人复盘档案按当前登录账号、确切大区和本人目标精确读取，不提供任意账号查询，不发给外部服务。勾选范围只取当前客户端已公开座位能核对的账号。完全匿名的其他座位无法据此判明是否是用户的另一个号。学习不操作禁选、不写入客户端配置。
 - Zed99 实战（§3.28）只查询固定公开账号。本局匹配在本机完成，不向战绩网站传送本局玩家身份或凭据。默认只读。用户主动开启的项目只在符合条件的选人阶段通过本机 LCU 写入本人符文页或召唤师技能。不代选英雄、不发送聊天、不模拟键鼠。 局内出装只读，复用已有窗口。快捷键由用户自行设置，不创建新的游戏内输入或覆盖层。2026-12-24 起任意分路的劫都适用（按自己这一路的对手）；勾选的导入项目确定导不了时交回通用自动配置；日志只写对局编号和英雄编号。
 - **上游自带、与上面几条不一致的功能**（2026-12-09 审查查出，没有改动；用户 2026-12-24 决定保持原样，不改不关，详见 §3.26）：① 对局分析在单双排位选人时用上游的闭源模块还原隐藏队友的身份并读取其战绩，开关默认开、由上游服务器远程控制；② 工具集的「游戏内发送」和 CD 计时窗的点击发送会向游戏窗口模拟键盘输入（默认未启用）；③ OP.GG 窗口等上游工具窗默认置顶，对局中不会自动隐藏——上面「不在游戏窗口上面盖任何东西」说的是桌面清理功能自己的黑色窗口。
 - 凭据：日志不记客户端口令和 token（`league-client/index.test.ts` 断言）；AI 教练的密钥只发往填写它时的地址，不跟随跳转（§3.26）。SGP 的服务器地址表仍来自上游服务器的远程文档，但 token 只发往 `.pvp.net` / `.lol.qq.com` 下的 https 地址（`sgp/official-hosts.test.ts` 断言）；`launchedClients`、`connectingClient`、`auth` 同步给界面的只有端口、进程号、大区和平台，口令留在主进程（`league-client-ux/index.test.ts`、`league-client/index.test.ts` 断言）；界面按进程号选客户端，由主进程自己取口令。设置表里记的「上次连接的客户端」也只有这四项，没有口令，旧版留下的在启动时清掉。上次连接的完整连接信息另有一份，只在主进程里：用 Electron 的 `safeStorage`（Windows 上是 DPAPI，绑定当前系统账号）加密后写进数据目录里单独的 `league-client-resume.json`，不进设置表、不同步给窗口、没有任何调用能把它读出去、不写日志、不随设置导出；系统加密不可用时不写（`league-client/stored-client.integration.test.ts` 断言设置表、窗口读设置、导出设置、同步状态、日志里都没有口令，明文和密文都没有）。设置 → 调试页显示连接口令时单独向主进程取。
@@ -2144,7 +2198,12 @@ Google/Data Dragon 等外部站点能否访问取决于当前网络。自 2026-0
 
 ### 6.1 仓库内测试（Actions 不跑 vitest，靠本地/Codex）
 
-2026-12-24 最近一次整仓运行共 **235 个文件 / 3,144 项通过**（2026-12-23 为 214 个文件 / 2,588 项，2026-12-12 为 213 个文件 / 2,577 项，2026-12-09 为 205 个文件 / 2,380 项，2026-11-30 为 190 个文件 / 2,135 项，2026-11-29 为 187 个文件 / 2,021 项，2026-11-24 为 184 个文件 / 1,991 项，2026-11-23 为 180 个文件 / 1,782 项、179 个文件 / 1,753 项、171 个文件 / 1,534 项、168 个文件 / 1,478 项和 163 个文件 / 1,320 项，2026-11-15 为 161 个文件 / 1,295 项，2026-11-06 为 158 个文件 / 1,255 项）；机器负载很高时，`in-game-send` 与 `self-update` 里按时限判定的测试可能超时，可用 `--maxWorkers=3` 降低并发后重跑；数量随代码变动，以当次实际执行结果为准。上分日志的建表与记录流程测试（§3.20）用真实的内存 SQLite：数据库驱动是原生模块，在运行测试的 Node 里加载不了时，这两组测试会整组显示为 skipped 而不是报错——看到 skipped 说明这部分没有被验证，需要换能加载驱动的环境重跑。定制测试包括 `matchup-build*.test.ts`、`bz-guide.test.ts`、`bz-summary-zh.test.ts`、`BzSummaryBadge.test.ts`、`matchup-lifecycle*.test.ts`、`refocus-logic.test.ts`、`akari-*.test.ts`、`midlane-research-*.test.ts`、`report-controller*.test.ts` 等；还包含网络适配器、旧设置迁移、本地化网页口径、好友申请状态确认/单次收尾、OP.GG/LOL.PS 筛选及统计口径、选人助手 queue 700/710/440/720 隔离、Clash 两轮禁用、身份与自动刷新边界，可选 / 可禁列表同步生命周期，以及 Mayhem 装备栏目和选人换取测试。官方 6 项队列筛选测试继续保留，此前新增的 12 项战绩请求生命周期、详情去重/取消、录像失败及筛选记忆测试见 §3.15；五排助手第一轮新增 24 项禁选规则、独立历史读取及跨窗口同步测试，第二轮新增 15 项数据完整性、联合分路与交互边界测试，第三轮新增 11 项连续禁用、唯一替代分配及可用英雄口径测试，第四轮再新增 9 项禁用额度、轮间状态、锁定后熟练池及未知风险测试；第五轮新增 10 项组合前瞻、独立穷举对照、混合位置质量及阵容唯一性测试；第六轮新增 14 项冲突归并、全池分析、位置约束及本方唯一替补分配测试，见 §3.17。复盘台死亡地图与胜负差异新增 35 项（单局事实提取、区域判定与汇总、秩和比较、存档读写），一键放宽筛选新增 5 项判定测试，见 §3.18。单局完整数据新增 25 项（物品分类、完整报告各分区、摘要数字与存档），见 §3.19。上分日志与自动存档新增 158 项（段位换算与读数比较、统计、建表、记录流程、自动存档），见 §3.20。个人基线与教练资料包新增 56 项，见 §3.21。AI 教练新增 219 项（密钥保管、请求调度、两类接口的请求、提示词、回答渲染、对话管理），其中两类接口的请求测试会在本机临时起一个 HTTP 服务，Claude 那组有两项要等 SDK 自动重试，各多花一两秒，见 §3.22。教练资料的逐分钟数据和随之修掉的几处问题新增 29 项，见 §3.23。符文、召唤师技能与出装分析和这一轮核对修掉的问题新增 209 项（说明文字整理、客户端说明书、同段位统计的整理与读取、阵亡判定、单局报告、资料文字、提示词），见 §3.24。选人助手扩展到单双排位和灵活排位、并改进五排 / Clash 的这一轮新增 114 项，见 §3.17。2026-12-09 的全面检查与修复新增 245 项（其中选人助手的成就点数 16 项），见 §3.26。Zed99 实战新增 36 项，选人导入新增 21 项，局内出装新增 11 项，见 §3.28。2026-12-24 这一轮净增 556 项（Zed99 不限中路、赛后小结与胜点通知、对位构筑改用上个版本、选人记录与本人其他号、AI 教练复制、复活计时器、客户端口令、玩家页轮询），见 §3.29 和各节的 2026-12-24 小节。发布脚本另有 14 项 Node 原生测试（`node --test scripts/release/publish-test.mjs`），不在 Vitest 的计数里，见 §1.2。
+2026-12-26 本地整仓 **238 个文件、3,312 项通过**，主进程与渲染端类型检查通过。与两套类型检查并发时，已有脚本超时用例曾在加载阶段提前超时。保持原有测试和生产限时，单文件 7 项与分开运行的整仓测试均通过。
+
+- 选人学习使用时序回放、本人归属、勾选号切换、档案迟到、分路隔离、重复局号、锁定同帧、样本不足和趋势反转等回归场景。另以 60,000 组模拟历史、672,000 次独立后续预测检查误差。稳定信号下有改善，弱信号改善有限，纯随机或突然反转时可能变差。模拟不提供真实胜率结论。
+- 在隔离的 Electron 配置中注入模拟对局，检查窄窗和宽窗、深浅色、开关保存与重启、锁定前后以及无数据状态。使用内存 SQLite、真实格式的本地档案与模拟客户端覆盖赛后核对、符文和技能交接。公开资料跨版本抽查见 §3.1.2。以上检查没有连接真实对局，也没有给玩家实际写入符文、技能或胜点。
+
+2026-12-24 当时的整仓运行共 **235 个文件 / 3,144 项通过**（2026-12-23 为 214 个文件 / 2,588 项，2026-12-12 为 213 个文件 / 2,577 项，2026-12-09 为 205 个文件 / 2,380 项，2026-11-30 为 190 个文件 / 2,135 项，2026-11-29 为 187 个文件 / 2,021 项，2026-11-24 为 184 个文件 / 1,991 项，2026-11-23 为 180 个文件 / 1,782 项、179 个文件 / 1,753 项、171 个文件 / 1,534 项、168 个文件 / 1,478 项和 163 个文件 / 1,320 项，2026-11-15 为 161 个文件 / 1,295 项，2026-11-06 为 158 个文件 / 1,255 项）；机器负载很高时，`in-game-send` 与 `self-update` 里按时限判定的测试可能超时，可用 `--maxWorkers=3` 降低并发后重跑；数量随代码变动，以当次实际执行结果为准。上分日志的建表与记录流程测试（§3.20）用真实的内存 SQLite：数据库驱动是原生模块，在运行测试的 Node 里加载不了时，这两组测试会整组显示为 skipped 而不是报错——看到 skipped 说明这部分没有被验证，需要换能加载驱动的环境重跑。定制测试包括 `matchup-build*.test.ts`、`bz-guide.test.ts`、`bz-summary-zh.test.ts`、`BzSummaryBadge.test.ts`、`matchup-lifecycle*.test.ts`、`refocus-logic.test.ts`、`akari-*.test.ts`、`midlane-research-*.test.ts`、`report-controller*.test.ts` 等；还包含网络适配器、旧设置迁移、本地化网页口径、好友申请状态确认/单次收尾、OP.GG/LOL.PS 筛选及统计口径、选人助手 queue 700/710/440/720 隔离、Clash 两轮禁用、身份与自动刷新边界，可选 / 可禁列表同步生命周期，以及 Mayhem 装备栏目和选人换取测试。官方 6 项队列筛选测试继续保留，此前新增的 12 项战绩请求生命周期、详情去重/取消、录像失败及筛选记忆测试见 §3.15；五排助手第一轮新增 24 项禁选规则、独立历史读取及跨窗口同步测试，第二轮新增 15 项数据完整性、联合分路与交互边界测试，第三轮新增 11 项连续禁用、唯一替代分配及可用英雄口径测试，第四轮再新增 9 项禁用额度、轮间状态、锁定后熟练池及未知风险测试；第五轮新增 10 项组合前瞻、独立穷举对照、混合位置质量及阵容唯一性测试；第六轮新增 14 项冲突归并、全池分析、位置约束及本方唯一替补分配测试，见 §3.17。复盘台死亡地图与胜负差异新增 35 项（单局事实提取、区域判定与汇总、秩和比较、存档读写），一键放宽筛选新增 5 项判定测试，见 §3.18。单局完整数据新增 25 项（物品分类、完整报告各分区、摘要数字与存档），见 §3.19。上分日志与自动存档新增 158 项（段位换算与读数比较、统计、建表、记录流程、自动存档），见 §3.20。个人基线与教练资料包新增 56 项，见 §3.21。AI 教练新增 219 项（密钥保管、请求调度、两类接口的请求、提示词、回答渲染、对话管理），其中两类接口的请求测试会在本机临时起一个 HTTP 服务，Claude 那组有两项要等 SDK 自动重试，各多花一两秒，见 §3.22。教练资料的逐分钟数据和随之修掉的几处问题新增 29 项，见 §3.23。符文、召唤师技能与出装分析和这一轮核对修掉的问题新增 209 项（说明文字整理、客户端说明书、同段位统计的整理与读取、阵亡判定、单局报告、资料文字、提示词），见 §3.24。选人助手扩展到单双排位和灵活排位、并改进五排 / Clash 的这一轮新增 114 项，见 §3.17。2026-12-09 的全面检查与修复新增 245 项（其中选人助手的成就点数 16 项），见 §3.26。Zed99 实战新增 36 项，选人导入新增 21 项，局内出装新增 11 项，见 §3.28。2026-12-24 这一轮净增 556 项（Zed99 不限中路、赛后小结与胜点通知、对位构筑改用上个版本、选人记录与本人其他号、AI 教练复制、复活计时器、客户端口令、玩家页轮询），见 §3.29 和各节的 2026-12-24 小节。发布脚本另有 14 项 Node 原生测试（`node --test scripts/release/publish-test.mjs`），不在 Vitest 的计数里，见 §1.2。
 
 ### 6.2 历史无依赖时的临时验证（不能替代实际工具）
 
@@ -2163,6 +2222,10 @@ Google/Data Dragon 等外部站点能否访问取决于当前网络。自 2026-0
 - 2026-12-12 §3.28 的 22 个 TS、6 个 Vue 文件解析无误，6 个模板编译通过。const 621、let 30、function 70、import 246。主进程与界面的未使用声明、参数检查通过。两份 `opgg.yaml` 按复数规则归并后各 287 组键，插值变量一致。
 
 ### 6.4 真机验收清单
+
+- 选人助手（§3.17）分别在有战绩和刚开始记录的账号中，核对本人分路、队列、勾选号范围及个人学习明细。观察手动指定对手、两次换人、最后一秒锁定和开局补号后的显示。下一局检查成绩单是否只多一条、锁前猜测是否保持原样。关闭学习应立即恢复原排序，重启后仍保持关闭。
+- 上版方案与自动配置（§3.1.2、§3.26、§3.28）检查跨版热门项、资料迟到、无闪现、页满、切换对位和手动应用。核对实际激活的页面、D/F 和客户端最终读回。保留本人自建页。
+- 赛后（§3.7、§3.20）分别核对正常结算、定位赛、重开、战绩迟到、回大厅补弹和下一局很快开打。对照同区本人局号，确认胜点只认领一次、已关闭的旧小结不会回来。
 
 - Zed99（§3.28，真实选人待验收）在中路亮劫后检查卡片，先等敌方锁定，再核对推测、手选、完整符文及买卖顺序。临时改看其他已锁定对手后，原对位面板和 Bz 应保持原目标。换掉劫或退出队列应隐藏。在可控选人中分别测试仅符文、仅技能、两者同开、无闪现与上一版。核对客户端启用页、九个槽和技能键位。验证页满取消、手改后刷数据、换对手及关闭开关时未误覆盖。
 - Zed99 局内验收（§3.28）在选人指定一场后，进入加载、正式对局、重连，核对英雄数据窗口、「对局」页和已启用的叠加窗口。检查出门装、第一批散件、换装时间及结算栏。切换场次、恢复跟随、换线改看其他英雄，确认三个入口一致，Bz 不变。再测从局中启动、无对位样本、不同分路、观战、切号和对局结束，确认不串局。
@@ -2183,6 +2246,8 @@ Google/Data Dragon 等外部站点能否访问取决于当前网络。自 2026-0
 
 ## 7. 已知问题与待办
 
+- 2026-12-26 个人学习已有离线回放与窗口检查，仍需真实赛季连续观察。历史只说明实际打过的组合，无法直接评价未选或未禁的其他选择。资料不足时长期保留原排序是预期行为。所有局号均空、阶段和动作也没有可辨变化的连续两次选人，客户端可能无法提供足够线索区分。跨版本强度、真实客户端写入与胜点事件顺序仍须实战核对。
+
 - **已决定，不是待办**：上游自带的还原匿名队友、游戏内发送、CD 计时窗发送，用户 2026-12-24 明确决定三项都保持原样——不改、不关、不加开关，后续任务不要再把它们列为待决事项或再问一遍；别的改动碰到同一批文件时保持它们的行为不变（§3.26、§5）。
 - **2026-12-09 第二轮审查的进展**。对局页重载、近期 404、空样本和名单变动，复盘台中断、档案覆盖、摘要刷新、个人基线和上分日志的已知问题已按 §3.27 处理。下面仍待单独验证或修改。
   - 性能方面，本轮合用了同页请求，已知可复盘的单局也可以并行读取。2026-12-24 的真实日志里，进游戏后对面五人的基础资料中位 2.5 秒读完（§3.29），没有上调对局分析并发。OP.GG 窗口换英雄的重复请求、玩家页隐藏时的轮询已于 2026-12-24 处理（§3.29）。
@@ -2193,9 +2258,9 @@ Google/Data Dragon 等外部站点能否访问取决于当前网络。自 2026-0
   - Zed99 不限中路（§3.28）：非中路劫的选人卡片、按这一路推测对手、导入、交回通用配置、手动选择后的重新接手和局内卡片，都没有在真实客户端里走过。
   - 赛后小结与胜点通知（§3.7、§3.20）：胜点一行多久从「结算中」变成数字、补弹是否按预期出现、通知各字段的含义，要靠真实排位后的画面和日志确认。
   - 对位构筑（§3.1.2）：选人时写进客户端的对位构筑现在大多来自上个版本，新版本刚改过的英雄或装备可能不合适（界面写明版本，开关可关）；真实客户端里的写入没有实机看过。
-  - 选人记录与「这几个号都是我」（§3.17，2026-12-24）：没有实机验证。最需要看的三点——排一局单双之后应用日志里有没有 `Draft advisor:` 那一行、面板底部成绩单有没有多出一条并在赛后补上对位和胜负、英雄数据窗口选人时有没有出现「禁选建议」；另外勾选一个其他号之后标题下是否写出「含另外 N 个号的 M 局」，在独立对局窗口里改位置后主窗口和「禁选建议」是否跟着变。成绩单只计数，不调参；样本门槛（20 次选人 / 每边 30 局）是按「低于它差二十个点都可能是运气」定的，不是校准出来的。
+  - 选人记录与「这几个号都是我」（§3.17，2026-12-24）：没有实机验证。最需要看的三点——排一局单双之后应用日志里有没有 `Draft advisor:` 那一行、面板底部成绩单有没有多出一条并在赛后补上对位和胜负、英雄数据窗口选人时有没有出现「禁选建议」；另外勾选一个其他号之后标题下是否写出「含另外 N 个号的 M 局」，在独立对局窗口里改位置后主窗口和「禁选建议」是否跟着变。成绩单只计数。个人学习独立检验，详见 §3.17。成绩单原有的样本门槛（20 次选人 / 每边 30 局）是按「低于它差二十个点都可能是运气」定的，不是校准出来的。
 - OP.GG 自动配置（§3.26）：大乱斗换英雄、选人中途才打开窗口两个场景已有集成测试，后者的问题已修（2026-12-24，§3.29）；真实客户端里的写入次数仍没有实机数过。
-- 选人助手的单双排位 / 灵活排位（§3.17）：真实选人没有实机走过，是这一版最需要验收的一点——面板出不出现、禁用建议和选人建议是否跟着界面变、推测的对位准不准。建议的好坏没有用实战结果校准；英雄的上手难度没有考虑；统计只有 OP.GG 一个来源。
+- 选人助手的单双排位 / 灵活排位（§3.17）：真实选人没有实机走过，是这一版最需要验收的一点——面板出不出现、禁用建议和选人建议是否跟着界面变、推测的对位准不准。个人学习已能按历史实际赛果微调，尚无前瞻实战胜率验证；英雄的上手难度没有考虑；统计只有 OP.GG 一个来源。
 - 「对局时保持桌面干净」（§3.25）：2026-12-24 的真实日志里 25 局的隐藏与恢复次数相等、小助手每局正常启动和退出（§3.29）；画面效果和黑色背景开关仍以用户眼见为准。
 - Mini 窗黑屏 v4：2026-12-24 的真实日志里 34 次弹出的绘制检查全部正常，其中 30 次正是「隐藏期间被最小化」的路径（§3.29）。
 - 评分：历史 7 局对照不足以证明极高准确性，仍需更广样本、英雄/位置分层和人工复盘。位置基线、英雄基线尚非历史数据学习；新复盘台提供时间线事实，但本次未把这些信号并入评分公式。
@@ -2282,6 +2347,9 @@ Google/Data Dragon 等外部站点能否访问取决于当前网络。自 2026-0
 ---
 
 ## 10. 关键常量速查（可调区）
+
+- 个人学习（§3.17，`flex-draft-advisor/learning.ts`）使用 30 天半衰期、近 45 天最多 48 次检验、整体 8 次和局部同方向 4 次的下限，近期权重按 0.8 递减。选人分值、禁用本路贡献、把握的调整上限分别为 0.012、12%、8 个百分点。近 90 天最多 300 局的范围由 `learning-history.ts` 等入口限制。
+- 赛后小结（§3.7）单次 LCU 和 SGP 请求上限各 8 秒，进程内记住最近 20 局的展示状态。
 
 | 常量                                                                                                   | 位置                                 | 当前值                                                                                                    | 含义             |
 | ------------------------------------------------------------------------------------------------------ | ------------------------------------ | --------------------------------------------------------------------------------------------------------- | ---------------- |

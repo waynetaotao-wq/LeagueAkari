@@ -327,7 +327,9 @@ export abstract class BaseAkariWindow<
       ...rest
     })
 
+    const native = this._window
     this._window.once('ready-to-show', () => {
+      if (this._window !== native) return
       this._logger.info(`BrowserWindow ready-to-show (${this._namespace})`)
 
       if (this._forceReadyTimerId) {
@@ -391,6 +393,7 @@ export abstract class BaseAkariWindow<
     })
 
     this._window.webContents.on('did-finish-load', () => {
+      if (this._window !== native) return
       this._window?.webContents.setZoomFactor(1.0)
 
       this._logger.info(`WebContents did-finish-load (${this._namespace})`)
@@ -514,8 +517,19 @@ export abstract class BaseAkariWindow<
 
     this._window.on('closed', () => {
       this._logger.info(`BrowserWindow closed (${this._namespace})`)
-      runInAction(() => (this.state.ready = false))
+      if (this._window !== native) return
+      if (this._forceReadyTimerId) {
+        clearTimeout(this._forceReadyTimerId)
+        this._forceReadyTimerId = null
+      }
+      // Changing ready can synchronously call hide() from a visibility reaction. Detach the
+      // destroyed native handle first so neither that reaction nor a late event can reuse it.
       this._window = null
+      runInAction(() => {
+        this.state.ready = false
+        this.state.show = false
+        this.state.focus = 'blurred'
+      })
     })
 
     const saveBounds = () => {

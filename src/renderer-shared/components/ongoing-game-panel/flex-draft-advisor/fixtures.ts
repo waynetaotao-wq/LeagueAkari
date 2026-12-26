@@ -445,14 +445,17 @@ export function createOwnAccountsFixture(now = Date.now()): DraftOwnAccount[] {
  */
 export function createRecordsFixture(count: number, now = Date.now()): DraftAdviceRecordDto[] {
   return Array.from({ length: count }, (_, index): DraftAdviceRecordDto => {
-    const actual = [4, 103, 84, 112][index % 4]
+    const actual = [4, 115, 84, 112][index % 4]
     const guess = index % 5 === 4 ? 517 : actual
     const pick = index % 3 === 2 ? 61 : [238, 103][index % 2]
     const finished = index > 0
+    const createdAt = now - index * 5 * 3_600_000
+    const enemyChampionIds = [54, 517, actual, 202, 111]
     const result = index % 7 === 6 ? 'remake' : index % 5 < 3 ? 'win' : 'loss'
     return {
       id: index + 1,
-      createdAt: now - index * 5 * 3_600_000,
+      createdAt,
+      completedAt: finished ? createdAt + 1_800_000 : undefined,
       queueId: index % 6 === 5 ? 440 : 420,
       gameId: 9000 + index,
       status: finished ? 'done' : 'pending',
@@ -462,11 +465,14 @@ export function createRecordsFixture(count: number, now = Date.now()): DraftAdvi
         role: 'middle',
         ban: {
           final: [4, 84, 55].map((championId) => ({ championId, reason: 'lane', score: 1 })),
-          own: [index % 2 ? 84 : 126],
+          own: [index % 2 ? 55 : 126],
           ownSeen: [[4, 84, 55].map((championId) => ({ championId, reason: 'lane', score: 1 }))],
           done: true
         },
         pick: {
+          atLock: { championId: pick, role: 'middle' },
+          turnAt: createdAt + 60000,
+          lockedAt: createdAt + 75000,
           atTurn: [238, 103, 517].map((championId) => ({ championId, kind: 'own', score: 0.02 })),
           own: pick
         },
@@ -476,8 +482,8 @@ export function createRecordsFixture(count: number, now = Date.now()): DraftAdvi
             index % 4 === 3 ? null : { championId: guess, source: 'locked', probability: 0.9 },
           final: { championId: index % 9 === 8 ? 517 : actual, source: 'locked', probability: 0.95 }
         },
-        enemyPicks: [54, 64, actual, 202, 111],
-        allBans: [126, 64, 53, 39, 117, 81, 111, 517, 54, index % 2 ? 84 : 1]
+        enemyPicks: enemyChampionIds,
+        allBans: [126, 64, 53, 39, 117, 81, 89, 91, 22, index % 2 ? 55 : 1]
       })!,
       outcome: finished
         ? {
@@ -485,7 +491,7 @@ export function createRecordsFixture(count: number, now = Date.now()): DraftAdvi
             ownChampionId: pick,
             playedRole: 'middle',
             laneOpponentChampionId: actual,
-            enemyChampionIds: [54, 64, actual, 202, 111]
+            enemyChampionIds
           }
         : null
     }

@@ -2,6 +2,7 @@ import { MATCHUP_LOADOUT_SECTIONS, type MatchupPopulation } from '@shared/types/
 import type { LaneName } from '@shared/utils/lane-assignment'
 import { shallowRef } from 'vue'
 
+import { type PositionSpellRules, spellsFitPositions } from './utils/position-spells'
 import { restoreRecipe } from './utils/recipe-restore'
 
 /**
@@ -137,6 +138,7 @@ export function requestMatchupRefresh() {
 
 /** 与主进程判断「六项齐全」用同一张表（主进程改看别的人群时只用齐全的那一档）。 */
 const MATCHUP_LOADOUT_REQUIRED_SECTIONS = MATCHUP_LOADOUT_SECTIONS
+const ITEM_SECTIONS = ['starter_items', 'boots', 'core_items', 'last_items'] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -211,20 +213,26 @@ export function hasCompleteMatchupLoadout(patch: Record<string, unknown> | null)
       isPositiveIdArray(row.secondary_rune_ids, 2) &&
       isPositiveIdArray(row.stat_mod_ids, 3)
   )
-  const itemSectionsValid = ['starter_items', 'boots', 'core_items', 'last_items'].every(
-    (section) =>
-      hasValidRows(patch, section, (row) => hasValidPickStats(row) && isPositiveIdArray(row.ids))
+  const itemSectionsValid = ITEM_SECTIONS.every((section) =>
+    hasValidRows(patch, section, (row) => hasValidPickStats(row) && isPositiveIdArray(row.ids))
   )
 
   return spellsValid && runesValid && itemSectionsValid
 }
 
-/** 客户端当前版本的资料里，这里只看某个编号在不在（窗口的 league-client store 已经同步了它）。 */
+/** 复用窗口的 league-client store 已同步的四类资料，不额外查询客户端。 */
 export interface LoadoutCatalogue {
   items: Record<number, unknown>
   perks: Record<number, unknown>
   perkstyles: { styles: Record<number, unknown> }
   summonerSpells: Record<number, unknown>
+}
+
+export interface MatchupClientRules {
+  seat?: LaneName | ''
+  summonerLevel?: number
+  map?: PositionSpellRules
+  runesDisabled?: boolean
 }
 
 /**
@@ -256,17 +264,24 @@ export function findUnknownLoadoutIds(
       }
     }
   }
-  const isKnownPerk = (id: number) => id in catalogue.perks || treePerks.has(id)
-  const isKnownItem = (id: number) => restoreRecipe(id) in catalogue.items
+  const known = (table: Record<number, unknown>, id: number) => {
+    const row = table[id]
+    return isRecord(row) && (row.id === undefined || row.id === id)
+  }
+  const isKnownPerk = (id: number) => known(catalogue.perks, id) || treePerks.has(id)
+  const isKnownItem = (id: number) => known(catalogue.items, restoreRecipe(id))
 
-  for (const row of rows('summoner_spells')) check(row.ids, (id) => id in catalogue.summonerSpells)
+  for (const row of rows('summoner_spells'))
+    check(row.ids, (id) => known(catalogue.summonerSpells, id))
   for (const row of rows('runes')) {
-    check([row.primary_page_id, row.secondary_page_id], (id) => id in catalogue.perkstyles.styles)
+    check([row.primary_page_id, row.secondary_page_id], (id) =>
+      known(catalogue.perkstyles.styles, id)
+    )
     check(row.primary_rune_ids, isKnownPerk)
     check(row.secondary_rune_ids, isKnownPerk)
     check(row.stat_mod_ids, isKnownPerk)
   }
-  for (const section of ['starter_items', 'boots', 'core_items', 'last_items']) {
+  for (const section of ITEM_SECTIONS) {
     for (const row of rows(section)) check(row.ids, isKnownItem)
   }
   return [...unknown]
@@ -276,16 +291,82 @@ export function findUnknownLoadoutIds(
  * 上个补丁的构筑对客户端当前资料的核对结论：
  *   - `pending` 资料还没到齐（主进程连上客户端后分四份取：装备、符文、符文系、召唤师技能），
  *     现在什么都说不准——既不能交给自动配置，也不能说「客户端查不到」；
- *   - `known` 每个编号都查得到，可以交给自动配置；
- *   - `unknown` 资料到齐了，确实有查不到的编号。
+ *   - `known` 每个编号都查得到，且未发现明确的使用限制（不代表强度不变）；
+ *   - `unknown` 资料到齐了，确实有查不到的编号；
+ *   - 其余三种是编号仍在，但无法按原方案配置。
  */
-export type LoadoutIdCheck = 'pending' | 'known' | 'unknown'
+export type LoadoutIdCheck =
+  'pending' | 'known' | 'unknown' | 'runeUnavailable' | 'spellUnavailable' | 'itemUnavailable'
 
 const hasEntries = (record: unknown) => isRecord(record) && Object.keys(record).length > 0
 
+// 与 writeItemSets 一样按配方核对。active=false 仅代表没有主动效果，不能据此判断是否可买。
+function itemOptionUnavailable(row: unknown, catalogue: LoadoutCatalogue) {
+  return (
+    isRecord(row) &&
+    isPositiveIdArray(row.ids) &&
+    row.ids.some((id) => {
+      const item = catalogue.items[restoreRecipe(id)]
+      return !isRecord(item) || item.inStore === false || item.displayInItemSets === false
+    })
+  )
+}
+
+/** 只按客户端明确给出的槽位判定；旧资料可能只有编号，或只附了部分碎片行。 */
+function runeSlots(style: unknown, type: string): number[][] {
+  if (!isRecord(style) || !Array.isArray(style.slots)) return []
+  return style.slots
+    .filter((slot) => isRecord(slot) && slot.type === type)
+    .map((slot) => (isPositiveIdArray(slot.perks) ? slot.perks : []))
+}
+
+function canUseRunePage(row: Record<string, unknown>, styles: Record<number, unknown>) {
+  const {
+    primary_page_id: main,
+    secondary_page_id: sub,
+    primary_rune_ids: primary,
+    secondary_rune_ids: secondary,
+    stat_mod_ids: shards
+  } = row
+  if (
+    typeof main !== 'number' ||
+    typeof sub !== 'number' ||
+    main === sub ||
+    !isPositiveIdArray(primary, 4) ||
+    (row.is_group_total === true && row.id !== primary[0]) ||
+    !isPositiveIdArray(secondary, 2) ||
+    !isPositiveIdArray(shards, 3) ||
+    new Set([...primary, ...secondary]).size !== 6
+  )
+    return false
+  const style = styles[main]
+  if (
+    isRecord(style) &&
+    Array.isArray(style.allowedSubStyles) &&
+    !style.allowedSubStyles.includes(sub)
+  )
+    return false
+  const [keystone] = runeSlots(style, 'kKeyStone')
+  const mainRows = runeSlots(style, 'kMixedRegularSplashable')
+  const subRows = runeSlots(styles[sub], 'kMixedRegularSplashable')
+  const statRows = runeSlots(style, 'kStatMod')
+  if (keystone && !keystone.includes(primary[0])) return false
+  if (mainRows.length === 3 && !mainRows.every((slot, index) => slot.includes(primary[index + 1])))
+    return false
+  // 副系两颗的返回顺序可以相反，但必须来自两个不同的普通行。
+  if (subRows.length === 3) {
+    const [a, b] = secondary.map((id) => subRows.findIndex((slot) => slot.includes(id)))
+    if (a < 0 || b < 0 || a === b) return false
+  }
+  // 属性碎片按槽位校验，两个槽都可选同一种属性。
+  return statRows.length !== 3 || statRows.every((slot, index) => slot.includes(shards[index]))
+}
+
 export function checkLoadoutIds(
   patch: Record<string, unknown>,
-  catalogue: LoadoutCatalogue
+  catalogue: LoadoutCatalogue,
+  lane?: string,
+  rules: MatchupClientRules = {}
 ): LoadoutIdCheck {
   const arrived =
     hasEntries(catalogue.items) &&
@@ -293,7 +374,74 @@ export function checkLoadoutIds(
     hasEntries(catalogue.perkstyles.styles) &&
     hasEntries(catalogue.summonerSpells)
   if (!arrived) return 'pending'
-  return findUnknownLoadoutIds(patch, catalogue).length > 0 ? 'unknown' : 'known'
+  if (findUnknownLoadoutIds(patch, catalogue).length > 0) return 'unknown'
+
+  // 自动配置只应用第一套符文和召唤师技能。低频的备选组合不改变首选配置的适用性。
+  const runes = Array.isArray(patch.runes) ? patch.runes[0] : null
+  if (
+    rules.runesDisabled ||
+    (isRecord(runes) && !canUseRunePage(runes, catalogue.perkstyles.styles))
+  )
+    return 'runeUnavailable'
+  const spells = Array.isArray(patch.summoner_spells) ? patch.summoner_spells[0]?.ids : null
+  if (isPositiveIdArray(spells, 2)) {
+    const position = opggPositionToMatchupLane(lane)
+    const positions = position ? [position] : []
+    if (rules.seat && rules.seat !== position) positions.push(rules.seat)
+    if (!spellsFitPositions(spells, positions, rules.map)) return 'spellUnavailable'
+    for (const id of spells) {
+      const spell = catalogue.summonerSpells[id]
+      if (!isRecord(spell)) return 'unknown'
+      if (Array.isArray(spell.gameModes) && !spell.gameModes.includes('CLASSIC'))
+        return 'spellUnavailable'
+      if (
+        rules.summonerLevel &&
+        rules.summonerLevel > 0 &&
+        typeof spell.summonerLevel === 'number' &&
+        spell.summonerLevel > rules.summonerLevel
+      )
+        return 'spellUnavailable'
+    }
+  }
+  for (const section of ITEM_SECTIONS) {
+    const rows = patch[section]
+    if (!Array.isArray(rows)) continue
+    const limit = section === 'starter_items' ? 3 : section === 'core_items' ? 4 : rows.length
+    if (rows.slice(0, limit).some((row) => itemOptionUnavailable(row, catalogue)))
+      return 'itemUnavailable'
+  }
+  return 'known'
+}
+
+/** 始终从本次发布的完整快照复核，目录恢复时还原备选。不修改 OP.GG 的原始数组或统计。 */
+let previousSource: Record<string, unknown> | null = null
+
+function preparePreviousOverlay(
+  source: Record<string, unknown>,
+  catalogue: LoadoutCatalogue | undefined,
+  lane: string,
+  rules?: MatchupClientRules
+): { check: LoadoutIdCheck; patch: Record<string, unknown> } {
+  if (!catalogue) return { check: 'pending', patch: { ...source, __matchupIdsUnverified: true } }
+  const candidate = { ...source }
+  const omitted: string[] = []
+  if (getMatchupLoadoutIdentity(source)?.source === 'OP.GG' && hasEntries(catalogue.items)) {
+    for (const section of ITEM_SECTIONS) {
+      const rows = source[section]
+      if (!Array.isArray(rows) || rows.length < 2) continue
+      candidate[section] = rows.filter((row, index) => {
+        // 不抽掉组合中的单件，不把第二名升到第一名。首选不适用时整套仍只展示。
+        if (!index || !itemOptionUnavailable(row, catalogue)) return true
+        omitted.push(`${section}:${index}`)
+        return false
+      })
+    }
+  }
+  const check = checkLoadoutIds(candidate, catalogue, lane, rules)
+  if (check !== 'known') return { check, patch: { ...source, __matchupIdsUnverified: true } }
+  delete candidate.__matchupIdsUnverified
+  if (omitted.length) candidate.__matchupOmittedItems = omitted.join('|')
+  return { check, patch: candidate }
 }
 
 export function setMatchupOverlay(
@@ -302,7 +450,8 @@ export function setMatchupOverlay(
   identity: MatchupOverlayIdentity | null = null,
   meta: MatchupOverlayMeta | null = null,
   loadoutSource: MatchupLoadoutSource = 'OP.GG',
-  population: MatchupPopulation | null = null
+  population: MatchupPopulation | null = null,
+  client?: { catalogue: LoadoutCatalogue; rules: MatchupClientRules }
 ) {
   const nextPatch =
     patch && Object.keys(patch).length > 0
@@ -325,8 +474,15 @@ export function setMatchupOverlay(
   matchupOverlayIdentity.value = nextPatch && identity ? { ...identity } : null
   matchupOverlayMeta.value = nextPatch && identity && meta ? { ...meta } : null
   matchupOverlayPopulation.value = nextPatch && identity && population ? { ...population } : null
-  matchupOverlay.value = nextPatch
+  previousSource =
+    population && identity && population.version !== identity.version ? nextPatch : null
+  const checked =
+    previousSource && identity
+      ? preparePreviousOverlay(previousSource, client?.catalogue, identity.lane, client?.rules)
+      : null
+  matchupOverlay.value = checked?.patch ?? nextPatch
   matchupOverlayLabel.value = nextPatch ? label : ''
+  return checked?.check ?? null
 }
 
 /** 同一候选的倾向变化无需重取构筑；同步更新写入资格，保留正在阅读的数据。 */
@@ -341,19 +497,26 @@ export function setMatchupOverlayPreviewOnly(previewOnly: boolean) {
  * 只有取自别的补丁的构筑才需要核对，其余返回 null。写入资格（`__matchupIdsUnverified`）随结论
  * 更新；结论没变时不动 overlay，免得同一套构筑被当成新的再写一遍。
  */
-export function recheckMatchupOverlayIds(catalogue: LoadoutCatalogue): LoadoutIdCheck | null {
+export function recheckMatchupOverlayIds(
+  catalogue: LoadoutCatalogue,
+  rules?: MatchupClientRules
+): LoadoutIdCheck | null {
   const patch = matchupOverlay.value
   const identity = matchupOverlayIdentity.value
   const population = matchupOverlayPopulation.value
   if (!patch || !identity || !population || population.version === identity.version) return null
 
-  const check = checkLoadoutIds(patch, catalogue)
-  const unverified = check !== 'known'
-  if ((patch.__matchupIdsUnverified === true) !== unverified) {
-    const next: Record<string, unknown> = { ...patch }
-    if (unverified) next.__matchupIdsUnverified = true
-    else delete next.__matchupIdsUnverified
-    matchupOverlay.value = next
+  const { check, patch: next } = preparePreviousOverlay(
+    previousSource ?? patch,
+    catalogue,
+    identity.lane,
+    rules
+  )
+  if (
+    (patch.__matchupIdsUnverified === true) !== (check !== 'known') ||
+    patch.__matchupOmittedItems !== next.__matchupOmittedItems
+  ) {
+    matchupOverlay.value = { ...next, __matchupPreviewOnly: patch.__matchupPreviewOnly }
   }
   return check
 }

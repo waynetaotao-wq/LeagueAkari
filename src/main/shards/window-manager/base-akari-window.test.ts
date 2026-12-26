@@ -335,6 +335,32 @@ async function launchPersistentWindow(
 }
 
 describe('BaseAkariWindow event log', () => {
+  it('detaches the closed window before notifying consumers and cancels overdue ready events', async () => {
+    vi.useFakeTimers()
+    try {
+      const { window, nativeWindow } = await launchPersistentWindow(new Map(), {})
+      window.show()
+      let ready = false
+      Object.defineProperty(window.state, 'ready', {
+        get: () => ready,
+        set: (next: boolean) => {
+          ready = next
+          if (!next) window.hide()
+        }
+      })
+      nativeWindow.webContents.emit('did-finish-load')
+      nativeWindow.isVisible = () => {
+        throw Error('Object has been destroyed')
+      }
+      nativeWindow.destroy()
+      vi.advanceTimersByTime(6000)
+      expect(window.window).toBeNull()
+      expect(window.state).toMatchObject({ ready: false, show: false, focus: 'blurred' })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('records when a window is minimized and when it is restored', async () => {
     const { context, nativeWindow } = await launchPersistentWindow(new Map(), {})
 

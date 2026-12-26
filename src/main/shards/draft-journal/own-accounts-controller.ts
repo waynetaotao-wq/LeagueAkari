@@ -14,6 +14,9 @@ import {
   type DraftJournalMainContext,
   type DraftJournalOwner,
   currentDraftJournalOwner,
+  currentDraftSession,
+  isDraftAccountId,
+  linkedDraftOwners,
   withTimeLimit
 } from './context'
 import type { DraftJournalEntityLoader } from './journal-entity-loader'
@@ -34,6 +37,8 @@ export class DraftOwnAccountsController {
   private _masteryRun: Promise<void> = Promise.resolve()
   private _masteryRunning = false
   private _masteryAgain = false
+  private _login = 0
+  private _masteryRequest?: AbortController
   private readonly _masteryReadAt = new Map<string, number>()
   private readonly _lifetime = new AbortController()
 
@@ -44,12 +49,12 @@ export class DraftOwnAccountsController {
   ) {}
 
   watch() {
-    const { mobxUtils, leagueClient, state } = this._context
+    const { mobxUtils, leagueClient } = this._context
     mobxUtils.reaction(
       () => {
         const owner = currentDraftJournalOwner(this._context)
         const me = leagueClient.data.summoner.me
-        if (!owner || !leagueClient.state.isConnected) return null
+        if (!owner) return null
         return {
           ...owner,
           displayName:
@@ -58,15 +63,25 @@ export class DraftOwnAccountsController {
               : me?.gameName || me?.displayName || ''
         }
       },
-      (identity) => void this._enqueue(() => this._remember(identity)),
+      (identity, previous) => {
+        if (
+          identity?.puuid !== previous?.puuid ||
+          identity?.sgpServerId !== previous?.sgpServerId
+        ) {
+          // Revoke the previous login's permission before any asynchronous database read.
+          this._login++
+          this._masteryRequest?.abort()
+          this._publish(null, [])
+        }
+        void this._enqueue(() => this._remember(identity))
+      },
       { fireImmediately: true, equals: compareStructural }
     )
     // Mastery of the ticked accounts is needed while a supported champion select is open.
     mobxUtils.reaction(
       () => [
         this._inSupportedSelect(),
-        state.accounts
-          .filter((account) => account.linked)
+        linkedDraftOwners(this._context)
           .map((account) => account.puuid)
           .join(',')
       ],
@@ -77,6 +92,7 @@ export class DraftOwnAccountsController {
 
   dispose() {
     this._lifetime.abort()
+    this._masteryRequest?.abort()
   }
 
   /** Resolves once every write queued so far has been made. */
@@ -106,6 +122,7 @@ export class DraftOwnAccountsController {
     const { gameflow } = this._context.leagueClient.data
     return (
       gameflow.phase === 'ChampSelect' &&
+      currentDraftSession(this._context) !== null &&
       DRAFT_JOURNAL_QUEUES.some((queueId) => queueId === gameflow.session?.gameData?.queue?.id)
     )
   }
@@ -138,7 +155,13 @@ export class DraftOwnAccountsController {
     if (owner && (live?.puuid !== owner.puuid || live.sgpServerId !== owner.sgpServerId)) return
     const me = owner ? rows.find((row) => row.puuid === owner.puuid) : undefined
     const accounts: DraftOwnAccount[] = rows
-      .filter((row) => owner && row.puuid !== owner.puuid && row.sgpServerId === owner.sgpServerId)
+      .filter(
+        (row) =>
+          owner &&
+          isDraftAccountId(row.puuid) &&
+          row.puuid !== owner.puuid &&
+          row.sgpServerId === owner.sgpServerId
+      )
       .map((row) => ({
         puuid: row.puuid,
         displayName: row.displayName,
@@ -164,10 +187,32 @@ export class DraftOwnAccountsController {
 
   /** The user ticks or unticks one of the listed accounts. */
   setLinked(puuid: string, linked: boolean) {
+    const login = this._login
+    const requestedBy = currentDraftJournalOwner(this._context)
     return this._enqueue(async () => {
       const owner = currentDraftJournalOwner(this._context)
-      if (!this._context.state.available || !owner || !puuid || puuid === owner.puuid) return false
+      if (
+        !this._context.state.available ||
+        !owner ||
+        !isDraftAccountId(puuid) ||
+        puuid === owner.puuid
+      )
+        return false
+      if (
+        login !== this._login ||
+        !requestedBy ||
+        requestedBy.puuid !== owner.puuid ||
+        requestedBy.sgpServerId !== owner.sgpServerId
+      )
+        return false
       const rows = await this._entities.listAccounts(owner.sgpServerId)
+      const live = currentDraftJournalOwner(this._context)
+      if (
+        login !== this._login ||
+        live?.puuid !== owner.puuid ||
+        live.sgpServerId !== owner.sgpServerId
+      )
+        return false
       const me = rows.find((row) => row.puuid === owner.puuid)
       // Only an account that has itself been logged in here, on this server, can be ticked.
       const other = rows.find((row) => row.puuid === puuid)
@@ -186,6 +231,7 @@ export class DraftOwnAccountsController {
         await this._entities.saveAccount(other)
       } else {
         me.personId = other.personId ?? (await this._entities.nextPersonId())
+        if (login !== this._login) return false
         other.personId = me.personId
         await this._entities.saveAccount(me)
         await this._entities.saveAccount(other)
@@ -217,27 +263,45 @@ export class DraftOwnAccountsController {
    */
   private async _loadLinkedMastery() {
     const { state, logger } = this._context
-    for (const { puuid } of state.accounts.filter((account) => account.linked)) {
+    const login = this._login
+    const identity = currentDraftJournalOwner(this._context)
+    const permitted = (id: string) => {
+      const live = currentDraftJournalOwner(this._context)
+      return (
+        login === this._login &&
+        this._inSupportedSelect() &&
+        identity &&
+        live?.puuid === identity.puuid &&
+        live.sgpServerId === identity.sgpServerId &&
+        linkedDraftOwners(this._context).some((account) => account.puuid === id)
+      )
+    }
+    for (const { puuid } of linkedDraftOwners(this._context)) {
       if (this._lifetime.signal.aborted || !this._inSupportedSelect()) return
+      if (!permitted(puuid)) continue
       const now = this._context.now()
       const readAt = this._masteryReadAt.get(puuid)
       if (readAt !== undefined && now - readAt < DRAFT_LINKED_MASTERY_TTL_MS) continue
       let mastery: Record<number, DraftLinkedMastery>
+      const request = new AbortController()
+      this._masteryRequest = request
       try {
         mastery = await withTimeLimit(
           DRAFT_LINKED_MASTERY_TIMEOUT_MS,
           (signal) => this._client.loadMastery(puuid, signal),
-          this._lifetime.signal
+          request.signal
         )
       } catch (error) {
-        if (!this._lifetime.signal.aborted)
+        if (!request.signal.aborted)
           logger.warn(
             `Champion mastery of a linked account was not read: ${describeDraftRequestFailure(error)}`
           )
         continue
+      } finally {
+        this._masteryRequest = undefined
       }
       // Unticked while the answer was on its way.
-      if (!state.accounts.some((account) => account.linked && account.puuid === puuid)) continue
+      if (this._lifetime.signal.aborted || !permitted(puuid)) continue
       this._masteryReadAt.set(puuid, now)
       state.setLinkedMastery({ ...state.linkedMastery, [puuid]: mastery })
     }

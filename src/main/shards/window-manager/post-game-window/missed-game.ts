@@ -10,19 +10,39 @@ export const POST_GAME_MISSED_GAME_MAX_AGE_MS = 15 * 60_000
 export const POST_GAME_MISSED_GAME_POLL_MS = 10_000
 
 const PLAYING_PHASES: ReadonlySet<string> = new Set(['GameStart', 'InProgress', 'Reconnect'])
-const END_PHASES: ReadonlySet<string> = new Set(['PreEndOfGame', 'EndOfGame'])
+export const POST_GAME_END_PHASES: ReadonlySet<string> = new Set(['PreEndOfGame', 'EndOfGame'])
 /** 对局已经打完、客户端在等结算数据：结算阶段还可能来。 */
 const WAITING_PHASES: ReadonlySet<string> = new Set(['WaitingForStats'])
 /** 客户端连着、不在对局里也不在选人：只有这时才补弹。 */
 export const POST_GAME_IDLE_PHASES: ReadonlySet<string> = new Set(['Lobby', 'None', 'Matchmaking'])
 
+/** Phase and session are independent streams. A newer select or spectator session can
+ * already be present while the old gameflow-phase event still says EndOfGame. */
+export function postGamePhase(phase: string | null, sessionPhase?: string) {
+  if (!phase) return null
+  if (sessionPhase === 'WatchInProgress' || phase === 'WatchInProgress') return 'WatchInProgress'
+  if (phase === 'ChampSelect' || sessionPhase === 'ChampSelect') return 'ChampSelect'
+  if (POST_GAME_END_PHASES.has(phase) && sessionPhase && PLAYING_PHASES.has(sessionPhase))
+    return sessionPhase
+  return phase
+}
+
 const gameIdOf = (value: unknown) =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null
 
 /** The game id the gameflow session carries, whatever kind of game it is. */
-function readSessionGameId(session: unknown) {
+export function readSessionGameId(session: unknown) {
   const data = (session as { gameData?: { gameId?: unknown } } | null)?.gameData
   return data && typeof data === 'object' ? gameIdOf(data.gameId) : null
+}
+
+/** 没填阵容时先跟踪；明确给出非本人阵容的会话不能触发结算弹窗。 */
+export function postGameRoster(session: unknown, puuid: string | null | undefined) {
+  const data = (session as { gameData?: Record<string, unknown> } | null)?.gameData
+  if (!puuid || !data) return 'unknown'
+  const players = [data.teamOne, data.teamTwo].flatMap((team) => (Array.isArray(team) ? team : []))
+  if (!players.length) return 'unknown'
+  return players.filter((player) => player?.puuid === puuid).length === 1 ? 'self' : 'other'
 }
 
 /**
@@ -46,9 +66,7 @@ export function readOwnMatchmadeGame(session: unknown, puuid: string | null | un
     kinds.some((kind) => kind.includes('TFT'))
   )
     return null
-  const players = [data.teamOne, data.teamTwo].flatMap((team) => (Array.isArray(team) ? team : []))
-  // 名单为空说明客户端还没把阵容填进来；有名单却没有自己，则是在看别人的对局。
-  if (players.length && !players.some((player) => player?.puuid === puuid)) return null
+  if (postGameRoster(session, puuid) === 'other') return null
   return gameIdOf(data.gameId)
 }
 
@@ -59,27 +77,51 @@ export function readOwnMatchmadeGame(session: unknown, puuid: string | null | un
  * started again nothing is pending.
  */
 export class MissedGameTracker {
-  private _game: { gameId: number; puuid: string; leftAt: number | null } | null = null
-  private readonly _shown = new Set<number>()
+  private _game: { gameId: number; owner: string; leftAt: number | null } | null = null
+  private readonly _shown = new Set<string>()
+  private _lastOwner = ''
+  private _blocked = false
+
+  get blocked() {
+    return this._blocked
+  }
 
   /**
    * @param phase the gameflow phase; null while the client is not connected
-   * @param puuid the signed-in account; empty while it is not known (yet)
+   * @param owner current server and signed-in account; empty while not known (yet)
    * @param now epoch milliseconds
    */
-  observe(phase: string | null, session: unknown, puuid: string | null | undefined, now: number) {
+  observe(
+    phase: string | null,
+    running: number | null,
+    own: number | null,
+    owner: string,
+    now: number,
+    roster: ReturnType<typeof postGameRoster>
+  ) {
     // 登录的换成了另一个账号：前一个账号没弹的那一局不再补（弹出来也读不到本人）。
     // 账号暂时未知（断开、刚连上）不算换号。
-    if (this._game && puuid && puuid !== this._game.puuid) this._game = null
+    if (owner && this._lastOwner && owner !== this._lastOwner) {
+      this._game = null
+      this._blocked = true
+    }
+    if (owner) this._lastOwner = owner
+    if (phase === 'WatchInProgress' || roster === 'other') {
+      this._blocked = true
+      this._game = null
+      return
+    }
+    // Session and roster may arrive separately. A later explicit personal roster can correct
+    // an incomplete one; losing the roster after spectating does not prove a personal game.
+    if (phase === 'ChampSelect' || (owner && roster === 'self')) this._blocked = false
+    if (this._blocked) return
 
     if (phase !== null && PLAYING_PHASES.has(phase)) {
-      const own = readOwnMatchmadeGame(session, puuid)
-      const running = readSessionGameId(session)
-      if (own !== null && puuid) {
+      if (own !== null && owner) {
         // 同一局重连回来：它还没结束。
-        this._game = { gameId: own, puuid, leftAt: null }
-      } else if (running !== null && running !== this._game?.gameId) {
-        // 开了另一局，而且不是本人的匹配对局：之前那一局不再补弹。
+        this._game = { gameId: own, owner, leftAt: null }
+      } else if (running !== null && (owner || running !== this._game?.gameId)) {
+        // 另一局，或同一局的名单补全后发现本人在观战。
         this._game = null
       } else if (this._game) {
         this._game.leftAt = null
@@ -87,14 +129,29 @@ export class MissedGameTracker {
       return
     }
 
-    if (phase !== null && END_PHASES.has(phase)) {
-      // 正常结算：弹窗由结算阶段自己负责（它用 claim 登记），这一局不需要再补。
-      this._game = null
-      return
-    }
-
+    // 到达结算阶段不表示窗口就绪。实际弹出时才由 claim 登记，漏过整个阶段仍能回大厅补弹。
+    if (
+      phase &&
+      POST_GAME_END_PHASES.has(phase) &&
+      running &&
+      running !== this._game?.gameId &&
+      !this._shown.has(`${owner}:${running}`)
+    )
+      this._game = own && owner ? { gameId: own, owner, leftAt: now } : null
     if (phase !== null && WAITING_PHASES.has(phase)) return
     if (this._game && this._game.leftAt === null) this._game.leftAt = now
+  }
+
+  /** The session may disappear just before the end phase. Keep the id even after a claim so
+   * returning to that phase without the session cannot bring up the same popup again. */
+  ended(now: number, owner: string) {
+    const game = this._game
+    if (!game || game.leftAt === null) return null
+    if (now - game.leftAt > POST_GAME_MISSED_GAME_MAX_AGE_MS) {
+      this._game = null
+      return null
+    }
+    return owner === game.owner ? game.gameId : null
   }
 
   /**
@@ -102,23 +159,19 @@ export class MissedGameTracker {
    * there is none, it has become too old, or it is not known (yet) that the same account is
    * signed in.
    */
-  candidate(now: number, puuid: string | null | undefined) {
-    const game = this._game
-    if (!game || game.leftAt === null) return null
-    if (this._shown.has(game.gameId) || now - game.leftAt > POST_GAME_MISSED_GAME_MAX_AGE_MS) {
-      this._game = null
-      return null
-    }
-    return puuid && puuid === game.puuid ? game.gameId : null
+  candidate(now: number, owner: string) {
+    const id = this.ended(now, owner)
+    return id && !this._shown.has(`${owner}:${id}`) ? id : null
   }
 
   /**
    * Registers that the popup comes up for a game. Both ways of showing it ask here first:
    * false means it already came up for this game and must not come up again.
    */
-  claim(gameId: number) {
-    if (this._shown.has(gameId)) return false
-    this._shown.add(gameId)
+  claim(gameId: number, owner: string) {
+    const key = `${owner}:${gameId}`
+    if (this._shown.has(key)) return false
+    this._shown.add(key)
     // 只需要记住最近的几局。
     if (this._shown.size > 20) this._shown.delete(this._shown.values().next().value!)
     return true

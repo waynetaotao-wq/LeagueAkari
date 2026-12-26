@@ -4,9 +4,12 @@ import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { SUMMONER_SPELL_FLASH_ID } from '@shared/constants/summoner-spells'
+import { writeRunePage } from '@shared/shards/auto-champ-config/rune-page'
+import type { MySelection } from '@shared/types/league-client/champ-select'
 import { OpggChampionBuildResponse } from '@shared/types/opgg'
 import { useTranslation } from 'i18next-vue'
 import { useMessage } from 'naive-ui'
+import { type InjectionKey, inject, provide } from 'vue'
 
 import { isBzRecommendation } from '../bz-overlay'
 import {
@@ -17,7 +20,39 @@ import {
 } from '../matchup-overlay'
 import { restoreRecipe } from './recipe-restore'
 
-export function useLoadout() {
+const STARTER_BUILDS = 3
+const CORE_BUILDS = 4
+
+/** 只记实际写入的方案及其来源，不含胜率、出场率或界面上额外展示的备选。 */
+export function itemSetContentKey(build: OpggChampionBuildResponse) {
+  const { starter_items, boots, prism_items, core_items, last_items } = build.data
+  return JSON.stringify(
+    [
+      starter_items?.slice(0, STARTER_BUILDS),
+      boots,
+      prism_items,
+      core_items?.slice(0, CORE_BUILDS),
+      last_items
+    ].map((rows) =>
+      (rows ?? []).map((row) => [isBzRecommendation(row), row.ids.map(restoreRecipe)])
+    )
+  )
+}
+
+type FlashPreference = 'auto' | 'd' | 'f'
+export interface AutomaticWrite<T extends unknown[] = []> {
+  current: () => boolean
+  previous?: string
+  remember: (selection: string, ...extra: T) => void
+}
+
+export type ManualSlot = 'runes' | 'spells' | 'items'
+type ManualSelection = (slot: ManualSlot) => () => boolean
+const manualSelection: InjectionKey<ManualSelection> = Symbol('manual-loadout')
+
+export function useLoadout(onManual?: ManualSelection) {
+  if (onManual) provide(manualSelection, onManual)
+  const manual = onManual ?? inject(manualSelection, null)
   const lc = useInstance(LeagueClientRenderer)
   const log = useInstance(LoggerRenderer)
 
@@ -34,13 +69,22 @@ export function useLoadout() {
   // 更新召唤师技能，会考虑到闪现位置的偏好
   const setSummonerSpells = async (
     ids: number[],
-    flashPosition: 'auto' | 'd' | 'f',
-    current: () => boolean = () => true
+    preference: FlashPreference | (() => FlashPreference),
+    auto?: AutomaticWrite<[FlashPreference]> & { matches: (selection: MySelection) => boolean }
   ) => {
+    const current = auto?.current ?? manual?.('spells')
     try {
       const selection = (await lc.api.champSelect.getMySelections()).data
 
       const [oldSpell1Id, oldSpell2Id] = [selection.spell1Id, selection.spell2Id]
+      if (current && !current()) return false
+      if (
+        auto &&
+        (!auto.matches(selection) ||
+          (auto.previous && auto.previous !== [oldSpell1Id, oldSpell2Id].join(',')))
+      )
+        return false
+      const flashPosition = typeof preference === 'function' ? preference() : preference
       let [newSpell1Id, newSpell2Id] = ids
 
       // 有闪现的情况且不为 auto 时, 优先按照偏好闪现位置, 否则强制按照 auto
@@ -63,11 +107,14 @@ export function useLoadout() {
         }
       }
 
-      if (!current()) return false
       await lc.api.champSelect.setSummonerSpells({
         spell1Id: newSpell1Id,
         spell2Id: newSpell2Id
       })
+      // Keep the successful selection for the next conflict check even when the
+      // recommendation changed in flight. Only the current request can notify.
+      auto?.remember([newSpell1Id, newSpell2Id].join(','), flashPosition)
+      if (current && !current()) return false
 
       message.success(() => t('opgg.view.success', { reason: t('opgg.view.summonerSpells') }))
 
@@ -88,6 +135,7 @@ export function useLoadout() {
 
       return true
     } catch (error) {
+      if (current && !current()) return false
       log.warn(componentName, '	set summoner spells failed', error)
       message.warning(t('opgg.view.setSpellsFailedMessage', { reason: (error as any).message }))
       return false
@@ -128,63 +176,39 @@ export function useLoadout() {
       position: string
       matchup?: MatchupLoadoutIdentity | null
     },
-    current: () => boolean = () => true
+    auto?: AutomaticWrite
   ) => {
     const { championId, position, matchup } = meta
+    const current = auto?.current ?? manual?.('runes') ?? (() => true)
 
     try {
-      const inventory = (await lc.api.perks.getPerkInventory()).data
+      const result = await writeRunePage(lc.api.perks, {
+        name: getRunePageName(championId, position, matchup),
+        label: recommendationLabel,
+        positions: ['top', 'jungle', 'mid', 'adc', 'support'].map((lane) =>
+          t(`opgg.filters.positions.${lane}`)
+        ),
+        champions: lcs.gameData.champions,
+        runes: {
+          primaryStyleId: runes.primary_page_id,
+          subStyleId: runes.secondary_page_id,
+          selectedPerkIds: [
+            ...runes.primary_rune_ids,
+            ...runes.secondary_rune_ids,
+            ...runes.stat_mod_ids
+          ]
+        },
+        current,
+        onSelected: auto?.remember,
+        previous: auto?.previous
+      })
       if (!current()) return false
-      let newRunePageAdded = false
-
-      if (inventory.canAddCustomPage) {
-        const { data: added } = await lc.api.perks.postPerkPage({
-          name: getRunePageName(championId, position, matchup),
-          isEditable: true,
-          primaryStyleId: runes.primary_page_id.toString()
-        })
-        if (!current()) return false
-        await lc.api.perks.putPage({
-          id: added.id,
-          isRecommendationOverride: false,
-          isTemporary: false,
-          name: getRunePageName(championId, position, matchup),
-          primaryStyleId: runes.primary_page_id,
-          selectedPerkIds: [
-            ...runes.primary_rune_ids,
-            ...runes.secondary_rune_ids,
-            ...runes.stat_mod_ids
-          ],
-          subStyleId: runes.secondary_page_id
-        })
-        if (!current()) return false
-        await lc.api.perks.putCurrentPage(added.id)
-        newRunePageAdded = true
-      } else {
-        const pages = (await lc.api.perks.getPerkPages()).data
-        if (!current() || !pages.length) {
-          return false
-        }
-
-        const page1 = pages[0]
-
-        await lc.api.perks.putPage({
-          id: page1.id,
-          isRecommendationOverride: false,
-          isTemporary: false,
-          name: getRunePageName(championId, position, matchup),
-          primaryStyleId: runes.primary_page_id,
-          selectedPerkIds: [
-            ...runes.primary_rune_ids,
-            ...runes.secondary_rune_ids,
-            ...runes.stat_mod_ids
-          ],
-          subStyleId: runes.secondary_page_id
-        })
-
-        if (!current()) return false
-        await lc.api.perks.putCurrentPage(page1.id)
+      if (!('selection' in result)) {
+        if (result.status === 'unavailable') message.warning(t('opgg.view.autoRunePageUnavailable'))
+        return false
       }
+      auto?.remember(result.selection)
+      const newRunePageAdded = result.status === 'created'
 
       message.success(() => t('opgg.view.success', { reason: t('opgg.view.runes') }))
 
@@ -205,6 +229,7 @@ export function useLoadout() {
 
       return true
     } catch (error) {
+      if (!current()) return false
       log.warn(componentName, 'set runes failed', error)
       message.warning(t('opgg.view.setRunesFailedMessage', { reason: (error as any).message }))
       return false
@@ -277,7 +302,8 @@ export function useLoadout() {
       mode: string
       region: string
       tier: string
-    }
+    },
+    current: () => boolean = manual?.('items') ?? (() => true)
   ) => {
     try {
       const itemGroups: Array<{ title: string; items: number[] }> = []
@@ -295,7 +321,7 @@ export function useLoadout() {
       })
 
       if (champion.data.starter_items && champion.data.starter_items.length) {
-        champion.data.starter_items.slice(0, 3).forEach((s: any, i: number) => {
+        champion.data.starter_items.slice(0, STARTER_BUILDS).forEach((s: any, i: number) => {
           itemGroups.push({
             title: isBzRecommendation(s)
               ? t('opgg.champion.bzStarterItem', { index: i + 1 })
@@ -330,7 +356,7 @@ export function useLoadout() {
       }
 
       if (champion.data.core_items && champion.data.core_items.length) {
-        champion.data.core_items.slice(0, 4).forEach((s: any, i: number) => {
+        champion.data.core_items.slice(0, CORE_BUILDS).forEach((s: any, i: number) => {
           itemGroups.push({
             title: isBzRecommendation(s)
               ? t('opgg.champion.bzCoreItem', { index: i + 1 })
@@ -379,6 +405,8 @@ export function useLoadout() {
         }
       ])
 
+      // The file was replaced. A newer queued build must compare against that file.
+      if (!current()) return true
       message.success(t('opgg.champion.writtenToDisk'))
 
       if (lcs.chat.conversations.championSelect) {
@@ -401,11 +429,12 @@ export function useLoadout() {
 
       return true
     } catch (error) {
+      if (!current()) return false
       log.warn(componentName, 'write item sets failed', error)
 
       message.warning(
         t('opgg.champion.writeFileFailedMessage', {
-          error: (error as any).message
+          reason: (error as any).message
         })
       )
       return false

@@ -23,6 +23,53 @@ function deferred<T>() {
 const flush = () => new Promise((resolve) => setTimeout(resolve, 5))
 
 describe('post-game summary loading', () => {
+  it('recovers from a stalled LCU-only request and cancels the timed-out attempt', async () => {
+    vi.useFakeTimers()
+    try {
+      const answer = summary('lcu')
+      const calls: AbortSignal[] = []
+      const getLcuSummary = vi.fn((signal?: AbortSignal) => {
+        calls.push(signal!)
+        return calls.length === 1
+          ? new Promise<LcuOrSgpGameSummary>(() => {})
+          : Promise.resolve(answer)
+      })
+      const onSummary = vi.fn()
+      const reading = loadPostGameSummary(42, {
+        getLcuSummary,
+        onSummary,
+        intervalMs: 100,
+        attempts: 2,
+        signal: new AbortController().signal
+      })
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(getLcuSummary).toHaveBeenCalledTimes(2)
+      expect(calls[0].aborted).toBe(true)
+      expect(await reading).toBe(answer)
+      expect(onSummary).toHaveBeenCalledTimes(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('never publishes a late provisional answer after reporting that no source succeeded', async () => {
+    const lcu = deferred<LcuOrSgpGameSummary | null>()
+    const onSummary = vi.fn()
+    const result = await loadPostGameSummary(42, {
+      getSgpSummary: async () => null,
+      getLcuSummary: () => lcu.promise,
+      onSummary,
+      signal: new AbortController().signal,
+      intervalMs: 0,
+      attempts: 1
+    })
+    expect(result).toBeNull()
+    lcu.resolve(summary('lcu'))
+    await flush()
+    expect(onSummary).not.toHaveBeenCalled()
+  })
+
   it('shows the LCU result immediately and upgrades the same game when SGP arrives', async () => {
     const lcu = summary('lcu')
     const sgp = summary('sgp')

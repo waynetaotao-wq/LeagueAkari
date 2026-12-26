@@ -24,6 +24,7 @@ export const useDraftJournalStore = defineStore('shard:draft-journal-renderer', 
   })
 
   return {
+    settings: shallowReactive({ learningEnabled: true }),
     state,
     live
   }

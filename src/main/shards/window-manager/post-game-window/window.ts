@@ -1,14 +1,21 @@
 import icon from '@resources/LA_ICON.ico?asset&asarUnpack'
+import { hasPostGameParticipant } from '@shared/shards/rank-log/participant'
+import { getSgpServerId } from '@shared/utils/sgp'
 import { screen } from 'electron'
-import { compareShallow, computed } from 'mobx'
+import { compareShallow } from 'mobx'
 import { z } from 'zod'
 
 import { BaseAkariWindow } from '../base-akari-window'
 import type { WindowManagerMainContext } from '../context'
 import {
   MissedGameTracker,
+  POST_GAME_END_PHASES,
   POST_GAME_IDLE_PHASES,
-  POST_GAME_MISSED_GAME_POLL_MS
+  POST_GAME_MISSED_GAME_POLL_MS,
+  postGamePhase,
+  postGameRoster,
+  readOwnMatchmadeGame,
+  readSessionGameId
 } from './missed-game'
 import { PostGameWindowSettings, PostGameWindowState } from './state'
 
@@ -43,8 +50,8 @@ export class AkariPostGameWindow extends BaseAkariWindow<
   private _missedGameTimer: NodeJS.Timeout | null = null
   /** 每问一次战绩加一：答案回来时状态已经变了的那一次作废。 */
   private _missedGameCheck = 0
-  /** 补弹的那一局和打它的账号；渲染层据此去取它的数据。 */
-  private _broughtUp: { gameId: number; puuid: string } | null = null
+  /** 这次展示的账号、区服和对局，供补弹或客户端提前清空会话时找回。 */
+  private _broughtUp: { gameId: number | null; owner: string } | null = null
 
   constructor(_context: WindowManagerMainContext) {
     const state = new PostGameWindowState()
@@ -133,7 +140,34 @@ export class AkariPostGameWindow extends BaseAkariWindow<
   /** 现在登录的账号；断开或刚连上、账号信息还没到时为空。 */
   private _signedInPuuid() {
     const { data, state } = this._context.leagueClient
-    return state.connectionState === 'connected' ? (data.summoner.me?.puuid ?? '') : ''
+    const id = data.summoner.me?.puuid
+    return state.connectionState === 'connected' && id?.trim() && !/^0+(?:-0+)*$/.test(id) ? id : ''
+  }
+
+  private _owner() {
+    const puuid = this._signedInPuuid()
+    const { auth } = this._context.leagueClient.state
+    if (!puuid || !auth) return ''
+    const server = getSgpServerId(auth.region, auth.rsoPlatformId)
+    return server.trim() && !/^TENCENT_?$/.test(server.trim()) ? `${server}:${puuid}` : ''
+  }
+
+  private _present(gameId: number | null, owner: string, notify: boolean) {
+    if (gameId && !this._missedGame.claim(gameId, owner)) return
+    if (this._broughtUp?.owner === owner) {
+      if (!gameId) return
+      // 结算阶段先到，编号随后才到。补登记就好，不重置计时或重新打开用户关掉的窗口。
+      if (!this._broughtUp.gameId) {
+        this._broughtUp.gameId = gameId
+        if (this.state.show) this._ipc.sendEvent(this._namespace, 'show-missed-game', gameId)
+        return
+      }
+    }
+    this._broughtUp = { gameId, owner }
+    this._moveToBottomRight()
+    this.showOrRestore(true)
+    this._armAutoClose()
+    if (notify && gameId) this._ipc.sendEvent(this._namespace, 'show-missed-game', gameId)
   }
 
   /** 客户端连着、知道登录的是谁、不在对局里也不在选人，而且弹窗本身可以自动弹。 */
@@ -144,8 +178,10 @@ export class AkariPostGameWindow extends BaseAkariWindow<
       this.settings.autoShow &&
       this.state.ready &&
       state.connectionState === 'connected' &&
-      !!this._signedInPuuid() &&
-      POST_GAME_IDLE_PHASES.has(data.gameflow.phase ?? '')
+      !!this._owner() &&
+      POST_GAME_IDLE_PHASES.has(
+        postGamePhase(data.gameflow.phase, data.gameflow.session?.phase) ?? ''
+      )
     )
   }
 
@@ -157,8 +193,9 @@ export class AkariPostGameWindow extends BaseAkariWindow<
   private async _checkMissedGame() {
     this._clearMissedGameTimer()
     const check = ++this._missedGameCheck
+    const owner = this._owner()
     const puuid = this._signedInPuuid()
-    const gameId = this._missedGame.candidate(Date.now(), puuid)
+    const gameId = this._missedGame.candidate(Date.now(), owner)
     if (gameId === null || !this._canShowMissedGame()) {
       return
     }
@@ -166,15 +203,15 @@ export class AkariPostGameWindow extends BaseAkariWindow<
     let isReadable = false
     try {
       const { data } = await this._context.leagueClient.api.matchHistory.getGame(gameId)
-      isReadable =
-        data?.gameId === gameId && Array.isArray(data.participants) && data.participants.length > 0
+      isReadable = data?.gameId === gameId && hasPostGameParticipant(data, puuid)
     } catch {
       // 战绩里还没有这一局（对局可能还没真正结束），或客户端暂时答不上来
     }
 
     if (
       check !== this._missedGameCheck ||
-      this._missedGame.candidate(Date.now(), this._signedInPuuid()) !== gameId ||
+      owner !== this._owner() ||
+      this._missedGame.candidate(Date.now(), owner) !== gameId ||
       !this._canShowMissedGame()
     ) {
       return
@@ -186,41 +223,54 @@ export class AkariPostGameWindow extends BaseAkariWindow<
       }, POST_GAME_MISSED_GAME_POLL_MS)
       return
     }
-    // 同一局只弹一次：正常结算弹过的不再补
-    if (!this._missedGame.claim(gameId)) {
-      return
-    }
-
-    this._broughtUp = { gameId, puuid }
     this._logger.info('Showing the summary of a game that ended without an end-of-game phase')
-    this._moveToBottomRight()
-    this.showOrRestore(true)
-    this._armAutoClose()
-    this._ipc.sendEvent(this._namespace, 'show-missed-game', gameId)
+    this._present(gameId, owner, true)
   }
 
   private _watchPostGameWindow() {
-    // 先于下面的弹出逻辑登记：结算阶段到来时，这一局不再算「没走结算」
+    // 对局编号、队列、名单、登录信息和窗口就绪可能分批到来，放在同一个监听里按实际顺序处理。
     this._context.mobxUtils.reaction(
       () => {
         const { data, state } = this._context.leagueClient
         return [
-          state.connectionState === 'connected' ? data.gameflow.phase : null,
-          data.gameflow.session?.gameData?.gameId ?? 0,
-          this._signedInPuuid(),
+          state.connectionState === 'connected'
+            ? postGamePhase(data.gameflow.phase, data.gameflow.session?.phase)
+            : null,
+          readSessionGameId(data.gameflow.session),
+          readOwnMatchmadeGame(data.gameflow.session, this._signedInPuuid()),
+          this._owner(),
+          postGameRoster(data.gameflow.session, this._signedInPuuid()),
           this.settings.enabled && this.settings.autoShow && this.state.ready
         ] as const
       },
-      ([phase, , puuid]) => {
-        const { session } = this._context.leagueClient.data.gameflow
-        this._missedGame.observe(phase, session, puuid, Date.now())
-        if (
-          this._broughtUp &&
-          // 新的选人、对局或正常结算开始了，或者登录的换成了别的账号：之前补弹的那一局让位
-          ((phase !== null && !POST_GAME_IDLE_PHASES.has(phase)) ||
-            (puuid && puuid !== this._broughtUp.puuid))
-        ) {
+      ([phase, sessionId, own, owner, roster, ready]) => {
+        this._missedGame.observe(phase, sessionId, own, owner, Date.now(), roster)
+        const busy =
+          phase &&
+          [
+            'ChampSelect',
+            'GameStart',
+            'InProgress',
+            'Reconnect',
+            'WaitingForStats',
+            'WatchInProgress'
+          ].includes(phase)
+        const switched = this._broughtUp && this._broughtUp.owner !== owner
+        if (busy || switched || !owner || this._missedGame.blocked || !this.settings.enabled) {
           this._broughtUp = null
+          this._clearAutoClose()
+          this.hide()
+        }
+        if (
+          phase &&
+          POST_GAME_END_PHASES.has(phase) &&
+          ready &&
+          owner &&
+          !switched &&
+          !this._missedGame.blocked
+        ) {
+          const id = sessionId ?? this._missedGame.ended(Date.now(), owner)
+          this._present(id, owner, !sessionId)
         }
         void this._checkMissedGame()
       },
@@ -228,55 +278,13 @@ export class AkariPostGameWindow extends BaseAkariWindow<
     )
 
     // 弹窗问「补弹的是哪一局」：只回答给打这一局的那个账号
-    this._ipc.onCall(this._namespace, 'getMissedGame', () =>
-      this._broughtUp && this._broughtUp.puuid === this._signedInPuuid()
+    this._ipc.onCall(this._namespace, 'getMissedGame', (_event, expectedOwner?: string) =>
+      this.state.show &&
+      this._broughtUp &&
+      this._broughtUp.owner === this._owner() &&
+      (expectedOwner === undefined || expectedOwner === this._broughtUp.owner)
         ? this._broughtUp.gameId
         : null
-    )
-
-    const timing = computed(() => {
-      if (!this.settings.autoShow || !this.state.ready) {
-        return 'ignore'
-      }
-      switch (this._context.leagueClient.data.gameflow.phase) {
-        case 'PreEndOfGame':
-        case 'EndOfGame':
-          return 'show'
-        case 'ChampSelect':
-        case 'GameStart':
-        case 'InProgress':
-        case 'Reconnect':
-        case 'WaitingForStats':
-        // 观战 / 看回放时也有游戏窗口：置顶的弹窗不能留在它上面
-        case 'WatchInProgress':
-          return 'hide'
-      }
-      // Lobby / Matchmaking / None：保持现状（结算后回大厅仍留着，直到关闭或超时）
-      return 'keep'
-    })
-
-    this._context.mobxUtils.reaction(
-      () => timing.get(),
-      (value) => {
-        if (value === 'show') {
-          // 同一局只弹一次：补弹过、或者已经在这次结算里弹过的，结算阶段再来也不再弹
-          const gameId = this._context.leagueClient.data.gameflow.session?.gameData?.gameId
-          if (
-            typeof gameId === 'number' &&
-            Number.isSafeInteger(gameId) &&
-            gameId > 0 &&
-            !this._missedGame.claim(gameId)
-          ) {
-            return
-          }
-          this._moveToBottomRight()
-          this.showOrRestore(true)
-          this._armAutoClose()
-        } else if (value === 'hide') {
-          this._clearAutoClose()
-          this.hide()
-        }
-      }
     )
 
     this._context.mobxUtils.reaction(
@@ -294,18 +302,6 @@ export class AkariPostGameWindow extends BaseAkariWindow<
         }
       },
       { fireImmediately: true, delay: 500, equals: compareShallow }
-    )
-
-    this._context.mobxUtils.reaction(
-      () => this._context.leagueClient.state.connectionState,
-      (state) => {
-        if (state !== 'connected') {
-          this._clearAutoClose()
-          this.hide()
-          // 弹窗已经收起：补弹的那一局不再回答给界面，免得重新连上后在隐藏的窗口里重读一遍
-          this._broughtUp = null
-        }
-      }
     )
 
     this._ipc.onCall(this._namespace, 'winop', (_e, op: { action: string }) => {

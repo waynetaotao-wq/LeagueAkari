@@ -245,6 +245,11 @@ interface HistoryParticipant {
   gameEndedInEarlySurrender?: unknown
 }
 
+/** Keep the post-game summary and LP attribution in agreement even on a partial remake flag. */
+export function isRankLogRemake(endOfGameResult: unknown, earlySurrender: boolean) {
+  return earlySurrender || /abort|remake/i.test(String(endOfGameResult ?? ''))
+}
+
 /** Picks the logged-in player's line out of one match-history summary; null when it is not a ranked Rift game of theirs. */
 export function readRankLogGame(summary: unknown, puuid: string): RankLogGameFacts | null {
   const game = (summary as { json?: Record<string, unknown> } | null)?.json
@@ -292,9 +297,10 @@ export function readRankLogGame(summary: unknown, puuid: string): RankLogGameFac
     position: position ?? '',
     win: own.win,
     // 重开的对局不计胜负，也不动胜点。
-    remake:
-      /abort|remake/i.test(String(game.endOfGameResult ?? '')) ||
-      participants.some((participant) => participant?.gameEndedInEarlySurrender === true),
+    remake: isRankLogRemake(
+      game.endOfGameResult,
+      participants.some((participant) => participant?.gameEndedInEarlySurrender === true)
+    ),
     kills: count(own.kills),
     deaths: count(own.deaths),
     assists: count(own.assists),
@@ -311,9 +317,11 @@ export interface RankLogTrackedGame {
 /** Reads the running game out of the gameflow session; null unless the player is in a ranked Rift game. */
 export function readRankLogTrackedGame(session: unknown, puuid: string): RankLogTrackedGame | null {
   const data = (session as { gameData?: Record<string, unknown> } | null)?.gameData
-  if (!data || typeof data !== 'object' || data.isCustomGame === true) return null
+  if (!puuid || !data || typeof data !== 'object' || data.isCustomGame === true) return null
   const gameId = data.gameId
-  const queueId = (data.queue as { id?: unknown } | null)?.id
+  const queue = data.queue as { id?: unknown; isCustom?: unknown } | null
+  if (queue?.isCustom === true) return null
+  const queueId = queue?.id
   const queueType = typeof queueId === 'number' && RANK_LOG_QUEUE_IDS[queueId]
   if (!queueType || typeof gameId !== 'number' || !Number.isSafeInteger(gameId) || gameId <= 0)
     return null

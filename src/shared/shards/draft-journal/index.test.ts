@@ -4,13 +4,16 @@ import {
   type DraftAdviceLook,
   type DraftAdviceSnapshot,
   advanceDraftAdvice,
+  draftGameEndedAt,
+  draftKeyForSession,
   isSameDraft,
   matchDraftGame,
   mergeDraftAdvice,
   readDraftOutcome,
   sanitizeDraftAdviceSnapshot,
   sanitizeDraftAdviceSummary,
-  sanitizeDraftManualChoices
+  sanitizeDraftManualChoices,
+  trustedLockGuess
 } from './index'
 
 const START = 1_800_000_000_000
@@ -132,7 +135,11 @@ describe('what a champion select record holds at each moment', () => {
 
   it('keeps the guess that stood at the moment of my lock', () => {
     const history = walk([
-      look({ pickTurn: true, opponent: { championId: 84, source: 'mixed', probability: 0.5 } }),
+      look({
+        pickTurn: true,
+        enemyPicks: [84],
+        opponent: { championId: 84, source: 'mixed', probability: 0.5 }
+      }),
       look({ ownPick: 238, opponent: { championId: 84, source: 'mixed', probability: 0.5 } }),
       look({ ownPick: 238, opponent: { championId: 4, source: 'locked', probability: 0.9 } })
     ])
@@ -145,6 +152,60 @@ describe('what a champion select record holds at each moment', () => {
     const other = advanceDraftAdvice(first, look({ queueId: 440 }), START + 1)
     expect(other?.ban.atTurn).toBeNull()
     expect(advanceDraftAdvice(null, look({ queueId: 450 }), START)).toBeNull()
+  })
+
+  it('scores only the last visible pre-lock estimate even when both candidates were known', () => {
+    const before = {
+      championId: 64,
+      source: 'mixed' as const,
+      probability: 0.41,
+      originalProbability: 0.37,
+      runnerUp: 0.22
+    }
+    const after = { championId: 4, source: 'locked' as const, probability: 0.83 }
+    const [, locked] = walk([
+      look({ gameId: 77, pickTurn: true, enemyPicks: [4, 64], opponent: before }),
+      look({ gameId: 77, ownPick: 103, enemyPicks: [4, 64, 54, 202, 111], opponent: after })
+    ])
+    const advice = sanitizeDraftAdviceSnapshot(JSON.parse(JSON.stringify(locked)))!
+    expect(advice.opponent).toEqual({ atLock: before, final: after })
+    const record = {
+      id: 1,
+      gameId: 77,
+      queueId: 420,
+      createdAt: START,
+      status: 'done' as const,
+      advice,
+      outcome: readDraftOutcome(finishedGame(), 'me')
+    }
+    expect(trustedLockGuess(record)).toEqual(before)
+    expect(trustedLockGuess({ ...record, gameId: 78 })).toBeNull()
+    expect(trustedLockGuess({ ...record, completedAt: START + 500 })).toBeNull()
+    expect(
+      trustedLockGuess({ ...record, outcome: { ...record.outcome!, endedAt: START + 1000 } })
+    ).toBeNull()
+    const switched = advanceDraftAdvice(
+      advice,
+      look({ gameId: 78, ownPick: 103, enemyPicks: [4], opponent: after }),
+      START + 2000
+    )!
+    expect(switched.opponent.atLock).toBeNull()
+    expect(mergeDraftAdvice(advice, switched)).toEqual(switched)
+  })
+
+  it('never reconstructs an estimate from a cleared, late or different-role frame', () => {
+    const opponent = { championId: 84, source: 'mixed' as const, probability: 0.52 }
+    const turn = look({ pickTurn: true, enemyPicks: [84], opponent })
+    const locked = look({ ownPick: 103, enemyPicks: [84], opponent })
+    for (const frames of [
+      [locked],
+      [turn, { ...turn, opponent: null }, locked],
+      [{ ...turn, role: 'top' as const }, locked],
+      [{ ...turn, opponent: null }, locked]
+    ]) {
+      const last = walk(frames).at(-1)!
+      expect(last.opponent).toEqual({ atLock: null, final: opponent })
+    }
   })
 })
 
@@ -217,6 +278,18 @@ describe('nothing but champion ids and fixed codes is stored', () => {
     expect(sanitizeDraftAdviceSnapshot(null)).toBeNull()
     expect(sanitizeDraftAdviceSnapshot({ queueId: 450, mode: 'blind' })).toBeNull()
     expect(sanitizeDraftAdviceSnapshot({ queueId: 420, mode: 'anything' })).toBeNull()
+  })
+
+  it('never mistakes a malformed adjusted confidence for a raw prediction', () => {
+    const guess = { championId: 4, source: 'mixed', probability: 0.67 }
+    for (const invalid of [{ originalProbability: 0.23 }, { runnerUp: 0.8 }, { runnerUp: 0.35 }]) {
+      const snapshot = sanitizeDraftAdviceSnapshot({
+        queueId: 420,
+        mode: 'blind',
+        opponent: { atLock: { ...guess, ...invalid }, final: guess }
+      })
+      expect(snapshot?.opponent).toEqual({ atLock: null, final: guess })
+    }
   })
 
   it('keeps the summary for other windows to three cards of ids and numbers', () => {
@@ -333,6 +406,72 @@ describe('what match history says about the game', () => {
     expect(readDraftOutcome(null, 'me')).toBeNull()
   })
 
+  it('does not treat a hidden identifier as my account or a duplicate enemy seat', () => {
+    const hidden = '00000000-0000-0000-0000-000000000000'
+    const game = finishedGame()
+    game.participants[2].puuid = hidden
+    expect(readDraftOutcome(game, hidden)).toBeNull()
+    game.participants[4].puuid = hidden
+    expect(readDraftOutcome(game, 'me')?.laneOpponentChampionId).toBe(4)
+  })
+
+  it('does not turn a missing team or an ambiguous roster into a lane opponent', () => {
+    const examples = [
+      finishedGame(),
+      finishedGame(),
+      finishedGame(),
+      finishedGame(),
+      finishedGame()
+    ]
+    examples[0].participants[0].teamId = 0
+    examples[1].participants[1].teamPosition = 'MIDDLE'
+    examples[2].participants[2].puuid = 'd'
+    examples[3].participants[2].championId = 4
+    examples[4].participants.push(player('extra', 200, 'BOTTOM', 222, false))
+    for (const game of examples)
+      expect(readDraftOutcome(game, 'me')).toMatchObject({
+        result: 'win',
+        laneOpponentChampionId: null
+      })
+  })
+
+  it('uses the server finish or the actual start plus seconds, and never counts a brief incomplete game as a win', () => {
+    const start = START + 7 * 60_000
+    const end = start + 1_801_000
+    const game = finishedGame({
+      gameDuration: 1800,
+      gameStartTimestamp: start,
+      gameEndTimestamp: end
+    })
+    expect(readDraftOutcome(game, 'me')?.endedAt).toBe(end)
+    expect(draftGameEndedAt({ ...game, gameEndTimestamp: undefined })).toBe(start + 1_800_000)
+    expect(
+      draftGameEndedAt({ ...game, gameEndTimestamp: undefined, gameStartTimestamp: undefined })
+    ).toBe(game.gameCreation + 1_800_000)
+    expect(draftGameEndedAt(finishedGame())).toBeNull()
+    expect(readDraftOutcome(finishedGame({ gameDuration: 120 }), 'me')).toBeNull()
+    expect(
+      readDraftOutcome(
+        finishedGame({ gameDuration: 120, endOfGameResult: 'Abort_Unexpected' }),
+        'me'
+      )?.result
+    ).toBe('remake')
+  })
+
+  it('accepts a known trade by game id but rejects stale ownership, conflicts and ambiguous fallback matches', () => {
+    const id = { gameId: 77, queueId: 420, createdAt: START, ownPick: 238 }
+    const missing = { ...id, gameId: null, ownPick: 103 }
+    const game = finishedGame()
+    expect(matchDraftGame(id, [game], 'me')).toBe(game)
+    expect(matchDraftGame(id, [game], 'not-seated')).toBeNull()
+    expect(matchDraftGame(id, [game, { ...game, queueId: 440 }], 'me')).toBeNull()
+    expect(matchDraftGame(missing, [game], 'me', { before: game.gameCreation })).toBeNull()
+    expect(matchDraftGame(missing, [{ ...game, gameId: 0 }], 'me')).toBeNull()
+    const duplicate = { ...game, participants: game.participants.concat(game.participants[0]) }
+    expect(matchDraftGame(id, [duplicate], 'me')).toBeNull()
+    expect(matchDraftGame(missing, [duplicate], 'me')).toBeNull()
+  })
+
   it('finds the game by its id, or by the queue, the minutes after the select and my champion', () => {
     const games = [
       finishedGame({ gameId: 70, gameCreation: START - 3_600_000 }),
@@ -423,6 +562,7 @@ describe('a select taken up again (reconnect, app restart, window reload)', () =
         picksShown: picks(103, 238),
         ownBans: [5],
         enemyPicks: [84],
+        opponent: { championId: 84, source: 'mixed', probability: 0.5 },
         allBans: [5, 9]
       }),
       look({
@@ -489,6 +629,24 @@ describe('a select taken up again (reconnect, app restart, window reload)', () =
     expect(merged.opponent.final).toMatchObject({ championId: 4 })
   })
 
+  it('keeps the original pick and list frozen through a missing lock and a trade', () => {
+    const stored = recorded()
+    const transient = advanceDraftAdvice(
+      stored,
+      look({ pickTurn: true, picksShown: picks(61) }),
+      START + 9000
+    )!
+    expect(transient.pick).toEqual(stored.pick)
+    const incoming = fresh({ ownPick: 61 })
+    const merged = mergeDraftAdvice(stored, incoming)
+    expect(merged.pick).toMatchObject({ own: 61, atLock: { championId: 103, role: 'middle' } })
+    expect(merged.pick.final).toEqual(stored.pick.final)
+    const legacy = structuredClone(stored)
+    delete legacy.pick.atLock
+    expect(mergeDraftAdvice(legacy, incoming).pick.atLock).toBeUndefined()
+    expect(isSameDraft(stored, fresh({ ownPick: 0 }))).toBe(false)
+  })
+
   it('takes the list of my turn from the new record when none was stored yet', () => {
     const stored = walk([look({ banTurn: true, bansShown: null })])[0]
     const incoming = advanceDraftAdvice(
@@ -514,6 +672,15 @@ describe('a select taken up again (reconnect, app restart, window reload)', () =
 })
 
 describe('manual choices shared between windows', () => {
+  it('shares the real session id, falling back to a positive game id or an unknown select', () => {
+    expect(draftKeyForSession(420, { id: '  draft-7 ', gameId: 45 })).toBe('420:draft-7')
+    expect(draftKeyForSession(710, { id: ' 000 ', gameId: 45 })).toBe('710:45')
+    expect(
+      draftKeyForSession(710, { id: '00000000-0000-0000-0000-000000000000', gameId: 45 })
+    ).toBe('710:45')
+    expect(draftKeyForSession(700, { id: ' ', gameId: -1 })).toBe('700:0')
+    expect(draftKeyForSession(440, null)).toBe('440:0')
+  })
   it('passes a lane, a locked champion or a seat, and a pool of champions', () => {
     expect(
       sanitizeDraftManualChoices('420:draft-101', {

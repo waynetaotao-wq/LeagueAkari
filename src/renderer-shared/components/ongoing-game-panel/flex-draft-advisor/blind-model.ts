@@ -46,6 +46,7 @@ export interface DraftMeta {
 }
 
 export interface BlindBanAdvice {
+  personalShift?: number
   championId: number
   score: number
   /**
@@ -325,7 +326,9 @@ export function extendCandidates(
         (a.tier ?? 9) - (b.tier ?? 9) || b.pickRate - a.pickRate || a.championId - b.championId
     )
     .slice(0, 5 - result.length)
-    .map((champion) => practised({ championId: champion.championId, games: 0, wins: 0, suggested: true }))
+    .map((champion) =>
+      practised({ championId: champion.championId, games: 0, wins: 0, suggested: true })
+    )
   return [...result, ...suggestions]
 }
 
@@ -383,7 +386,8 @@ export function rankBlindBans(
   samples: Record<number, MatchupSample[]>,
   meta: DraftMeta | null,
   bannable: ReadonlySet<number>,
-  disabled: ReadonlySet<number>
+  disabled: ReadonlySet<number>,
+  learning?: import('./learning').DraftLearning | null
 ): BlindBanAdvice[] {
   if (context.banState !== 'active' || context.banFinished || !meta) return []
   // What the player really plays (or is showing). Champions that were only suggested from the
@@ -486,9 +490,14 @@ export function rankBlindBans(
       const lane = laneReasons.get(championId)
       const strength = strengthReasons.get(championId)
       const main = lane && (!strength || lane.score >= strength.score) ? lane : strength!
+      const personalShift =
+        lane && learning ? learning.ban(championId, context.self.lockedChampionId || hover) : 0
       return {
         ...main,
-        score: ((lane?.score ?? 0) + (strength?.score ?? 0)) * leftUnbanned(main.banRate)
+        ...(personalShift ? { personalShift } : {}),
+        score:
+          ((lane?.score ?? 0) * (1 + personalShift) + (strength?.score ?? 0)) *
+          leftUnbanned(main.banRate)
       }
     })
     .sort((a, b) => b.score - a.score || a.championId - b.championId)

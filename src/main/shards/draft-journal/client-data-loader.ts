@@ -41,22 +41,43 @@ export class DraftJournalClientDataLoader {
     const { data } = await leagueClient.api.matchHistory.getMatchHistory(puuid, 0, count - 1, {
       signal
     })
-    return data.games.games.map((game) => ({
-      gameId: game.gameId,
-      queueId: game.queueId,
-      gameCreation: game.gameCreation,
-      endOfGameResult: game.endOfGameResult,
-      participants: game.participants.map((participant) => ({
-        puuid: game.participantIdentities.find(
-          (identity) => identity.participantId === participant.participantId
-        )?.player?.puuid,
-        championId: participant.championId,
-        teamId: participant.teamId,
-        teamPosition: null,
-        win: participant.stats?.win,
-        gameEndedInEarlySurrender: participant.stats?.gameEndedInEarlySurrender
-      }))
-    }))
+    return data.games.games.flatMap((game) => {
+      // An LCU match list normally has just the requesting participant. The two
+      // arrays are joined by participantId, never by index or the first match.
+      if (!Array.isArray(game?.participants) || !Array.isArray(game.participantIdentities))
+        return []
+      const identities = new Map<number, string>()
+      for (const identity of game.participantIdentities) {
+        const id = identity?.participantId
+        if (!Number.isSafeInteger(id) || id <= 0 || identities.has(id)) return []
+        identities.set(id, identity.player?.puuid)
+      }
+      if ([...identities.values()].filter((account) => account === puuid).length !== 1) return []
+      const ids = game.participants.map((player) => player?.participantId)
+      if (
+        ids.some((id) => !Number.isSafeInteger(id) || id <= 0) ||
+        new Set(ids).size !== ids.length ||
+        !ids.some((id) => identities.get(id) === puuid)
+      )
+        return []
+      return [
+        {
+          gameId: game.gameId,
+          queueId: game.queueId,
+          gameCreation: game.gameCreation,
+          gameDuration: game.gameDuration,
+          endOfGameResult: game.endOfGameResult,
+          participants: game.participants.map((participant) => ({
+            puuid: identities.get(participant.participantId),
+            championId: participant.championId,
+            teamId: participant.teamId,
+            teamPosition: null,
+            win: participant.stats?.win,
+            gameEndedInEarlySurrender: participant.stats?.gameEndedInEarlySurrender
+          }))
+        }
+      ]
+    })
   }
 
   /** Champion mastery of one of the user's ticked accounts, as the client reports it. */

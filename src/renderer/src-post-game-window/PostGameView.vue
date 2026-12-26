@@ -19,7 +19,7 @@
     >
       <template #review>
         <PostGameReviewEntry
-          v-if="state.summary && state.gameId"
+          v-if="state.summary && state.gameId && !result.view.remake"
           :summary="state.summary"
           :puuid="myPuuid"
           :sgp-server-id="sgps.availability.sgpServerId"
@@ -42,7 +42,9 @@ import { useMatchRatingStore } from '@renderer-shared/shards/match-rating/store'
 import { SgpRenderer } from '@renderer-shared/shards/sgp'
 import { useSgpStore } from '@renderer-shared/shards/sgp/store'
 import { MAIN_SHARD_NAMESPACE_POST_GAME_WINDOW } from '@renderer-shared/shards/window-manager/context'
+import { usePostGameWindowStore } from '@renderer-shared/shards/window-manager/store'
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
+import { hasPostGameParticipant } from '@shared/shards/rank-log/participant'
 import { useTranslation } from 'i18next-vue'
 import { computed, onBeforeUnmount, reactive, watch } from 'vue'
 
@@ -59,6 +61,7 @@ const lc = useInstance(LeagueClientRenderer)
 const sgp = useInstance(SgpRenderer)
 const sgps = useSgpStore()
 const lcs = useLeagueClientStore()
+const popup = usePostGameWindowStore()
 const mrs = useMatchRatingStore()
 const resources = useAkariResourceProvider()
 const { t } = useTranslation(undefined, { keyPrefix: 'postGame' })
@@ -66,7 +69,14 @@ const { t } = useTranslation(undefined, { keyPrefix: 'postGame' })
 const POLL_INTERVAL_MS = 3000
 const POLL_MAX_ATTEMPTS = 20
 const END_PHASES = new Set(['PreEndOfGame', 'EndOfGame'])
-const BUSY_PHASES = ['ChampSelect', 'GameStart', 'InProgress', 'Reconnect']
+const IDLE_PHASES = new Set(['Lobby', 'None', 'Matchmaking'])
+const canUseSgp = computed(
+  () =>
+    !!lcs.summoner.me?.puuid &&
+    !!sgps.availability.sgpServerId &&
+    sgps.isTokenReady &&
+    sgps.availability.serversSupported.matchHistory
+)
 
 const state = reactive<{
   phase: 'idle' | 'loading' | 'ready' | 'error'
@@ -86,12 +96,14 @@ const state = reactive<{
 
 let pollAbort: AbortController | null = null
 let seq = 0
+let querySequence = 0
 
 function winop(action: 'hide' | 'close') {
   ipc.call(NS, 'winop', { action }).catch(() => {})
 }
 
 function stopPolling() {
+  querySequence++
   seq++
   pollAbort?.abort()
   pollAbort = null
@@ -101,22 +113,31 @@ function stopPolling() {
 async function fetchSgpSummary(
   gameId: number,
   puuid: string,
-  serverId: string
+  serverId: string,
+  signal: AbortSignal
 ): Promise<LcuOrSgpGameSummary | null> {
   const { data } = await sgp.api.matchHistoryQuery.getMatchHistorySummaryByPlayerPuuid(puuid, {
     startIndex: 0,
     count: 3,
+    signal,
     __sgpServerId: serverId
   })
-  const hit = (data?.games ?? []).find((g) => g.json?.gameId === gameId)
+  const hit = (data?.games ?? []).find(
+    (g) =>
+      g?.json?.gameId === gameId &&
+      Array.isArray(g.json.participants) &&
+      g.json.participants.filter((participant) => participant?.puuid === puuid).length === 1
+  )
   return hit ? { gameId, source: 'sgp', data: hit } : null
 }
 
-async function fetchLcuSummary(gameId: number): Promise<LcuOrSgpGameSummary | null> {
-  const { data } = await lc.api.matchHistory.getGame(gameId)
-  return data && Array.isArray(data.participants) && data.participants.length
-    ? { gameId, source: 'lcu', data }
-    : null
+async function fetchLcuSummary(
+  gameId: number,
+  puuid: string | undefined,
+  signal: AbortSignal
+): Promise<LcuOrSgpGameSummary | null> {
+  const { data } = await lc.api.matchHistory.getGame(gameId, { signal })
+  return hasPostGameParticipant(data, puuid) ? { gameId, source: 'lcu', data } : null
 }
 
 async function startLoading(gameId: number) {
@@ -126,16 +147,21 @@ async function startLoading(gameId: number) {
   pollAbort = controller
   const me = lcs.summoner.me?.puuid
   const serverId = sgps.availability.sgpServerId
-  const canUseSgp = !!me && sgps.availability.serversSupported.matchHistory
+  // 登录凭据晚于客户端战绩到达时，保留画面，直接尝试升级，不重读已拿到的同局暂评。
+  const fallback = state.gameId === gameId && state.summary?.source === 'lcu' ? state.summary : null
   state.gameId = gameId
-  state.phase = 'loading'
+  state.phase = fallback ? 'ready' : 'loading'
   state.attempts = 0
-  state.summary = null
-  state.refreshingSgp = canUseSgp
+  state.summary = fallback
+  state.refreshingSgp = canUseSgp.value
   try {
     const summary = await loadPostGameSummary(gameId, {
-      getSgpSummary: canUseSgp && me ? () => fetchSgpSummary(gameId, me, serverId) : undefined,
-      getLcuSummary: () => fetchLcuSummary(gameId),
+      getSgpSummary:
+        canUseSgp.value && me
+          ? (signal) => fetchSgpSummary(gameId, me, serverId, signal)
+          : undefined,
+      getLcuSummary: (signal) =>
+        fallback ? Promise.resolve(fallback) : fetchLcuSummary(gameId, me, signal),
       signal: controller.signal,
       attempts: POLL_MAX_ATTEMPTS,
       intervalMs: POLL_INTERVAL_MS,
@@ -176,58 +202,78 @@ watch(
       lcs.gameflow.session?.gameData?.gameId,
       lcs.summoner.me?.puuid,
       sgps.availability.sgpServerId,
-      lcs.isConnected
+      lcs.isConnected,
+      popup.show,
+      canUseSgp.value,
+      lcs.gameflow.session?.phase
     ] as const,
-  ([phase, gameId, puuid, serverId, connected], previous) => {
-    const identityChanged = previous && (puuid !== previous[2] || serverId !== previous[3])
-    if (!connected || identityChanged) {
+  ([phase, gameId, puuid, serverId, connected, visible, sgpReady, sessionPhase], previous) => {
+    const ending = END_PHASES.has(String(phase))
+    const available =
+      connected &&
+      visible &&
+      !!puuid &&
+      !!serverId &&
+      sessionPhase !== 'ChampSelect' &&
+      sessionPhase !== 'WatchInProgress' &&
+      (ending || IDLE_PHASES.has(String(phase)))
+    const identityChanged =
+      previous && (puuid !== previous[2] || (previous[3] && serverId !== previous[3]))
+    if (!available || identityChanged) {
       stopPolling()
       state.gameId = null
       state.summary = null
       state.phase = 'idle'
     }
-    if (!connected) return
-    if (BUSY_PHASES.includes(String(phase))) {
-      stopPolling()
-      state.gameId = null
-      return
+    if (!available) return
+    // 即使正常结算也由主进程确认归属。上一局的阶段和下一局的会话可能交错。
+    if (state.gameId && previous && previous[6] !== sgpReady && state.summary?.source !== 'sgp') {
+      void startLoading(state.gameId)
+    } else if (!state.gameId || (ending && gameId && gameId !== state.gameId)) {
+      askMissedGame(true)
     }
-    // 登录账号刚到或换了：补弹的那一局如果是这个账号的，主进程会再说一遍。
-    if (identityChanged && puuid) askMissedGame()
-    if (!END_PHASES.has(String(phase))) return
-    const id = Number(gameId)
-    if (!Number.isFinite(id) || id <= 0 || id === state.gameId) return
-    void startLoading(id)
   },
   { immediate: true }
 )
 
-// [lolps] 没走到结算阶段就结束的对局：主进程确认战绩里读得到以后补弹，并告诉这里是哪一局。
-// 主进程只为打这一局的那个账号补弹。这里的登录账号信息可能比主进程晚到一步：账号还不知道时
-// 先不读（读了也找不到本人，账号一到又会被当成换号清掉），等账号到了再问主进程一次。
-function showMissedGame(gameId: unknown) {
+// 补弹、界面重新加载、结算前会话先消失都走同一条确认路径。一次通知本身不代表
+// 当前账号和区服可以读取那一局；主进程按此时的窗口归属回答，过期的回答直接丢弃。
+function askMissedGame(recheck = false) {
+  const puuid = lcs.summoner.me?.puuid
+  const server = sgps.availability.sgpServerId
+  const phase = String(lcs.gameflow.phase)
   if (
-    typeof gameId !== 'number' ||
-    !Number.isSafeInteger(gameId) ||
-    gameId <= 0 ||
-    gameId === state.gameId ||
+    (state.gameId && !recheck) ||
+    lcs.gameflow.session?.phase === 'ChampSelect' ||
+    lcs.gameflow.session?.phase === 'WatchInProgress' ||
+    !puuid ||
+    !server ||
+    !popup.show ||
     !lcs.isConnected ||
-    !lcs.summoner.me?.puuid ||
-    BUSY_PHASES.includes(String(lcs.gameflow.phase)) ||
-    END_PHASES.has(String(lcs.gameflow.phase))
+    (!IDLE_PHASES.has(phase) && !END_PHASES.has(phase))
   )
     return
-  void startLoading(gameId)
-}
-function askMissedGame() {
+  const mine = ++querySequence
   ipc
-    .call(NS, 'getMissedGame')
-    .then(showMissedGame)
+    .call(NS, 'getMissedGame', `${server}:${puuid}`)
+    .then((gameId) => {
+      if (
+        mine !== querySequence ||
+        state.gameId === gameId ||
+        !popup.show ||
+        !lcs.isConnected ||
+        lcs.summoner.me?.puuid !== puuid ||
+        server !== sgps.availability.sgpServerId ||
+        typeof gameId !== 'number' ||
+        !Number.isSafeInteger(gameId) ||
+        gameId <= 0
+      )
+        return
+      void startLoading(gameId)
+    })
     .catch(() => {})
 }
-ipc.onEventVue(NS, 'show-missed-game', showMissedGame)
-// 界面比主进程晚就绪（或重新加载过）时，自己问一次。
-askMissedGame()
+ipc.onEventVue(NS, 'show-missed-game', () => askMissedGame())
 
 onBeforeUnmount(stopPolling)
 
@@ -240,7 +286,11 @@ const hintText = computed(() => {
 /** 没有内容可画时的那句话；有内容时为 null。 */
 const notice = computed(() => {
   if (state.phase !== 'ready')
-    return { text: hintText.value, loading: state.phase === 'loading', closable: false }
+    return {
+      text: hintText.value,
+      loading: state.phase === 'loading',
+      closable: state.phase === 'error'
+    }
   return result.value?.ok
     ? null
     : { text: t(`status.${unavailableKey.value}`), loading: false, closable: true }
@@ -286,12 +336,12 @@ const splashUrl = computed(() => {
 const lp = usePostGameLp(() => {
   const value = result.value
   return value?.ok && !value.view.remake
-    ? { gameId: value.view.gameId, queueId: value.view.queueId }
+    ? { gameId: value.view.gameId, queueId: value.view.queueId, win: value.view.me.win }
     : null
 })
 // 和平时比的一句话：等这一局的完整数据和时间线读完才有。
 const baseline = usePostGameBaseline({
-  summary: () => state.summary,
+  summary: () => (result.value?.ok && !result.value.view.remake ? state.summary : null),
   puuid: () => myPuuid.value,
   sgpServerId: () => sgps.availability.sgpServerId
 })

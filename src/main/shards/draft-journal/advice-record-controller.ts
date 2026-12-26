@@ -4,9 +4,12 @@ import {
   type DraftAdviceSnapshot,
   type DraftOutcome,
   type DraftOutcomeGame,
+  draftKeyForSession,
+  isDraftAccountId,
   isSameDraft,
   matchDraftGame,
   mergeDraftAdvice,
+  plausibleDraftStart,
   readDraftOutcome,
   sanitizeDraftAdviceSnapshot,
   sanitizeDraftAdviceSummary,
@@ -34,7 +37,9 @@ import {
   type DraftJournalMainContext,
   type DraftJournalOwner,
   currentDraftJournalOwner,
+  currentDraftSession,
   draftOutcomeBackoff,
+  linkedDraftOwners,
   withTimeLimit
 } from './context'
 import type { DraftJournalEntityLoader } from './journal-entity-loader'
@@ -48,6 +53,52 @@ interface DraftSelect {
   /** What was reported last, whether or not it could be stored: the log line is written from it. */
   last: DraftAdviceSnapshot | null
   endedAt: number | null
+  /** Only the uninterrupted playing phases that immediately followed this select can fill a blank id. */
+  awaitingGameId: boolean
+  /** Zero until the first playing session, null after conflicting ids. */
+  startedGameId: number | null
+  /** A client session went away while the gameflow phase still said ChampSelect. */
+  interrupted: boolean
+}
+
+interface ClientDraftState {
+  owner: string
+  phase: string | null
+  flowPhase: string | null
+  matchingPlayer: boolean
+  queueId: number
+  gameId: number
+  sessionKey: string | null
+  sessionGameId: number
+}
+
+function playing(phase: string | null) {
+  return phase === 'GameStart' || phase === 'InProgress' || phase === 'Reconnect'
+}
+
+function selectFor(owner: DraftJournalOwner, queueId: number): DraftSelect {
+  return {
+    owner,
+    queueId,
+    recordId: null,
+    draftKey: null,
+    last: null,
+    endedAt: null,
+    awaitingGameId: false,
+    startedGameId: 0,
+    interrupted: false
+  }
+}
+
+/** A placeholder is shared across unrelated drafts. Reopen it only on positive progress evidence. */
+function canResume(key: string, stored: DraftAdviceSnapshot, next: DraftAdviceSnapshot) {
+  if (!isSameDraft(stored, next)) return false
+  return (
+    key !== `${stored.queueId}:0` ||
+    stored.enemyPicks.length > 0 ||
+    stored.allBans.length > 0 ||
+    (stored.pick.own > 0 && stored.pick.own === next.pick.own)
+  )
 }
 
 const END_OF_GAME_PHASES = ['WaitingForStats', 'PreEndOfGame', 'EndOfGame']
@@ -69,6 +120,11 @@ function readOutcome(text: string | null): DraftOutcome | null {
       typeof input === 'number' && Number.isInteger(input) && input > 0 ? input : 0
     return {
       result: value.result!,
+      ...(typeof value.endedAt === 'number' &&
+      Number.isSafeInteger(value.endedAt) &&
+      value.endedAt > 0
+        ? { endedAt: value.endedAt }
+        : {}),
       ownChampionId: id(value.ownChampionId),
       playedRole: draftRole(typeof value.playedRole === 'string' ? value.playedRole : null),
       laneOpponentChampionId: id(value.laneOpponentChampionId) || null,
@@ -99,6 +155,8 @@ export class DraftAdviceRecordController {
   /** Looks at match history, one at a time, beside the queue. */
   private _completion: Promise<void> = Promise.resolve()
   private _select: DraftSelect | null = null
+  private _login = 0
+  private _historyRequest?: AbortController
   private _lastCompletionAt = 0
   /** The game whose end the planned looks were scheduled for. */
   private _followUpsFor = ''
@@ -117,11 +175,30 @@ export class DraftAdviceRecordController {
       () => {
         const owner = currentDraftJournalOwner(this._context)
         const { phase, session } = leagueClient.data.gameflow
+        const selection = currentDraftSession(this._context)
+        const queueId = session?.gameData?.queue?.id || selection?.queueId || 0
+        const game = session?.gameData
+        const seatsMatch = (slots: { puuid: string }[]) => {
+          const seats = slots.map((slot) => slot?.puuid).filter(isDraftAccountId)
+          return !seats.length || seats.filter((puuid) => puuid === owner?.puuid).length === 1
+        }
         return {
           owner: owner ? `${owner.sgpServerId}:${owner.puuid}` : '',
           phase: phase ?? null,
-          queueId: session?.gameData?.queue?.id ?? 0,
-          gameId: session?.gameData?.gameId ?? 0
+          flowPhase: session?.phase ?? null,
+          matchingPlayer:
+            !game?.isCustomGame &&
+            !game?.queue?.isCustom &&
+            (!leagueClient.data.champSelect.session || !!selection) &&
+            seatsMatch([...(game?.teamOne ?? []), ...(game?.teamTwo ?? [])]) &&
+            seatsMatch(game?.playerChampionSelections ?? []),
+          queueId,
+          gameId: session?.gameData?.gameId ?? 0,
+          sessionKey:
+            selection && queueId && (!selection.queueId || selection.queueId === queueId)
+              ? sanitizeDraftKey(draftKeyForSession(queueId, selection))
+              : null,
+          sessionGameId: selection?.gameId ?? 0
         }
       },
       (now, before) => this._follow(now, before ?? null),
@@ -131,6 +208,7 @@ export class DraftAdviceRecordController {
 
   dispose() {
     this._lifetime.abort()
+    this._historyRequest?.abort()
     for (const timer of this._followUpTimers) clearTimeout(timer)
     this._followUpTimers.clear()
   }
@@ -158,44 +236,94 @@ export class DraftAdviceRecordController {
     return run
   }
 
-  private _follow(
-    now: { owner: string; phase: string | null; queueId: number; gameId: number },
-    before: { owner: string; phase: string | null } | null
-  ) {
+  private _follow(now: ClientDraftState, before: ClientDraftState | null) {
     const owner = currentDraftJournalOwner(this._context)
     const selecting = now.phase === 'ChampSelect' && owner !== null
-    const current = this._select && this._select.endedAt === null ? this._select : null
+    const current = this._liveSelect()
+    if (now.owner !== before?.owner) {
+      this._login++
+      this._historyRequest?.abort()
+      this._lastCompletionAt = 0
+      this._followUpsFor = ''
+      for (const timer of this._followUpTimers) clearTimeout(timer)
+      this._followUpTimers.clear()
+    }
 
-    if (current && (!selecting || now.owner !== before?.owner))
+    if (current && (!selecting || now.owner !== before?.owner)) {
+      // Phase and session are separate feeds. A transient lobby contradicting the
+      // very same playing session is not proof of a dodge. Let history decide.
+      const uncertain =
+        now.phase === 'Lobby' &&
+        playing(now.flowPhase) &&
+        now.matchingPlayer &&
+        now.queueId === current.queueId &&
+        now.gameId > 0 &&
+        now.gameId === current.last?.gameId
       this._end(current, {
         ...now,
         // The account or the client went away mid-select: nothing can be concluded from that.
-        lost: now.phase === null || !owner || now.owner !== before?.owner
+        lost: uncertain || now.phase === null || !owner || now.owner !== before?.owner
       })
-    if (selecting && !(this._select && this._select.endedAt === null))
-      this._select = {
-        owner,
-        queueId: now.queueId,
-        recordId: null,
-        draftKey: null,
-        last: null,
-        endedAt: null
+    }
+    if (now.owner !== before?.owner) this._select = null
+    if (selecting) {
+      const live = this._liveSelect()
+      if (!live) this._select = selectFor(owner, now.queueId)
+      else if (!live.draftKey) live.queueId = now.queueId
+      else if (!now.sessionKey) live.interrupted = true
+      else if (
+        (live.queueId && now.queueId !== live.queueId) ||
+        (live.last?.gameId && now.sessionGameId > 0 && now.sessionGameId !== live.last.gameId) ||
+        (live.draftKey !== now.sessionKey &&
+          live.draftKey !== `${now.queueId}:0` &&
+          !(live.last?.gameId && live.last.gameId === now.sessionGameId))
+      ) {
+        // A replacement session may arrive without an intermediate Matchmaking event.
+        this._end(live, { phase: 'Matchmaking', lost: false })
+        this._select = selectFor(owner, now.queueId)
+      } else if (live.draftKey !== now.sessionKey) {
+        // The provisional id of a five-stack became known. This is still one row.
+        const held = this._context.live.choices
+        if (held?.draftKey === live.draftKey)
+          this._context.live.setChoices({ ...held, draftKey: now.sessionKey })
       }
-    else if (selecting && this._select && !this._select.queueId) this._select.queueId = now.queueId
+    }
 
     // The game id of a five-stack only shows up once the game has started.
     const ended = this._select && this._select.endedAt !== null ? this._select : null
-    if (ended?.recordId && now.gameId > 0 && isInActiveGame(now.phase)) {
-      const recordId = ended.recordId
+    if (
+      ended &&
+      (!playing(now.phase) || now.owner !== before?.owner || now.flowPhase === 'WatchInProgress')
+    )
+      ended.awaitingGameId = false
+    if (
+      ended?.awaitingGameId &&
+      now.matchingPlayer &&
+      now.queueId === ended.queueId &&
+      Number.isSafeInteger(now.gameId) &&
+      now.gameId > 0 &&
+      playing(now.flowPhase) &&
+      now.gameId !== ended.startedGameId &&
+      !ended.last?.gameId
+    ) {
+      // A first GameStart event can still carry the previous match. A conflicting
+      // playing event withdraws the hint; only a unique history match can replace it.
+      const previous = ended.startedGameId
+      const next = previous ? null : now.gameId
+      ended.startedGameId = next
+      if (!next) ended.awaitingGameId = false
       void this._enqueue(async () => {
-        const row = await this._entities.findRecord(recordId)
-        if (!row || row.gameId || row.status !== 'pending') return
-        row.gameId = now.gameId
+        if (!ended.recordId) return
+        const row = await this._entities.findRecord(ended.recordId)
+        if (!row || row.gameId !== (previous || null) || row.status !== 'pending') return
+        if (readAdvice(row.advice)?.gameId) return
+        row.gameId = next
         await this._entities.saveRecord(row)
+        this._context.state.bumpRevision()
       })
     }
 
-    if (now.phase && END_OF_GAME_PHASES.includes(now.phase)) {
+    if (owner && now.phase && END_OF_GAME_PHASES.includes(now.phase)) {
       // A game ends in several phases a few seconds apart: the looks are planned once for it.
       const game = `${now.gameId}:${ended?.recordId ?? 0}`
       if (game !== this._followUpsFor) {
@@ -220,12 +348,13 @@ export class DraftAdviceRecordController {
   }
 
   /** The champion select is over: a game follows, or somebody left. */
-  private _end(select: DraftSelect, now: { phase: string | null; gameId: number; lost: boolean }) {
+  private _end(select: DraftSelect, now: { phase: string | null; lost: boolean }) {
     const { logger, live } = this._context
     select.endedAt = this._context.now()
     live.setSummary(null)
     live.setChoices(null)
-    const started = !now.lost && isInActiveGame(now.phase)
+    const started = !now.lost && playing(now.phase)
+    select.awaitingGameId = started && !!select.draftKey && !select.last?.gameId
     // What became of a select the client left open is found out from match history later.
     const unknown = now.lost
     const end = started ? 'game' : unknown ? 'client-closed' : 'left'
@@ -242,13 +371,13 @@ export class DraftAdviceRecordController {
           : `Draft advisor: queue=${select.queueId} no advice was reported end=${end}`
       )
     }
-    const recordId = select.recordId
-    if (!recordId || unknown) return
+    if (!select.draftKey || unknown) return
     void this._enqueue(async () => {
-      const row = await this._entities.findRecord(recordId)
+      // The first report may still be waiting for its database id when the game starts.
+      if (!select.recordId) return
+      const row = await this._entities.findRecord(select.recordId)
       if (!row || row.status !== 'open') return
       row.status = started ? 'pending' : 'no-game'
-      if (started && now.gameId > 0) row.gameId = now.gameId
       row.updatedAt = this._context.now()
       await this._entities.saveRecord(row)
       this._context.state.bumpRevision()
@@ -260,6 +389,39 @@ export class DraftAdviceRecordController {
     return this._select && this._select.endedAt === null ? this._select : null
   }
 
+  /** Only a current client session may authorize the key a window supplies. */
+  private _matchesSession(queueId: number, key?: string, snapshot?: DraftAdviceSnapshot) {
+    const live = this._liveSelect()
+    const session = currentDraftSession(this._context)
+    if (
+      !live ||
+      !session ||
+      !queueId ||
+      (live.queueId && live.queueId !== queueId) ||
+      (session.queueId > 0 && session.queueId !== queueId)
+    )
+      return false
+    if (key && key !== sanitizeDraftKey(draftKeyForSession(queueId, session))) return false
+    if (!snapshot) return true
+    if (
+      snapshot.gameId &&
+      (session.gameId > 0 || key === `${queueId}:0`) &&
+      session.gameId !== snapshot.gameId
+    )
+      return false
+    // With a reused provisional key, a late report from the previous draft cannot
+    // describe a lock while the current client's pick is still pending.
+    if (snapshot.pick.own && key === `${queueId}:0`) {
+      const picks = (session.actions ?? [])
+        .flat()
+        .filter(
+          (action) => action.actorCellId === session.localPlayerCellId && action.type === 'pick'
+        )
+      if (picks.length && !picks.some((action) => action.completed)) return false
+    }
+    return true
+  }
+
   /**
    * A window reports what its advisor shows in the champion select the client is in.
    * @returns whether it was stored
@@ -268,13 +430,18 @@ export class DraftAdviceRecordController {
     const key = sanitizeDraftKey(draftKey)
     const snapshot = sanitizeDraftAdviceSnapshot(advice)
     const owner = currentDraftJournalOwner(this._context)
-    const select = this._select
+    let select = this._select
     const now = this._context.now()
     if (
       !snapshot ||
       !key ||
       !owner ||
       !select ||
+      (select.endedAt === null && !this._matchesSession(snapshot.queueId, key, snapshot)) ||
+      (select.queueId > 0 && select.queueId !== snapshot.queueId) ||
+      (snapshot.mode === 'blind') !== (snapshot.queueId === 420 || snapshot.queueId === 440) ||
+      (select.last?.gameId && snapshot.gameId && select.last.gameId !== snapshot.gameId) ||
+      (select.startedGameId !== 0 && snapshot.gameId && select.startedGameId !== snapshot.gameId) ||
       select.owner.puuid !== owner.puuid ||
       select.owner.sgpServerId !== owner.sgpServerId ||
       // After the select only a last word about the same one is taken.
@@ -282,13 +449,25 @@ export class DraftAdviceRecordController {
         (select.draftKey !== key || now - select.endedAt > DRAFT_RECORD_LATE_REPORT_MS))
     )
       return Promise.resolve(false)
-    if (select.draftKey !== key) {
-      select.recordId = null
-      select.last = null
+    if (
+      select.endedAt === null &&
+      select.last &&
+      select.draftKey &&
+      ((select.interrupted && !canResume(select.draftKey, select.last, snapshot)) ||
+        (select.draftKey === key &&
+          key === `${snapshot.queueId}:0` &&
+          !isSameDraft(select.last, snapshot)))
+    ) {
+      // Same queue and same provisional key, but a different set of completed actions.
+      this._end(select, { phase: 'Matchmaking', lost: false })
+      select = this._select = selectFor(owner, snapshot.queueId)
     }
+    select.interrupted = false
+    select.queueId = snapshot.queueId
     select.draftKey = key
     // Kept for the log line whether or not there is a table to store it in.
-    select.last = mergeDraftAdvice(select.last, snapshot)
+    const latest = mergeDraftAdvice(select.last, snapshot)
+    select.last = latest
     if (!this._context.state.available) return Promise.resolve(false)
 
     return this._enqueue(async () => {
@@ -298,7 +477,7 @@ export class DraftAdviceRecordController {
         // only when everything the open row holds can still be part of this select.
         const open = await this._entities.findOpenRecord(owner, key, now - DRAFT_RECORD_REOPEN_MS)
         const kept = open ? readAdvice(open.advice) : null
-        if (open && kept && isSameDraft(kept, snapshot)) row = open
+        if (open && kept && canResume(key, kept, snapshot)) row = open
       }
       const created = !row
       row ??= Object.assign(new DraftAdviceRecordEntity(), {
@@ -314,25 +493,36 @@ export class DraftAdviceRecordController {
       // What is fixed once (the lists of my turns, the guess at my lock) is never overwritten
       // by a window that has started over and only knows how things stand now.
       const merged = mergeDraftAdvice(created ? null : readAdvice(row.advice), snapshot)
+      if ((row.gameId && merged.gameId && row.gameId !== merged.gameId) || row.status === 'done')
+        return false
+      row.draftKey = key
       row.updatedAt = now
       row.queueId = merged.queueId
       row.gameId = merged.gameId || row.gameId || null
       row.advice = JSON.stringify(merged)
       const saved = await this._entities.saveRecord(row)
-      if (this._select === select) {
-        select.recordId = saved.id
-        // What is stored is the most complete account of the select there is.
-        select.last = merged
+      // A provisional key can change while its first insert is in flight. Keep this
+      // select's id, without overwriting a newer report or a replacement select.
+      select.recordId = saved.id
+      if (select.last === latest) select.last = merged
+      if (created) {
+        await this._entities.pruneRecords()
+        this._context.state.bumpRevision()
       }
-      if (created) await this._entities.pruneRecords()
-      this._context.state.bumpRevision()
       return true
     }).then((done) => done === true)
   }
 
   /** What the advisor's first cards say, for the other windows; only during a champion select. */
   publishSummary(summary: unknown) {
-    this._context.live.setSummary(this._liveSelect() ? sanitizeDraftAdviceSummary(summary) : null)
+    const clean = sanitizeDraftAdviceSummary(summary)
+    if (
+      clean &&
+      (!this._matchesSession(clean.queueId) ||
+        (clean.mode === 'blind') !== (clean.queueId === 420 || clean.queueId === 440))
+    )
+      return
+    this._context.live.setSummary(clean)
   }
 
   /**
@@ -342,7 +532,8 @@ export class DraftAdviceRecordController {
    */
   setManualChoices(draftKey: unknown, choices: unknown) {
     const taken = this._liveSelect() ? sanitizeDraftManualChoices(draftKey, choices) : null
-    if (!taken) return false
+    if (!taken || !this._matchesSession(Number(taken.draftKey.split(':')[0]), taken.draftKey))
+      return false
     this._context.live.setChoices(taken)
     return true
   }
@@ -351,12 +542,18 @@ export class DraftAdviceRecordController {
   private _owners(): DraftJournalOwner[] {
     const owner = currentDraftJournalOwner(this._context)
     if (!owner) return []
-    return [
-      owner,
-      ...this._context.state.accounts
-        .filter((account) => account.linked)
-        .map(({ puuid }) => ({ puuid, sgpServerId: owner.sgpServerId }))
-    ]
+    return [owner, ...linkedDraftOwners(this._context)]
+  }
+
+  private _sameOwners(owners: DraftJournalOwner[]) {
+    const live = this._owners()
+    return (
+      live.length === owners.length &&
+      owners.every(
+        (owner, index) =>
+          owner.puuid === live[index].puuid && owner.sgpServerId === live[index].sgpServerId
+      )
+    )
   }
 
   /**
@@ -377,6 +574,7 @@ export class DraftAdviceRecordController {
   }
 
   private async _runCompletion(force: boolean) {
+    const login = this._login
     const { state, leagueClient, logger } = this._context
     const now = this._context.now()
     const owners = this._owners()
@@ -402,39 +600,52 @@ export class DraftAdviceRecordController {
               now - row.lookedAt >= draftOutcomeBackoff(row.attempts))
         )
       )) ?? []
-    if (!due.length) return
+    if (!due.length || this._login !== login) return
     this._lastCompletionAt = now
 
     for (const owner of owners) {
+      if (
+        login !== this._login ||
+        !this._sameOwners(owners) ||
+        this._lifetime.signal.aborted ||
+        isInActiveGame(leagueClient.data.gameflow.phase)
+      )
+        return
       const own = due.filter((row) => row.puuid === owner.puuid)
       if (!own.length) continue
       const count = own.some((row) => now - row.createdAt > DRAFT_OUTCOME_OLD_ROW_MS)
         ? DRAFT_OUTCOME_HISTORY_COUNT_OLD
         : DRAFT_OUTCOME_HISTORY_COUNT
       let games: DraftOutcomeGame[]
+      const request = new AbortController()
+      this._historyRequest = request
       try {
         // The network is asked beside the queue, and not for ever: the record of a champion
         // select that runs meanwhile must not wait for an answer that does not come.
         games = await withTimeLimit(
           DRAFT_OUTCOME_READ_TIMEOUT_MS,
           (signal) => this._client.loadHistory(owner.puuid, count, signal),
-          this._lifetime.signal
+          request.signal
         )
       } catch (error) {
         // Nothing was learnt, so this does not count as a look at any row.
-        if (!this._lifetime.signal.aborted)
+        if (!request.signal.aborted)
           logger.warn(
             `Match history for draft records was not read: ${describeDraftRequestFailure(error)}`
           )
         continue
+      } finally {
+        this._historyRequest = undefined
       }
-      await this._enqueue(() =>
-        this._applyHistory(
+      await this._enqueue(async () => {
+        if (login !== this._login || !this._sameOwners(owners) || this._lifetime.signal.aborted)
+          return
+        await this._applyHistory(
           owner,
           own.map((row) => row.id),
           games
         )
-      )
+      })
     }
   }
 
@@ -445,16 +656,47 @@ export class DraftAdviceRecordController {
     const all = (await this._entities.listRecords([owner])).toSorted(
       (a, b) => a.createdAt - b.createdAt || a.id - b.id
     )
-    const held = new Set(all.flatMap((row) => (row.gameId ? [row.gameId] : [])))
     let changed = false
+    // Older versions stored the first playing id as if the select itself had supplied
+    // it. Validate these hints before reserving games: a stale hint in a later row
+    // must not keep the preceding row from finding its own game.
+    const claims = new Map<number, number>()
+    for (const { gameId } of all) {
+      if (gameId) claims.set(gameId, (claims.get(gameId) ?? 0) + 1)
+    }
+    const waiting = new Set<number>()
+    for (const [index, row] of all.entries()) {
+      if (!ids.includes(row.id) || !row.gameId || row.status !== 'pending') continue
+      const advice = readAdvice(row.advice)
+      if (!advice || advice.gameId) continue
+      const matches = games.filter((game) => game.gameId === row.gameId)
+      const created = matches[0]?.gameCreation ?? matches[0]?.gameStartTimestamp
+      const dated = typeof created === 'number' && Number.isSafeInteger(created) && created > 0
+      if (
+        (claims.get(row.gameId) ?? 0) > 1 ||
+        (matches.length === 1 &&
+          dated &&
+          (!plausibleDraftStart(created, row.createdAt) ||
+            created >= (all[index + 1]?.createdAt ?? Infinity)))
+      ) {
+        row.gameId = null
+        changed = true
+      } else if (!dated) {
+        // No corroborating start yet. Never use a different game just because the
+        // service hasn't published the expected one.
+        waiting.add(row.id)
+      }
+    }
+    const held = new Set(all.flatMap((row) => (row.gameId ? [row.gameId] : [])))
     for (const [index, row] of all.entries()) {
       if (!ids.includes(row.id) || (row.status !== 'pending' && row.status !== 'open')) continue
+      const advice = readAdvice(row.advice)
       const game = matchDraftGame(
         {
           gameId: row.gameId,
           queueId: row.queueId,
           createdAt: row.createdAt,
-          ownPick: readAdvice(row.advice)?.pick.own ?? 0
+          ownPick: advice?.pick.own ?? 0
         },
         games,
         owner.puuid,
@@ -462,7 +704,11 @@ export class DraftAdviceRecordController {
         // select began (that one's game) nor a game another row already holds.
         { before: all[index + 1]?.createdAt ?? null, taken: held }
       )
-      const outcome = game ? readDraftOutcome(game, owner.puuid) : null
+      const originalId = advice?.gameId
+      const outcome =
+        game && !waiting.has(row.id) && (!originalId || game.gameId === originalId)
+          ? readDraftOutcome(game, owner.puuid)
+          : null
       if (game && outcome) {
         row.status = 'done'
         row.outcome = JSON.stringify(outcome)
@@ -498,7 +744,10 @@ export class DraftAdviceRecordController {
   async query(): Promise<DraftAdviceRecordDto[]> {
     if (!this._context.state.available) return []
     void this.complete()
-    const rows = (await this._enqueue(() => this._entities.listRecords(this._owners()))) ?? []
+    const login = this._login
+    const owners = this._owners()
+    const rows = (await this._enqueue(() => this._entities.listRecords(owners))) ?? []
+    if (login !== this._login || !this._sameOwners(owners)) return []
     return rows.flatMap((row) => {
       const advice = readAdvice(row.advice)
       return advice
@@ -506,6 +755,7 @@ export class DraftAdviceRecordController {
             {
               id: row.id,
               createdAt: row.createdAt,
+              ...(row.status === 'done' ? { completedAt: row.updatedAt } : {}),
               queueId: row.queueId,
               gameId: row.gameId,
               status: row.status,

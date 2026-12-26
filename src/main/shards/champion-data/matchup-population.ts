@@ -31,7 +31,13 @@
  *
  * 没有「更宽段位」的档：段位按用户选的来。
  */
-import type { MatchupPopulation } from '@shared/types/counter-intel'
+import type {
+  MatchupBuildResult,
+  MatchupChoice,
+  MatchupChoiceChange,
+  MatchupPatchComparison,
+  MatchupPopulation
+} from '@shared/types/counter-intel'
 
 import { isCompleteMatchupLoadout } from './matchup-build'
 
@@ -44,6 +50,90 @@ export const MATCHUP_WIDEN_REGION = 'global'
  * 样本集中在 30～70 场，19 场与 28 场之间是空档。取 30：比 20 只少 1 组，再高就把大半都挡掉了。
  */
 export const MATCHUP_WIDEN_MIN_GAMES = 30
+
+// last_items 是持有汇总，不能从排在第一位的装备推断购买顺序。
+const COMPARABLE_CHOICES: MatchupChoice[] = [
+  'runes',
+  'boots',
+  'core_items',
+  'summoner_spells',
+  'starter_items'
+]
+
+/** 仅在第一行有足够选择场次、确实排第一且无并列时对照。符文只比较基石和副系。 */
+function leadingChoice(
+  build: MatchupBuildResult,
+  section: MatchupChoice
+): MatchupChoiceChange | null {
+  if (!build.parsedSections.includes(section)) return null
+  const rows = build.overlay?.[section]
+  if (!Array.isArray(rows)) return null
+  const first = rows[0]
+  if (
+    !Number.isSafeInteger(first?.play) ||
+    first.play < MATCHUP_WIDEN_MIN_GAMES ||
+    !Number.isFinite(first.pick_rate) ||
+    first.pick_rate <= 0 ||
+    first.pick_rate > 1
+  )
+    return null
+  let runnerUpRate: number | undefined
+  for (const row of rows.slice(1)) {
+    if (
+      !Number.isFinite(row?.pick_rate) ||
+      row.play >= first.play ||
+      row.pick_rate >= first.pick_rate
+    )
+      return null
+    runnerUpRate = Math.max(runnerUpRate ?? 0, row.pick_rate)
+  }
+  let ids: number[]
+  if (section === 'runes') {
+    // rune_pages 的统计是同一基石与副系的合计，runes 的细分页没有这个口径。
+    if (!first.is_group_total || first.id !== first.primary_rune_ids?.[0]) return null
+    ids = [first.id, first.secondary_page_id]
+  } else {
+    if (!Array.isArray(first.ids) || first.ids.length === 0) return null
+    ids = [...first.ids]
+    // 核心装保留出装顺序。D/F 对调、出门装换格不算变化，重复消耗品仍按件数区分。
+    if (section !== 'core_items') ids.sort((a, b) => a - b)
+  }
+  return { section, ids, pickRate: first.pick_rate, runnerUpRate }
+}
+
+/** 两版先各自通过原有的对位与区块校验。对照结果不参与选档或写入，也不混用两版数据。 */
+export function compareMatchupPatches(
+  selected: MatchupBuildResult,
+  chosen: MatchupBuildResult
+): MatchupPatchComparison | undefined {
+  const version = selected.sourceVersion
+  const previous = chosen.population
+  if (
+    !selected.targetVerified ||
+    !chosen.targetVerified ||
+    !version ||
+    !previous?.version ||
+    previousPatchNumber(version) !== previous.version ||
+    chosen.sourceVersion !== previous.version ||
+    selected.myChampionId !== chosen.myChampionId ||
+    selected.opponentChampionId !== chosen.opponentChampionId ||
+    selected.position !== chosen.position ||
+    (selected.region || MATCHUP_WIDEN_REGION) !== previous.region ||
+    selected.tier !== previous.tier ||
+    (selected.meta?.play ?? 0) < MATCHUP_WIDEN_MIN_GAMES ||
+    (chosen.meta?.play ?? 0) < MATCHUP_WIDEN_MIN_GAMES
+  )
+    return undefined
+  const comparison: MatchupPatchComparison = { version, same: [], changed: [] }
+  for (const section of COMPARABLE_CHOICES) {
+    const before = leadingChoice(chosen, section)
+    const now = leadingChoice(selected, section)
+    if (!before || !now) continue
+    if (before.ids.join(',') === now.ids.join(',')) comparison.same.push(section)
+    else comparison.changed.push(now)
+  }
+  return comparison.same.length || comparison.changed.length ? comparison : undefined
+}
 
 /** 别的人群的一份答复够不够格顶替所选人群：通过校验、六项齐全、对位场次不少于下限。 */
 export function isUsableWidenedBuild(result: {
@@ -91,23 +181,19 @@ export function matchupWideningLadder(selected: {
   return rungs.slice(0, MATCHUP_WIDEN_MAX_RUNGS)
 }
 
-/** `16.24` → 16（赛季）；不是「数字.数字」的写法返回 null。 */
-function patchSeason(version: string): number | null {
-  const match = /^(\d+)\.(\d+)$/.exec(version.trim())
-  return match ? Number(match[1]) : null
+/**
+ * 必须既在列表里紧挨着、又是同赛季前一个补丁。缺档或乱序时不能把前两版甚至新版当成上一版。
+ */
+function previousPatchNumber(current: string): string | null {
+  const match = /^(\d+)\.(\d+)$/.exec(current)
+  if (!match || Number(match[2]) <= 1) return null
+  return `${match[1]}.${Number(match[2]) - 1}`
 }
 
-/**
- * 版本列表（OP.GG 由新到旧排列）里紧挨着 current 的上一个补丁。跨赛季不取：新赛季会大改装备和
- * 符文，上赛季的构筑可能已经不存在。current 不在列表里、已经是最旧的一个时返回 null。
- */
 export function previousMatchupPatch(versions: readonly unknown[], current: string): string | null {
   const index = versions.indexOf(current)
-  if (index < 0) return null
-  const previous = versions[index + 1]
-  if (typeof previous !== 'string' || previous === current) return null
-  const season = patchSeason(current)
-  return season !== null && patchSeason(previous) === season ? previous : null
+  const expected = previousPatchNumber(current)
+  return index >= 0 && versions[index + 1] === expected ? expected : null
 }
 
 /** 阶梯上的一档落到具体补丁；previous 档没有可用的上个补丁时返回 null。 */

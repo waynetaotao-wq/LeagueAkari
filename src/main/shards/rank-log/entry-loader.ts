@@ -4,7 +4,16 @@ import {
   type RankLogQueueType,
   normalizeRankLogLimit
 } from '@shared/shards/rank-log'
-import { type FindOptionsWhere, In, IsNull, LessThanOrEqual, Not } from 'typeorm'
+import {
+  type FindOptionsWhere,
+  In,
+  IsNull,
+  LessThan,
+  LessThanOrEqual,
+  MoreThan,
+  MoreThanOrEqual,
+  Not
+} from 'typeorm'
 
 import type { StorageMain } from '../storage'
 import { RankLogEntry } from '../storage/entities/RankLogEntry'
@@ -75,6 +84,36 @@ export class RankLogEntryLoader {
     return this._manager.findOne(RankLogEntry, { where: { ...owner, gameId } })
   }
 
+  /** An earlier unresolved reading may itself be delayed. Stop at the last identified
+   * game or the first non-game reading (baseline, gap, adjustment), whichever is newer. */
+  async attributionStart(owner: RankLogOwner, queueType: RankLogQueueType, observedAt: number) {
+    const before = { ...owner, queueType, observedAt: LessThan(observedAt) }
+    const anchor = await this._manager.findOne(RankLogEntry, {
+      where: [
+        { ...before, gameId: Not(IsNull()) },
+        { ...before, kind: Not('game') }
+      ],
+      order: { observedAt: 'DESC', id: 'DESC' }
+    })
+    return anchor && (anchor.gameId === null ? anchor.observedAt : anchor.occurredAt)
+  }
+
+  /** A later counter increment with a known game also bounds earlier pending readings.
+   * The game's end time is a strict limit, regardless of when the counters were seen. */
+  async nextGameEnd(owner: RankLogOwner, queueType: RankLogQueueType, observedAt: number) {
+    const next = await this._manager.findOne(RankLogEntry, {
+      where: {
+        ...owner,
+        queueType,
+        kind: 'game',
+        gameId: Not(IsNull()),
+        observedAt: MoreThan(observedAt)
+      },
+      order: { observedAt: 'ASC', id: 'ASC' }
+    })
+    return next?.occurredAt ?? Infinity
+  }
+
   findGames(owner: RankLogOwner, ids: number[]) {
     return this._manager.find(RankLogEntry, { where: { ...owner, gameId: In(ids) } })
   }
@@ -94,13 +133,12 @@ export class RankLogEntryLoader {
     })
   }
 
-  /** Whether some game row is still waiting for its champion, score and end time. */
-  async hasGamesWithoutFacts(owner: RankLogOwner) {
-    return (
-      (await this._manager.count(RankLogEntry, {
-        where: { ...owner, kind: 'game', gameId: Not(IsNull()), championId: IsNull() }
-      })) > 0
-    )
+  /** Recent changes may still be waiting for *either* a game id or the complete facts.
+   * A permanently unidentifiable change must not keep future games polling. */
+  hasGamesWithoutFacts(owner: RankLogOwner, since: number) {
+    return this._manager.exists(RankLogEntry, {
+      where: { ...owner, kind: 'game', observedAt: MoreThanOrEqual(since), championId: IsNull() }
+    })
   }
 
   save(entry: RankLogEntry) {

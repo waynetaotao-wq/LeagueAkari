@@ -442,6 +442,7 @@ describe('ChampionDataCounterIntel.getMatchupBuild', () => {
       version: '16.17'
     })
     expect(result.meta).toEqual({ play: 88, win: 42 })
+    expect(result.patchComparison).toBeUndefined()
     expect(result.targetVerified).toBe(true)
     expect(result.overlay?.summoner_spells).toEqual([
       { ids: [4, 14], play: 98, win: 44, pick_rate: 0.8991 }
@@ -954,6 +955,11 @@ describe('ChampionDataCounterIntel.getMatchupBuild, widening the population', ()
 
     expect(result.population).toEqual({ region: 'kr', tier: 'emerald_plus', version: '16.16' })
     expect(result.meta).toEqual({ play: 88, win: 42 })
+    expect(result.patchComparison).toEqual({
+      version: '16.17',
+      same: ['starter_items'],
+      changed: [{ section: 'summoner_spells', ids: [4, 14], pickRate: 0.8991 }]
+    })
     const overlay = result.overlay as Record<string, { ids?: number[]; play: number }[]>
     // The previous patch's own spells (4, 12), not the two the selected patch had verified (4, 14).
     expect(overlay.summoner_spells).toEqual([{ ids: [4, 12], play: 90, win: 45, pick_rate: 1 }])
@@ -998,6 +1004,7 @@ describe('ChampionDataCounterIntel.getMatchupBuild, widening the population', ()
 
     const first = await world.subject.getMatchupBuild(WIDE)
     expect(first).toMatchObject({ population: { version: '16.16' }, widenedBecause: 'refused' })
+    expect(first.patchComparison).toBeUndefined()
     expect(world.getChampion).toHaveBeenCalledTimes(4)
 
     // The refusal of the selected population has expired: it alone is asked again. It now has a
@@ -1006,7 +1013,12 @@ describe('ChampionDataCounterIntel.getMatchupBuild, widening the population', ()
     vi.setSystemTime(Date.now() + 5 * 60_000)
     expect(await world.subject.getMatchupBuild(WIDE)).toMatchObject({
       population: { region: 'kr', tier: 'emerald_plus', version: '16.16' },
-      widenedBecause: 'incomplete'
+      widenedBecause: 'incomplete',
+      patchComparison: {
+        version: '16.17',
+        same: ['starter_items'],
+        changed: [{ section: 'summoner_spells', ids: [4, 14], pickRate: 0.8991 }]
+      }
     })
     expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS, SELECTED])
 
@@ -1114,6 +1126,50 @@ describe('ChampionDataCounterIntel.getMatchupBuild, widening the population', ()
       sourceVersion: '16.16',
       population: { region: 'kr', tier: 'emerald_plus', version: '16.16' }
     })
+  })
+
+  it('drops the old fallback and refreshes the version list when latest rolls over', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const latest = { ...WIDE, version: null }
+    const world = createWorld({
+      'kr/emerald_plus/latest': 'refused',
+      [OWN_PREVIOUS]: 'complete',
+      [SELECTED]: 'complete'
+    })
+    expect((await world.subject.getMatchupBuild(latest)).sourceVersion).toBe('16.16')
+    // The selected sample expires before its ten-minute fallback. OP.GG now answers on 16.18.
+    vi.setSystemTime(Date.now() + 61_000)
+    world.getChampion
+      .mockResolvedValueOnce(response('16.18'))
+      .mockResolvedValueOnce(genericResponse('16.18'))
+    world.getVersions.mockResolvedValueOnce({ data: { data: ['16.18', '16.17'] } })
+    const updated = await world.subject.getMatchupBuild(latest)
+    expect(updated).toMatchObject({
+      version: null,
+      sourceVersion: '16.17',
+      population: { version: '16.17' },
+      patchComparison: { version: '16.18' }
+    })
+    expect(world.getVersions).toHaveBeenCalledTimes(2)
+    expect(world.asked()).toEqual([
+      'kr/emerald_plus/latest',
+      OWN_PREVIOUS,
+      'kr/emerald_plus/latest',
+      SELECTED
+    ])
+  })
+
+  it('recovers in a minute if the version list trails the already available patch', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const versions = ['16.16', '16.15']
+    const world = createWorld({ [SELECTED]: 'partial', [OWN_PREVIOUS]: 'complete' }, versions)
+    const own = await world.subject.getMatchupBuild(WIDE)
+    expect(own.population).toBeUndefined()
+    versions.unshift('16.17')
+    vi.setSystemTime(Date.now() + 61_000)
+    const refreshed = await world.subject.getMatchupBuild(WIDE)
+    expect(refreshed.population?.version).toBe('16.16')
+    expect(world.asked()).toEqual([SELECTED, OWN_PREVIOUS])
   })
 
   it('shares the requests of identical concurrent calls and lets a forced refresh ask again', async () => {

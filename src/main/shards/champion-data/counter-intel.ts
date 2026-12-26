@@ -32,6 +32,7 @@ import {
 } from './matchup-build'
 import {
   MATCHUP_WIDEN_MIN_GAMES,
+  compareMatchupPatches,
   isUsableWidenedBuild,
   matchupWideningLadder,
   previousMatchupPatch,
@@ -129,9 +130,12 @@ export class ChampionDataCounterIntel {
    * 走过一遍人群阶梯后的结论：换来的那份结果，或 null（没有一档够格 / 半路断了）。期间同一请求
    * 不再重走阶梯；所选人群仍然每次先问，它自己有了六项齐全的构筑就用它。
    */
-  private _widenMemo = new Map<string, CacheEntry<MatchupBuildResult | null>>()
+  private _widenMemo = new Map<
+    string,
+    CacheEntry<MatchupBuildResult | null> & { selected: MatchupBuildResult }
+  >()
   private _widenInflight = new Map<string, Promise<MatchupBuildResult>>()
-  private _versionsCache = new Map<string, CacheEntry<string[]>>()
+  private _versionsCache = new Map<string, CacheEntry<string[]> & { requested: string }>()
   private _versionsInflight = new Map<string, Promise<string[]>>()
   private _inflight = new Map<number, AbortController>()
   private _disposed = false
@@ -529,15 +533,25 @@ export class ChampionDataCounterIntel {
     requestedVersion: string | null,
     selected: MatchupBuildResult
   ): Promise<MatchupBuildResult> {
-    const key = this._matchupKey(params, {
+    // 「最新」跨补丁后，请求参数不变，但绝不能继承前一个补丁的阶梯结论或在途请求。
+    const requestKey = this._matchupKey(params, {
       region: params.region,
       tier: params.tier,
       version: requestedVersion
     })
+    const key = `${requestKey}|${selected.sourceVersion}`
     // 原因按这一次所选人群的答复写：记下来的那份可能是它还被拒绝时换来的，现在它已有了半套。
     const reason: MatchupWidenReason = selected.targetVerified ? 'incomplete' : 'refused'
-    const labelled = (chosen: MatchupBuildResult) =>
-      chosen.widenedBecause === reason ? chosen : { ...chosen, widenedBecause: reason }
+    const labelled = (chosen: MatchupBuildResult) => {
+      // 缓存中的构筑可以复用，但本次所选人群可能刚补齐了新的区块。
+      const cached = this._widenMemo.get(key)
+      if (cached?.selected === selected && cached.value === chosen) return chosen
+      return {
+        ...chosen,
+        widenedBecause: reason,
+        patchComparison: compareMatchupPatches(selected, chosen)
+      }
+    }
     const memo = this._widenMemo.get(key)
     if (!params.force && memo && memo.expiresAt > Date.now()) {
       return Promise.resolve(memo.value ? labelled(memo.value) : selected)
@@ -611,6 +625,8 @@ export class ChampionDataCounterIntel {
         },
         widenedBecause: reason
       }
+      const comparison = compareMatchupPatches(selected, chosen)
+      if (comparison) chosen.patchComparison = comparison
       break
     }
     deadline.clear()
@@ -632,7 +648,8 @@ export class ChampionDataCounterIntel {
       expiresAt: chosen
         ? (Number.isFinite(loadedAt) ? Math.min(loadedAt, now) : now) + MATCHUP_CACHE_TTL
         : now + MATCHUP_REJECT_TTL,
-      value: chosen
+      value: chosen,
+      selected
     })
     if (this._widenMemo.size > MATCHUP_CACHE_LIMIT) {
       const oldest = this._widenMemo.keys().next().value
@@ -644,7 +661,11 @@ export class ChampionDataCounterIntel {
   /** 某大区排位数据里紧挨着 current 的上个补丁（同赛季）；没有返回 null。版本列表记 10 分钟。 */
   private async _getPreviousMatchupPatch(region: string, current: string): Promise<string | null> {
     const cached = this._versionsCache.get(region)
-    if (cached && cached.expiresAt > Date.now()) {
+    if (
+      cached &&
+      cached.expiresAt > Date.now() &&
+      (cached.requested === current || cached.value.includes(current))
+    ) {
       return previousMatchupPatch(cached.value, current)
     }
     let pending = this._versionsInflight.get(region)
@@ -653,14 +674,19 @@ export class ChampionDataCounterIntel {
         .getVersions(this._toApiRegion(region), 'ranked')
         .then((response) => {
           const listed: unknown = response.data?.data
+          // 坏条目占住原来的位置，不能删去后把隔了几版的两项拼成相邻。
           const versions = Array.isArray(listed)
-            ? listed.filter((item): item is string => typeof item === 'string')
+            ? listed.map((item) => (typeof item === 'string' ? item : ''))
             : []
           // 空列表不是答复，不记；下次需要时再问。
-          if (versions.length > 0) {
+          if (versions.some(Boolean)) {
             this._versionsCache.set(region, {
-              expiresAt: Date.now() + MATCHUP_VERSIONS_CACHE_TTL,
-              value: versions
+              // 版本列表有时比对位接口更新晚，不能把漏掉新版本的结果锁十分钟。
+              expiresAt:
+                Date.now() +
+                (versions.includes(current) ? MATCHUP_VERSIONS_CACHE_TTL : MATCHUP_REJECT_TTL),
+              value: versions,
+              requested: current
             })
           }
           return versions

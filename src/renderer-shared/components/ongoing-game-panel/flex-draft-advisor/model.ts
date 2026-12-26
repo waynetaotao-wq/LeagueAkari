@@ -1,5 +1,6 @@
 import type { OngoingGameProviderValue } from '@renderer-shared/providers/ongoing-game/types'
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
+import { draftKeyForSession } from '@shared/shards/draft-journal'
 import {
   DRAFT_ROLES,
   type DraftRole,
@@ -17,6 +18,7 @@ import type {
 } from '@shared/types/league-client/champ-select'
 
 import { planBanSequence } from './ban-planner'
+import type { DraftLearning } from './learning'
 
 export { DRAFT_ROLES, type DraftRole, draftRole }
 export const MAX_CANDIDATES = 10
@@ -192,6 +194,8 @@ export interface PlayerHistory {
 }
 
 export interface TargetPool {
+  /** Top locked opponent's original weight, when it was recalibrated. */
+  originalProbability?: number
   /**
    * Scouted drafts: manual / client / assignment / history / unresolved (about a player).
    * Blind drafts: locked (the lane opponent has locked in), lane (nobody there yet: the lane's
@@ -211,6 +215,7 @@ export interface MatchupSample {
 }
 
 export interface PickAdvice extends PoolChampion {
+  personalShift?: number
   score: number | null
   outlook: 'favorable' | 'even' | 'unfavorable' | 'unknown'
   coverage: number
@@ -245,6 +250,7 @@ export interface CompositionAdvice {
 }
 
 export interface DraftRankingOptions {
+  learning?: DraftLearning | null
   context?: DraftContext
   selfRole?: DraftRole | null
   /** Client champion classes, not lane assignments or measured synergy statistics. */
@@ -269,6 +275,7 @@ export interface DraftRankingOptions {
 }
 
 export interface BanAdvice extends PoolChampion {
+  personalShift?: number
   player: DraftPlayer
   otherPlayers: DraftPlayer[]
   poolGames: number
@@ -446,7 +453,7 @@ function blindDraftContext(
   })
   const roster = [...session.myTeam, ...session.theirTeam]
   return {
-    key: `${queueId}:${session.id || session.gameId}:${game.selfPuuid}`,
+    key: `${draftKeyForSession(queueId, session)}:${game.selfPuuid}`,
     queueId,
     mode: 'blind',
     self: alliedSlot(self),
@@ -548,7 +555,7 @@ export function getDraftContext(
   const queueId = game.queryStage.gameInfo.queueId as DraftQueueId
   return {
     // Identities arrive incrementally within one session; they must not reset manual choices.
-    key: `${queueId}:${session.id || session.gameId}:${self.puuid}`,
+    key: `${draftKeyForSession(queueId, session)}:${self.puuid}`,
     queueId,
     mode: 'scouted',
     self: player(self),
@@ -1375,6 +1382,7 @@ function rankAvailableBans(
         context.banned.has(id) ||
         context.locked.has(id) ||
         context.allyIntents.has(id) ||
+        context.allyBanIntents.has(id) ||
         comfortable.includes(id)
       )
         continue
@@ -1402,9 +1410,18 @@ function rankAvailableBans(
         (1 + replacementGap + compositionScore * 4 + laneThreat)
       // Keep each contribution bounded before combining shared mains. This is utility,
       // not pick probability; the monotone transform preserves each player's ordering.
-      const score = value / (1 + value)
+      const personalShift =
+        lane?.known && options.learning
+          ? options.learning.ban(
+              id,
+              context.self.lockedChampionId || context.self.hoverChampionId
+            ) * laneWeights.get(player.puuid)!
+          : 0
+      const calibrated = value * (1 + personalShift)
+      const score = calibrated / (1 + calibrated)
       const row = {
         ...champion,
+        ...(personalShift ? { personalShift } : {}),
         player,
         poolGames: history.games,
         score,
@@ -1425,8 +1442,10 @@ function rankAvailableBans(
       )
       const championId = group[0].championId
       const allyCost = allyCostFor(championId)
+      const calibrated = group.find((row) => row.personalShift)
       const advice: BanAdvice = {
         ...group[0],
+        ...(calibrated ? { personalShift: calibrated.personalShift } : {}),
         // One unique champion can only be picked once: shared mains add bounded coverage.
         score: 1 - group.reduce((remaining, row) => remaining * (1 - row.score), 1),
         allyCost,
@@ -1555,6 +1574,22 @@ export function rankPicks(
             uncertainty * 0.35
           : null
       const familiarityScore = familiarity(candidate)
+      // Change only ranked champions the player has actually played. Each known matchup
+      // contributes in proportion to its draft weight. Missing evidence never earns a lift.
+      const personalShift =
+        matchupScore !== null &&
+        candidate.games > 0 &&
+        !candidate.suggested &&
+        !options.context?.self.lockedChampionId &&
+        options.learning
+          ? rows.reduce(
+              (sum, row) =>
+                row.winRate !== null
+                  ? sum + row.weight * options.learning!.pick(candidate.championId, row.championId)
+                  : sum,
+              0
+            )
+          : 0
       const composition = compositionAdvice(
         candidate.championId,
         options.context?.allies ?? [],
@@ -1581,7 +1616,11 @@ export function rankPicks(
         matchupScore,
         familiarityScore,
         composition,
-        score: matchupScore === null ? null : matchupScore + familiarityScore + composition.score
+        ...(personalShift ? { personalShift } : {}),
+        score:
+          matchupScore === null
+            ? null
+            : matchupScore + familiarityScore + composition.score + personalShift
       }
     })
     .sort(

@@ -110,7 +110,7 @@ export interface RankLpReading {
  * size (as a bucket of the difference), the rank after it, or the season counters after it.
  */
 export type RankLpNotificationDifference =
-  'sign' | `size:${string}` | 'tier' | 'division' | 'points' | 'counters'
+  'sign' | `size:${string}` | 'tier' | 'division' | 'points' | 'counters' | 'placements'
 
 function sizeBucket(difference: number) {
   let from = 1
@@ -139,8 +139,10 @@ export function compareRankLpNotification(
         : `size:${sizeBucket(Math.abs(notification.lpDelta - reading.lpDelta))}`
     )
   }
-  // 定位赛期间客户端给的段位是临时的，两边都不拿来比。
-  if (!notification.provisional && reading.provisional !== true && reading.tier) {
+  // 两边都在定位时才跳过段位核对。单边定位会让本来不同的段位看似相等。
+  if (reading.provisional !== null && reading.provisional !== notification.provisional) {
+    differences.push('placements')
+  } else if (!notification.provisional && reading.tier) {
     const tier = reading.tier.toUpperCase()
     if (notification.tier !== tier) differences.push('tier')
     else if (!isApexTier(tier) && notification.division !== (reading.division ?? '').toUpperCase())
@@ -169,6 +171,7 @@ export function rankLpNotificationConfirms(
   return (
     reading.wins !== null &&
     reading.losses !== null &&
+    reading.provisional !== null &&
     compareRankLpNotification(notification, reading).length === 0
   )
 }

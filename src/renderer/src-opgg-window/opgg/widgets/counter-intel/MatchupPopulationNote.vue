@@ -7,18 +7,41 @@
   <div
     role="note"
     :title="t('opgg.matchup.widenedHint')"
-    class="text-[11px] leading-snug wrap-anywhere break-keep text-amber-600 dark:text-amber-400"
+    class="text-[11px] leading-snug wrap-anywhere break-keep text-amber-800 dark:text-amber-400"
   >
     <div>{{ text }}</div>
-    <div v-if="unchecked && variant === 'panel'">{{ t('opgg.matchup.unchecked') }}</div>
+    <template v-if="variant === 'panel'">
+      <div v-if="omittedItems">{{ t('opgg.matchup.omittedItems') }}</div>
+      <div v-if="check && check !== 'known'">{{ t(checkMessages[check]) }}</div>
+      <template v-else-if="comparison">
+        <div v-for="choice in comparison.changed" :key="choice.section">
+          {{ changeText(choice, comparison.version) }}
+        </div>
+        <div v-if="expanded && comparison.same.length" class="text-[#666666] dark:text-[#b2b2b2]">
+          {{
+            t('opgg.matchup.sameChoices', {
+              version: comparison.version,
+              choices: formatChoices(comparison.same)
+            })
+          }}
+        </div>
+      </template>
+    </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import type { MatchupPopulation, MatchupWidenReason } from '@shared/types/counter-intel'
+import type {
+  MatchupChoice,
+  MatchupChoiceChange,
+  MatchupPatchComparison,
+  MatchupPopulation,
+  MatchupWidenReason
+} from '@shared/types/counter-intel'
 import { useTranslation } from 'i18next-vue'
 import { computed } from 'vue'
 
+import type { LoadoutIdCheck } from '../../matchup-overlay'
 import { type MatchupPopulationLike, formatMatchupPopulation } from '../../matchup-population'
 
 // [lolps] 对位数据不是来自所选人群时的标注：对位面板里写明所选人群为什么没用上、数据取自哪里；
@@ -28,7 +51,11 @@ const {
   selected,
   variant = 'panel',
   reason = 'refused',
-  unchecked = false
+  check,
+  omittedItems = false,
+  comparison,
+  choiceName,
+  expanded = false
 } = defineProps<{
   /** 这份对位数据实际属于的人群。 */
   population: MatchupPopulation
@@ -40,14 +67,40 @@ const {
    * 的数据，但凑不齐自动配置要的六项。
    */
   reason?: MatchupWidenReason
-  /**
-   * 这份（上个补丁的）构筑里有客户端当前资料查不到的符文或装备：面板里加一句说明它只展示、
-   * 没有交给自动配置。
-   */
-  unchecked?: boolean
+  check?: LoadoutIdCheck | null
+  omittedItems?: boolean
+  comparison?: MatchupPatchComparison
+  choiceName?: (change: MatchupChoiceChange) => string
+  expanded?: boolean
 }>()
 
 const { t } = useTranslation()
+
+const checkMessages = {
+  pending: 'opgg.matchup.waitingForClient',
+  unknown: 'opgg.matchup.unchecked',
+  itemUnavailable: 'opgg.matchup.itemUnavailable',
+  runeUnavailable: 'opgg.matchup.runeUnavailable',
+  spellUnavailable: 'opgg.matchup.spellUnavailable'
+} satisfies Record<Exclude<LoadoutIdCheck, 'known'>, string>
+
+function formatChoices(choices: MatchupChoice[]) {
+  return choices.map((choice) => t(`opgg.matchup.choices.${choice}`)).join(' · ')
+}
+
+function changeText(choice: MatchupChoiceChange, version: string) {
+  const choices = formatChoices([choice.section])
+  const name = choiceName?.(choice)
+  if (!name) return t('opgg.matchup.differentChoices', { version, choices })
+  const percent = (rate: number) => `${(rate * 100).toFixed(2)}%`
+  return t(choice.runnerUpRate === undefined ? 'opgg.matchup.topPick' : 'opgg.matchup.topTwo', {
+    version,
+    choices,
+    name,
+    rate: percent(choice.pickRate),
+    second: choice.runnerUpRate === undefined ? '' : percent(choice.runnerUpRate)
+  })
+}
 
 const text = computed(() => {
   const from = formatMatchupPopulation(t, population, selected.version ?? null)

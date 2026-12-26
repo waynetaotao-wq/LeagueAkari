@@ -1,4 +1,5 @@
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
+import { isDraftAccountId, matchesDraftSeat } from '@shared/shards/draft-journal'
 import {
   ONGOING_GAME_BLIND_DRAFT_QUEUES,
   ONGOING_GAME_DRAFT_HISTORY_QUEUES,
@@ -77,7 +78,8 @@ export class OngoingGameDraftHistoryLoader {
       !session ||
       session.isSpectating ||
       session.isCustomGame ||
-      session.myTeam.length !== 5 ||
+      !self ||
+      !matchesDraftSeat(session, self) ||
       // An anonymous draft reads nobody on the other side, so their seats need not be listed.
       (ONGOING_GAME_BLIND_DRAFT_QUEUES.includes(stage.gameInfo.queueId)
         ? session.theirTeam.length > 5
@@ -93,8 +95,6 @@ export class OngoingGameDraftHistoryLoader {
     if (blind) {
       // Solo/duo and flex: the opponents are anonymous (and in solo/duo the teammates too).
       // Only the local player's own history is read; no hidden identity is looked up.
-      if (!self || !session.myTeam.some((member) => member.cellId === session.localPlayerCellId))
-        return null
       players = [self]
     } else {
       const visible = [...session.myTeam, ...session.theirTeam].filter(
@@ -113,9 +113,9 @@ export class OngoingGameDraftHistoryLoader {
       const publicIds = visible
         .map((member) => member.puuid)
         .filter((puuid, _, all) => all.indexOf(puuid) === all.lastIndexOf(puuid))
-      if (!publicIds.includes(self!)) return null
+      if (!publicIds.includes(self)) return null
       players = [
-        self!,
+        self,
         ...session.theirTeam.map((member) => member.puuid),
         ...session.myTeam.filter((member) => member.puuid !== self).map((member) => member.puuid)
       ].filter((puuid) => publicIds.includes(puuid))
@@ -126,12 +126,12 @@ export class OngoingGameDraftHistoryLoader {
     const server = sgp.state.availability?.sgpServerId
     const seated = new Set([...session.myTeam, ...session.theirTeam].map((member) => member.puuid))
     const linked =
-      self && server
+      server && !/^TENCENT_?$/i.test(server.trim())
         ? (this._context.draftOwnAccountLinks?.accounts ?? [])
             .filter(
               (account) =>
                 account.sgpServerId === server &&
-                Boolean(account.puuid) &&
+                isDraftAccountId(account.puuid) &&
                 account.puuid !== self &&
                 !seated.has(account.puuid)
             )

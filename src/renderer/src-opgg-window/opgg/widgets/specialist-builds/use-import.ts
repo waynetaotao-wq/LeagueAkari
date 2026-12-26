@@ -99,6 +99,29 @@ export function useSpecialistImport(input: ImportInputs) {
   const held = shallowRef<Partial<Record<Slot, true>>>({})
   const released = shallowRef<Partial<Record<Slot, HandBack>>>({})
   const retry = ref(0)
+  function forgetLoadout() {
+    attempts.value = {}
+    held.value = {}
+    for (const slot of slots) {
+      delete confirmed[slot]
+      delete submitted[slot]
+    }
+  }
+  // Trading away Zed can replace both slots with the new champion's loadout. Returning
+  // to Zed must recheck the client. Missing seats and disconnects are not trades. Keep
+  // prior hand-backs for the draft: only the user can reclaim a released slot.
+  watch(
+    () => {
+      const session = league.champSelect.session
+      const seat = session?.myTeam.find((p) => p.cellId === session.localPlayerCellId)
+      if (!league.isConnected || !seat || (seat.puuid && seat.puuid !== player.value)) return null
+      return seat.championId
+    },
+    (champion) => {
+      if (champion && champion > 0 && champion !== 238) forgetLoadout()
+    },
+    { flush: 'sync' }
+  )
   watch(
     [player, () => input.draft.value?.identity],
     ([id, identity]) => {
@@ -111,13 +134,8 @@ export function useSpecialistImport(input: ImportInputs) {
         return
       }
       owner = { player: id, identity }
-      attempts.value = {}
-      held.value = {}
+      forgetLoadout()
       released.value = {}
-      for (const slot of slots) {
-        delete confirmed[slot]
-        delete submitted[slot]
-      }
     },
     { flush: 'sync', immediate: true }
   )
@@ -202,6 +220,22 @@ export function useSpecialistImport(input: ImportInputs) {
       allowed,
       sample,
       level,
+      // A client catalogue can be replaced while a version or page read is pending.
+      // Only changes to the rows used by this particular game invalidate that read.
+      allowed.includes('runes') &&
+        [game.primaryStyle, game.secondaryStyle].map((id) => {
+          const tree = styles[id]
+          return [
+            tree?.id,
+            tree?.allowedSubStyles,
+            tree?.slots?.map((row) => [row.type, row.perks])
+          ]
+        }),
+      allowed.includes('spells') &&
+        game.spells.map((id) => {
+          const spell = spells[id]
+          return [spell?.id, spell?.gameModes, spell?.summonerLevel]
+        }),
       allowed.includes('spells') ? flash.value : null,
       flow.map?.perPositionDisallowedSummonerSpells,
       flow.map?.perPositionRequiredSummonerSpells,
@@ -236,9 +270,18 @@ export function useSpecialistImport(input: ImportInputs) {
   function reapply(page?: PageChoice) {
     if (!display.value.retry || !requestKey.value) return
     if (page && !display.value.choices?.includes(page)) return
+    const state = ready.value
+    if (!state || typeof state === 'string') return
+    // Reclaim only the slots being retried, synchronously. The general writer can be
+    // waiting on a read in the same queue. Waiting until submit lets it write first.
+    const retained = { ...released.value }
     const next = { ...attempts.value }
-    if (page) delete next.runes
-    else for (const slot of enabled.value) delete next[slot]
+    for (const slot of state.allowed) {
+      if (page && slot !== 'runes') continue
+      delete retained[slot]
+      delete next[slot]
+    }
+    released.value = retained
     requestedPage = page
     attempts.value = next
     retry.value++
@@ -309,10 +352,10 @@ export function useSpecialistImport(input: ImportInputs) {
                 current,
                 signal: AbortSignal.any([cancel.signal, limit.signal]),
                 previous: explicit ? {} : { ...confirmed },
-                submitted: { ...submitted },
+                submitted: explicit ? {} : { ...submitted },
                 onSubmit: (slot, expected) => {
                   if (!current()) return
-                  submitted[slot] = expected
+                  if (expected) submitted[slot] = expected
                   hold(slot)
                   // If this request is interrupted and the previous target comes back, its
                   // old success no longer proves what is in the client.
@@ -460,9 +503,11 @@ export function useSpecialistImport(input: ImportInputs) {
         league.champSelect.session?.id ?? '',
         league.champSelect.session?.gameId ?? 0,
         !!released.value.runes,
-        !!released.value.spells
+        !!released.value.spells,
+        held.value
       ] as const,
-    ([sessionId, gameId, runes, spells]) => handBackZed99({ sessionId, gameId, runes, spells }),
+    ([sessionId, gameId, runes, spells, kept]) =>
+      handBackZed99({ sessionId, gameId, runes, spells }, kept),
     { immediate: true, flush: 'sync' }
   )
   onScopeDispose(() => handBackZed99(null))

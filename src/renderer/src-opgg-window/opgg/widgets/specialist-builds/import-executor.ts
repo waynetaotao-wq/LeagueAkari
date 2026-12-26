@@ -1,4 +1,8 @@
 import { AKARI_NO_RETRY_HEADER } from '@shared/akari-protocol/namespace'
+import {
+  editableRunePage as editable,
+  runeContentKey as pageKey
+} from '@shared/shards/auto-champ-config/rune-page'
 import type { SpecialistGame } from '@shared/shards/specialist-builds'
 import type { ChampSelectSession, MySelection } from '@shared/types/league-client/champ-select'
 import type { Style, SummonerSpell } from '@shared/types/league-client/game-data'
@@ -22,7 +26,6 @@ import {
 } from './import-rules'
 
 type Pair = Pick<MySelection, 'spell1Id' | 'spell2Id'>
-type Page = NonNullable<ReturnType<typeof runePage>>
 export interface PageChoice {
   id: number
   name: string
@@ -48,7 +51,8 @@ export interface ImportRequest {
   enabled: Slot[]
   previous: Partial<Record<Slot, string>>
   submitted?: Partial<Record<Slot, string>>
-  onSubmit?: (slot: Slot, expected: string) => void
+  /** Creating a page may also select it. Its id is only known after the reply. */
+  onSubmit?: (slot: Slot, expected?: string) => void
   onResult?: (slot: Slot, result: SlotResult) => void
   signal: AbortSignal
   current: () => boolean
@@ -62,32 +66,8 @@ function spellKey(pair: Pair) {
   return [pair.spell1Id, pair.spell2Id].join(',')
 }
 
-function pageKey(page: Page) {
-  // The client can return secondary perks in slot order instead of selection order.
-  const ids = page.selectedPerkIds
-  return [
-    page.primaryStyleId,
-    page.subStyleId,
-    ...ids.slice(0, 4),
-    ...ids.slice(4, 6).sort((a, b) => a - b),
-    ...ids.slice(6)
-  ].join(',')
-}
-
 function currentKey(page: PerkPage) {
-  return `${page.id}/${pageKey(page)}`
-}
-
-function editable(page: PerkPage) {
-  return (
-    Number.isSafeInteger(page.id) &&
-    page.id > 0 &&
-    page.isEditable === true &&
-    page.isTemporary === false &&
-    page.isRecommendationOverride === false &&
-    !page.quickPlayChampionIds?.length &&
-    !(page.recommendationChampionId > 0)
-  )
+  return JSON.stringify([page.id, page.name, pageKey(page)])
 }
 
 function dedicated(page: PerkPage) {
@@ -180,8 +160,10 @@ export async function importLoadout(
         ? data
         : null
     }
-    const [selection, valid] = await Promise.all([read(), validDraft()])
-    if (!current() || !selection || !valid) return { outcome: 'changed' }
+    if (!(await validDraft())) return { outcome: 'changed' }
+    // Read last. An earlier spell snapshot can go stale while checking a slow draft.
+    const selection = await read()
+    if (!current() || !selection) return { outcome: 'changed' }
     const desired = spellPair(
       game,
       request.spells,
@@ -195,7 +177,7 @@ export async function importLoadout(
     const confirmed = spellKey(desired)
     if (spellKey(selection) === confirmed) return { outcome: 'same', confirmed }
     if (
-      previous.spells &&
+      (previous.spells || request.submitted?.spells) &&
       previous.spells !== spellKey(selection) &&
       request.submitted?.spells !== spellKey(selection)
     )
@@ -240,7 +222,7 @@ export async function importLoadout(
       return { outcome: 'same', confirmed: currentKey(active) }
     }
     if (
-      previous.runes &&
+      (previous.runes || request.submitted?.runes) &&
       (!active ||
         (previous.runes !== currentKey(active) &&
           (!dedicated(active) || request.submitted?.runes !== currentKey(active))))
@@ -268,17 +250,19 @@ export async function importLoadout(
     if (!page) {
       if (!(await validDraft()) || !current()) return { outcome: 'changed' }
       writing()
+      request.onSubmit?.('runes')
       const { data: added } = await http.post<PerkPage>(pagesPath, body, writeOptions)
       if (!current()) return { outcome: 'changed' }
       if (!dedicated(added)) return { outcome: 'unconfirmed' }
       page = added
-      if (page.current) request.onSubmit?.('runes', `${page.id}/${desired}`)
+      if (page.current) request.onSubmit?.('runes', JSON.stringify([page.id, pageName, desired]))
     }
     if (replacement || !matches(page)) {
       // The user may edit, rename or switch the page while the client is responding.
       // Check the entire chosen page again immediately before overwriting it.
-      const [fresh, valid] = await Promise.all([read(), validDraft()])
-      if (!valid || !current()) return { outcome: 'changed' }
+      if (!(await validDraft())) return { outcome: 'changed' }
+      const fresh = await read()
+      if (!current()) return { outcome: 'changed' }
       const same = fresh.filter((p) => p.id === page.id)
       if (
         same.length !== 1 ||
@@ -296,15 +280,16 @@ export async function importLoadout(
       )
         return { outcome: 'edited' }
       writing()
-      request.onSubmit?.('runes', `${page.id}/${desired}`)
+      request.onSubmit?.('runes', JSON.stringify([page.id, pageName, desired]))
       await http.put(`${pagesPath}/${page.id}`, { ...body, id: page.id }, writeOptions)
       if (!current()) return { outcome: 'changed' }
     }
     if (!page.current) {
       // Never activate a partial, renamed, or manually edited page. The current selection
       // may also have changed while the client saved the dedicated page.
-      const [updated, valid] = await Promise.all([read(), validDraft()])
-      if (!valid || !current()) return { outcome: 'changed' }
+      if (!(await validDraft())) return { outcome: 'changed' }
+      const updated = await read()
+      if (!current()) return { outcome: 'changed' }
       const saved = updated.find((p) => p.id === page.id)
       if (!saved || !dedicated(saved) || !matches(saved)) return { outcome: 'unconfirmed' }
       if (
@@ -317,7 +302,7 @@ export async function importLoadout(
         if (now?.id !== active?.id || (now && active && currentKey(now) !== currentKey(active)))
           return { outcome: 'edited' }
         writing()
-        request.onSubmit?.('runes', `${page.id}/${desired}`)
+        request.onSubmit?.('runes', JSON.stringify([page.id, pageName, desired]))
         await http.put('/lol-perks/v1/currentpage', page.id, writeOptions)
       }
     }

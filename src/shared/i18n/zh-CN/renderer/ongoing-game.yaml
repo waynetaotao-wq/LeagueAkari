@@ -10,8 +10,8 @@ ongoingGame:
       withSolo: '{{mode}}+单排'
     samples: '可见对手 {{visible}}/5 · {{players}} 人有近期有效样本'
     blindSamples: '对手身份不可见 · 按版本统计和你近 {{count}} 场排位的英雄池给建议'
-    blindSamplesEmpty: 对手身份不可见 · 按版本统计给建议；还没读到你的排位英雄池
-    blindSamplesNone: 对手身份不可见 · 按版本统计给建议；近 90 天没有读到你的排位对局
+    blindSamplesEmpty: 对手身份不可见 · 等待近期英雄池
+    blindSamplesNone: 对手身份不可见 · 近期英雄池没有可用样本
     chooseOpponentChampion: 指定对位英雄
     blindBanBasis: 按对你英雄池的威胁排序 · 你自己只禁一个
     blindBanBasisStrength: 按版本强势排序 · 你自己只禁一个
@@ -28,19 +28,59 @@ ongoingGame:
     blindNoBans: 没有明显值得禁的英雄；可以按自己的习惯禁。
     metaLoading: 正在读取版本统计…
     metaFailed: 版本统计没有读到，暂时给不出建议
-    suggestedPick: 版本强势参考 · 你近期没在这路玩过
-    masteryPick: '成就点数 {{wan}} 万 · 近期排位没在这路玩'
+    suggestedPick: 版本参考 · 近期英雄池无该路样本
+    masteryPick: '成就点数 {{wan}} 万 · 近期英雄池无该路样本'
     linkedEvidence: '含另外 {{accounts}} 个号的 {{games}} 局'
     linkedEvidenceWithMastery: '含另外 {{accounts}} 个号的 {{games}} 局，另有 {{masteryOnly}} 个号只算了成就点数'
-    linkedEvidenceMasteryOnly: '另外 {{masteryOnly}} 个号近期没有排位对局，只算了成就点数'
-    linkedEvidenceNone: '已勾选的 {{ticked}} 个号近期没有可用的排位对局'
+    linkedEvidenceMasteryOnly: '另有 {{masteryOnly}} 个号仅向近期英雄池补充成就点数'
+    linkedEvidenceNone: '已勾选的 {{ticked}} 个号没有向近期英雄池补充对局'
     accounts:
       button: 我的其他号
       buttonLinked: '我的其他号 · 已勾 {{count}}'
       title: 这些也是我的号
-      hint: 勾选后，这个号的排位战绩和成就点数会和当前账号合在一起，算作你自己的英雄池。只列出在这台电脑上登录过、和当前账号同一大区的号；程序不会自己认定哪些号是同一个人。取消勾选立即生效。
+      hint: 只勾选你自己的号。勾选后合并英雄池、成就点数和选人成绩单。开启个人学习时，也会参考这些号的同模式战绩和本人复盘档案。这里只列出在本机登录过的同区账号，取消勾选立即生效。
       lastSeen: '最近登录 {{date}}'
       anonymous: '账号 {{index}}'
+    learning:
+      title: 个人学习
+      tag: 已参考个人历史
+      pick: 选人
+      ban: 禁用
+      opponent: 对位
+      off: 已关闭
+      offHint: 当前沿用原有排序。关闭后仍会记录选人和赛果，以便查看成绩单。
+      wait: 等待战绩
+      waitHint: 需确定位置，并读到同队列、同位置的有效对局。暂时沿用原有排序。
+      error: 未能保存，请重试
+      applied: '本次微调 · {{items}}'
+      ready: '同位置 {{count}} 局 · 当前无须调整'
+      progress: '已检验 {{tested}} / {{needed}} 局'
+      tested: '最近检验 {{count}} 局'
+      errorPair: '回放试算误差 {{before}} → {{after}}'
+      using: '我用它打本路 {{wins}} 胜 {{losses}} 负'
+      facing: '我对线它 {{wins}} 胜 {{losses}} 负'
+      showing: '我用{{champion}}对线 {{wins}} 胜 {{losses}} 负'
+      pair: '我对{{champion}} {{wins}} 胜 {{losses}} 负'
+      gold: '10 分钟经济差中位数 {{gold}}（{{count}} 局）'
+      archive: '其中 {{count}} 局可查 10 分钟经济差。至少 3 局才显示中位数，确定对位后只看这组英雄。'
+      higher: '{{champion}} ↑'
+      lower: '{{champion}} ↓'
+      change: '{{champion}} {{before}}% → {{after}}%'
+      needs:
+        pick: 需要常用英雄和其他选择或对位作比较。
+        ban: 需要多次实际遇到同一对位英雄。
+        opponent: 需要锁定前的自动推测和赛后确认的对位。
+      brief:
+        collecting: '同位置 {{count}} 局 · 积累样本'
+        checking: '同位置 {{count}} 局 · 检验中'
+        paused: '同位置 {{count}} 局 · 已回退'
+      status:
+        collecting: 积累样本
+        checking: 检验中
+        active: 整体验证通过
+        paused: 已回退
+      scope: '近 90 天同队列、同位置 {{count}} 局，含已勾选账号，最多 300 局。选人和禁用看实际交手的胜负，对位看锁定前的猜测准不准。成绩单只统计选人记录。'
+      method: '每局只参考此前已结束的比赛。近 45 天整体至少检验 8 局，具体英雄、组合或把握区间至少检验 4 局，误差下降且近期稳定才微调。箭头表示评分变化。卡片胜率来自公开统计，回放误差降低不保证胜率提高。'
     scoreboard:
       title: 建议准不准
       empty: 还没有记录。从这一版起，每次单双、灵活、五排、Clash 的选人都会记一条，打完自动补上结果。
@@ -56,7 +96,7 @@ ongoingGame:
       inside: 选了建议里的英雄，赢了
       outside: 选了建议外的英雄，赢了
       openBans: 建议禁但没人禁的英雄，被对面选了
-      note: 这里只是把存下来的记录数一数，不会据此自动调整任何建议。次数少的时候，差二十个点都可能只是运气，所以不到门槛不写百分比。
+      note: 按实际选人记录统计，样本不足时只显示次数。建议内外的胜负差不能说明用了建议能多赢多少。
       recent: 最近几次选人
       columns:
         time: 时间
@@ -175,18 +215,24 @@ ongoingGame:
     picks: 我的选人参考
     lockedPick: 我的已锁英雄
     pickBasis: 熟练度 · 对位英雄池 · 阵容参考
+    lead:
+      close: '{{first}} 和 {{second}} 评分接近，按手感选就好。'
+      matchup: '{{first}} 排在 {{second}} 前面，主要因为对位评分更高。'
+      practice: '{{first}} 排在 {{second}} 前面，主要因为你用得更熟。'
+      team: '{{first}} 排在 {{second}} 前面，主要因为更适合当前阵容。'
+      personal: '{{first}} 排在 {{second}} 前面，个人学习是主要原因。'
     coverage: '对位数据覆盖 {{rate}}%'
     loading: 正在读取对位统计…
     updating: 继续补齐最新统计…
     insufficient: 对位数据不足，暂不排名
-    familiarGames: '近期 {{mode}} {{count}} 场'
-    noRoleHistory: '暂无该位置 {{mode}} 记录'
-    versus: '对{{champion}}胜率 {{rate}}% / {{count}} 场'
+    familiarGames: '近期{{mode}} {{count}} 场'
+    noRoleHistory: '近期 {{mode}} 英雄池无该路样本'
+    versus: '对{{champion}} · 公开胜率 {{rate}}% / {{count}} 场'
     outlook:
       favorable: 已知对位偏有利
       even: 已知对位接近均势
       unfavorable: 已知对位偏不利
-    noFavorablePick: 当前候选未见明显有利选择，排序仅供相对取舍；可调整熟练英雄池。
+    noFavorablePick: 目前没有明显优势对位，可以调整英雄池。
     watchOut: '重点留意 {{champion}}'
     chooseRoleHint: 位置尚未确定，请先选择自己的位置。
     choosePoolHint: 该位置的常玩英雄不足，或暂无可选英雄。

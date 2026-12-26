@@ -1222,11 +1222,35 @@ describe('Zed99 hands a slot back to the general auto-config', () => {
         const [choice] = m.display.value.choices!
         expect(choice).toMatchObject({ id: 8, name: 'Keep' })
         m.reapply(choice)
+        // A generic job that is still waiting on the client must see the click before
+        // Zed99's queued job can start, even when its next request is delayed.
+        expect(m.handedBack()).toEqual(reported(false, false))
+        expect(m.display.value.retry).toBe(false)
         await pass()
         expect(m.display.value.report.runes).toBe('applied')
         expect(m.display.value.handedBack).toEqual({})
         expect(m.handedBack()).toEqual(reported(false, false))
         expect(c.pages[0].name).toBe(pageName)
+      }
+    )
+  })
+
+  it('hands a reclaimed slot back again if the explicit retry also fails before submission', async () => {
+    const c = client()
+    c.state.version = 'unknown'
+    await during(
+      () => mount(c),
+      async (m) => {
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('unknownPatch'))
+        c.state.version = '16.26'
+        m.reapply()
+        expect(m.handedBack()).toEqual(reported(false, false))
+        await pass(300)
+        expect(m.display.value.handedBack).toEqual({})
+        await pass()
+        expect(m.display.value.handedBack).toEqual(both('wrongPatch'))
+        expect(c.writes).toHaveLength(0)
       }
     )
   })
@@ -1980,6 +2004,45 @@ describe('Zed99 import and readback through the client', () => {
     expect((await c.run()).spells?.outcome).toBe('applied')
     c.selection.spell1Id = 14
     expect((await c.run()).spells?.outcome).toBe('edited')
+    expect(c.writes).toHaveLength(2)
+  })
+
+  it('protects edits after the first submission even before an initial readback was confirmed', async () => {
+    const c = client()
+    c.request.enabled = ['spells']
+    const submitted: ImportRequest['previous'] = {}
+    c.request.onSubmit = (slot, value) => {
+      submitted[slot] = value
+    }
+    c.state.losePatch = true
+    expect((await c.run()).spells?.outcome).toBe('unconfirmed')
+    c.request.submitted = submitted
+    c.request.game = { ...game, spells: [4, 12] }
+    c.state.losePatch = false
+    c.selection.spell1Id = 12
+    expect((await c.run()).spells?.outcome).toBe('edited')
+    expect(c.writes).toHaveLength(1)
+  })
+
+  it('keeps a manual spell change made while the draft was being checked', async () => {
+    const c = client()
+    c.request.enabled = ['spells']
+    c.request.previous = { spells: '4,14' }
+    c.state.onRead = (url) => {
+      if (url.endsWith('/session')) c.selection.spell2Id = 12
+    }
+    expect((await c.run()).spells?.outcome).toBe('edited')
+    expect(c.writes).toEqual([])
+  })
+
+  it('keeps a page renamed after a confirmed import when the opponent changes', async () => {
+    const c = client()
+    c.request.enabled = ['runes']
+    c.request.previous = { runes: (await c.run()).runes?.confirmed }
+    c.pages[1].name = 'My own page'
+    c.request.game = { ...game, runes: { ...game.runes!, secondary: [9104, 8017] } }
+    expect((await c.run()).runes?.outcome).toBe('edited')
+    expect(c.pages).toHaveLength(2)
     expect(c.writes).toHaveLength(2)
   })
 

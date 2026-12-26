@@ -9,6 +9,7 @@ import {
   type DraftAdviceRecordDto,
   type DraftAdviceSnapshot,
   type DraftManualChoices,
+  sanitizeDraftAdviceSnapshot,
   sanitizeDraftManualChoices
 } from '@shared/shards/draft-journal'
 import { computeDraftScoreboard } from '@shared/shards/draft-journal/scoreboard'
@@ -843,6 +844,208 @@ describe('solo/duo and flex: advice without anyone’s identity', () => {
     expect(advisor.playerNames.value).toEqual({})
     expect(advisor.loadedPlayers.value).toBe(0)
     expect(advisor.role.value).toBe('middle')
+  })
+
+  it('suspends personal evidence when a reconnect, account or seat update contradicts the local player', async () => {
+    const { store } = enterAnonymousDraft()
+    const query = vi.fn(async () => [])
+    const advisor = scope.run(() =>
+      useDraftAdvisor({
+        journal: { enabled: () => true, available: () => true, revision: () => 0, query }
+      })
+    )!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.learning.value?.games).toBe(0)
+    store.summoner.me = { puuid: 'new-account' } as never
+    expect(advisor.learning.value).toBeNull()
+    expect(advisor.records.value).toBeNull()
+    const seats = structuredClone(store.champSelect.session!)
+    seats.myTeam[2].puuid = 'old-account'
+    store.champSelect.session = seats
+    store.summoner.me = { puuid: 'player-2' } as never
+    expect(advisor.learning.value).toBeNull()
+    expect(query).toHaveBeenCalledOnce()
+    const masked = structuredClone(seats)
+    masked.myTeam[2].puuid = ''
+    store.champSelect.session = masked
+    await vi.advanceTimersByTimeAsync(50)
+    expect(advisor.learning.value?.games).toBe(0)
+    const duplicate = structuredClone(masked)
+    duplicate.myTeam[1].cellId = 2
+    store.champSelect.session = duplicate
+    expect(advisor.learning.value).toBeNull()
+    expect(advisor.records.value).toBeNull()
+  })
+
+  it('waits for local game data and ignores late archives from an old draft or a disabled switch', async () => {
+    const { store } = enterAnonymousDraft()
+    const flags = reactive({ enabled: true, revision: 0 })
+    const archived = {
+      gameId: 7100,
+      queueId: 420 as const,
+      role: 'middle' as const,
+      own: 238,
+      opponent: 4,
+      won: true,
+      created: Date.now() - 3600000,
+      endedAt: Date.now() - 1800000,
+      gold10: 400
+    }
+    const replies: Array<(rows: (typeof archived)[]) => void> = []
+    const review = vi.fn(() => new Promise<(typeof archived)[]>((resolve) => replies.push(resolve)))
+    const advisor = scope.run(() =>
+      useDraftAdvisor({
+        journal: {
+          available: () => true,
+          enabled: () => flags.enabled,
+          revision: () => flags.revision,
+          query: async () => [],
+          review
+        }
+      })
+    )!
+    store.gameflow.session = {
+      phase: 'ChampSelect',
+      gameData: { queue: { id: 420 }, gameId: 101 }
+    } as never
+    store.gameflow.phase = 'ChampSelect'
+    expect(review).not.toHaveBeenCalled()
+    store.gameData.champions = {
+      238: { id: 238, roles: ['assassin'] } as never,
+      4: { id: 4, roles: ['mage'] } as never
+    }
+    expect(review).toHaveBeenCalledOnce()
+    flags.enabled = false
+    replies[0]([archived])
+    await nextTick()
+    expect(advisor.learning.value).toBeNull()
+    flags.enabled = true
+    store.champSelect.session = { ...store.champSelect.session!, id: 'next' }
+    await nextTick()
+    replies[1]([archived])
+    await nextTick()
+    expect(advisor.learning.value).toBeNull()
+    replies[2]([{ ...archived, opponent: 103 }])
+    await vi.advanceTimersByTimeAsync(500)
+    expect(advisor.learning.value?.matchup(238, 4)).toBeNull()
+    expect(advisor.learning.value?.matchup(238, 103)?.wins).toBe(1)
+    advance(store, [[7, 103]])
+    flags.revision++
+    await nextTick()
+    expect(review).toHaveBeenCalledTimes(3)
+    expect(advisor.learning.value?.withGold).toEqual(1)
+    store.gameflow.phase = 'Lobby'
+    expect(advisor.learning.value?.withGold).toBe(0)
+  })
+
+  it('replays verified history before mounting the panel, and turns off immediately without refetching', async () => {
+    const { store } = enterAnonymousDraft()
+    const flags = reactive({ enabled: true, revision: 0, available: true })
+    const records = Array.from({ length: 64 }, (_, i): DraftAdviceRecordDto => {
+      const win = i % 2 === 0
+      const own = win ? 238 : 103
+      const enemy = win ? 4 : 142
+      const gameId = 300 + i
+      const createdAt = Date.now() - (i + 1) * 3600000
+      return {
+        id: i,
+        gameId,
+        status: 'done',
+        queueId: 420,
+        createdAt,
+        completedAt: createdAt + 1800000,
+        advice: sanitizeDraftAdviceSnapshot({
+          queueId: 420,
+          mode: 'blind',
+          role: 'middle',
+          gameId,
+          pick: {
+            own,
+            turnAt: createdAt + 10000,
+            atLock: { championId: own, role: 'middle' },
+            lockedAt: createdAt + 30000
+          },
+          enemyPicks: [54, 64, enemy, 202, 111],
+          opponent: { atLock: { championId: enemy, source: 'mixed', probability: 0.6 } }
+        })!,
+        outcome: {
+          result: win ? 'win' : 'loss',
+          playedRole: 'middle',
+          ownChampionId: own,
+          laneOpponentChampionId: enemy,
+          enemyChampionIds: [54, 64, enemy, 202, 111]
+        }
+      }
+    })
+    const query = vi.fn(async () => records)
+    const advisor = scope.run(() =>
+      useDraftAdvisor({
+        journal: {
+          enabled: () => flags.enabled,
+          revision: () => flags.revision,
+          available: () => flags.available,
+          query
+        }
+      })
+    )!
+    await vi.advanceTimersByTimeAsync(300)
+    const current = advisor.learning.value!
+    expect(current.games).toBe(64)
+    expect(current.checks.pick.status).toBe('active')
+    expect(
+      advisor.blindBans.value.find((b) => b.championId === 142)?.personalShift
+    ).toBeGreaterThan(0)
+    const enabled = advisor.picks.value.find((row) => row.championId === 238)!
+    expect(enabled.personalShift).toBeGreaterThan(0)
+    store.champSelect.session = { ...store.champSelect.session! }
+    await nextTick()
+    expect(advisor.learning.value).toBe(current)
+    const before = source.loadDetails.mock.calls.length
+    flags.enabled = false
+    expect(advisor.learning.value).toBeNull()
+    const base = advisor.picks.value.find((row) => row.championId === 238)!
+    expect(base.score! + enabled.personalShift!).toBeCloseTo(enabled.score!)
+    expect(base.rows).toEqual(enabled.rows)
+    expect(advisor.blindBans.value.some((row) => row.personalShift)).toBe(false)
+    flags.enabled = true
+    expect(advisor.picks.value.find((row) => row.championId === 238)?.score).toBe(enabled.score)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(source.loadDetails.mock.calls.length).toBe(before)
+    expect(query).toHaveBeenCalledTimes(1)
+    advisor.selectedRole.value = 'utility'
+    expect(advisor.learning.value?.games).toBe(0)
+    advisor.selectedRole.value = null
+    flags.available = false
+    expect(advisor.records.value).toBeNull()
+    expect(advisor.learning.value).toBeNull()
+  })
+
+  it('invalidates a late score read when an account is unticked, and clears state at draft exit', async () => {
+    const { store } = enterAnonymousDraft()
+    const accounts = reactive({ linked: ['other'], mastery: {} })
+    const pending = Promise.withResolvers<DraftAdviceRecordDto[]>()
+    const query = vi
+      .fn(async (): Promise<DraftAdviceRecordDto[]> => [])
+      .mockReturnValueOnce(pending.promise)
+    const advisor = scope.run(() =>
+      useDraftAdvisor({
+        ownAccounts: () => accounts,
+        journal: {
+          available: () => true,
+          enabled: () => true,
+          revision: () => 0,
+          query
+        }
+      })
+    )!
+    accounts.linked = []
+    await vi.advanceTimersByTimeAsync(30)
+    expect(query).toHaveBeenCalledTimes(2)
+    pending.resolve([{ id: 99 } as DraftAdviceRecordDto])
+    await vi.advanceTimersByTimeAsync(30)
+    expect(advisor.records.value).toEqual([])
+    store.champSelect.session = null
+    expect(advisor.records.value).toBeNull()
   })
 
   it('advises a ban from the pool’s own bad matchups and ranks the pool against the lane', async () => {

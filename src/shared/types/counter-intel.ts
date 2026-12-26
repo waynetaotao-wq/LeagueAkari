@@ -164,6 +164,24 @@ export interface MatchupPopulation {
  */
 export type MatchupWidenReason = 'refused' | 'incomplete'
 
+/** 两版各自通过对位样本校验的热门选择。只比较选择，不比较胜率或推断强弱。 */
+export type MatchupChoice = 'runes' | 'boots' | 'core_items' | 'summoner_spells' | 'starter_items'
+
+export interface MatchupChoiceChange {
+  section: MatchupChoice
+  /** 所选补丁的热门组合。符文只标基石和副系，不推断整页。 */
+  ids: number[]
+  pickRate: number
+  runnerUpRate?: number
+}
+
+export interface MatchupPatchComparison {
+  /** 所选人群实际返回的补丁（请求 latest 时也写出版本号）。 */
+  version: string
+  same: MatchupChoice[]
+  changed: MatchupChoiceChange[]
+}
+
 export interface MatchupBuildParams {
   /** 我的英雄 id */
   myChampionId: number
@@ -201,6 +219,8 @@ export interface MatchupBuildResult {
   population?: MatchupPopulation
   /** 与 population 同时出现：所选人群自己的答复为什么没用上。 */
   widenedBecause?: MatchupWidenReason
+  /** 仅供界面提示。两版同地区、段位、对位且可比较时才有，不向旧构筑补入所选补丁的行。 */
+  patchComparison?: MatchupPatchComparison
   /** 对位元信息（官方接口 counters 字段：play=对局数, win=我的胜场） */
   meta: { play: number; win: number } | null
   /**

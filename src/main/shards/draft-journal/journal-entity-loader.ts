@@ -6,7 +6,7 @@ import { DraftAdviceRecordEntity } from '../storage/entities/DraftAdviceRecord'
 import { DraftOwnAccountEntity } from '../storage/entities/DraftOwnAccount'
 import type { DraftJournalOwner } from './context'
 
-/** Reads and writes the two tables of the draft journal. Nothing here leaves the local database. */
+/** Journal tables and read-only access to the local player's review archive. */
 export class DraftJournalEntityLoader {
   constructor(private readonly _storage: StorageMain) {}
 
@@ -84,6 +84,38 @@ export class DraftJournalEntityLoader {
       order: { createdAt: 'DESC', id: 'DESC' },
       take: limit
     })
+  }
+
+  /**
+   * review-studio/archive v1. The only admissible target of an owner's archive is that owner.
+   * Use its exact indexed key. Parsing once into SQLite JSONB lets us skip all event payloads,
+   * death coordinates, items and notes before anything crosses into the JS heap.
+   */
+  async listReviewRows({ puuid, sgpServerId }: DraftJournalOwner): Promise<unknown[]> {
+    const scope = JSON.stringify([puuid, sgpServerId, puuid, sgpServerId])
+    const rows: { projection: string }[] = await this._manager.query(
+      `WITH archive AS MATERIALIZED (
+         SELECT CASE WHEN typeof(value) = 'text' AND octet_length(value) <= ?
+                         AND json_valid(value) THEN jsonb(value) END AS doc
+         FROM "Settings" WHERE "key" = ?
+       )
+       SELECT CASE WHEN json_array_length(entry.value, '$.match.snapshots') = 3
+                         AND json_array_length(entry.value, '$.match.quality.warnings') <= 100
+                         AND json_type(entry.value, '$.match.events') = 'array'
+                         AND json_array_length(entry.value, '$.match.events') <= 500
+                   THEN json_extract(entry.value, '$.savedAt', '$.match.meta', '$.match.snapshots',
+                                     '$.match.quality')
+                   ELSE json_extract(entry.value, '$.savedAt', '$.match.meta')
+              END AS projection
+       FROM archive CROSS JOIN jsonb_each(archive.doc, '$.records') AS entry
+       WHERE json_type(archive.doc, '$.version') = 'integer'
+         AND json_extract(archive.doc, '$.version') = 1
+         AND json_type(archive.doc, '$.records') = 'array'
+         AND json_array_length(archive.doc, '$.records') <= 200
+         AND entry.type = 'object'`,
+      [32 * 1024 * 1024, `review-studio/archive:${scope}`]
+    )
+    return rows.map(({ projection }) => JSON.parse(projection) as unknown)
   }
 
   saveRecord(record: DraftAdviceRecordEntity) {

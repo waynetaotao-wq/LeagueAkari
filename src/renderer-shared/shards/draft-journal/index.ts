@@ -8,9 +8,11 @@ import {
   type DraftAdviceSummary,
   type DraftManualChoices
 } from '@shared/shards/draft-journal'
+import type { DraftReviewGame } from '@shared/shards/draft-journal/review'
 
 import { AkariIpcRenderer } from '../ipc'
 import { PiniaMobxUtilsRenderer } from '../pinia-mobx-utils'
+import { SettingUtilsRenderer } from '../setting-utils'
 import { SetupInAppScopeRenderer } from '../setup-in-app-scope'
 import { useDraftJournalStore } from './store'
 
@@ -39,14 +41,17 @@ export class DraftJournalRenderer implements IAkariShardInitDispose {
   constructor(
     @Dep(AkariIpcRenderer) private readonly _ipc: AkariIpcRenderer,
     @Dep(PiniaMobxUtilsRenderer) private readonly _piniaMobxUtils: PiniaMobxUtilsRenderer,
+    @Dep(SettingUtilsRenderer) private readonly _settingUtils: SettingUtilsRenderer,
     @Dep(SetupInAppScopeRenderer) private readonly _setupInAppScope: SetupInAppScopeRenderer,
     @Config() private readonly _config?: DraftJournalRendererConfig
   ) {}
 
   async onInit() {
     const store = useDraftJournalStore()
-    if (this._config?.panel !== false)
+    if (this._config?.panel !== false) {
+      await this._piniaMobxUtils.sync(DRAFT_JOURNAL_MAIN_NAMESPACE, 'settings', store.settings)
       await this._piniaMobxUtils.sync(DRAFT_JOURNAL_MAIN_NAMESPACE, 'state', store.state)
+    }
     await this._piniaMobxUtils.sync(DRAFT_JOURNAL_MAIN_NAMESPACE, 'live', store.live)
 
     if (this._config?.hostAdvisor) {
@@ -59,6 +64,10 @@ export class DraftJournalRenderer implements IAkariShardInitDispose {
   }
 
   async onDispose() {}
+
+  setLearningEnabled(enabled: boolean) {
+    return this._settingUtils.set(DRAFT_JOURNAL_MAIN_NAMESPACE, 'learningEnabled', enabled)
+  }
 
   /** The user ticks or unticks one of their other accounts ("this is me too"). */
   setAccountLinked(puuid: string, linked: boolean): Promise<boolean> {
@@ -87,5 +96,9 @@ export class DraftJournalRenderer implements IAkariShardInitDispose {
   /** Newest first; the records of the logged-in account and the ticked own accounts. */
   queryRecords(): Promise<DraftAdviceRecordDto[]> {
     return this._ipc.call(DRAFT_JOURNAL_MAIN_NAMESPACE, 'queryRecords')
+  }
+
+  queryReviewGames(): Promise<DraftReviewGame[]> {
+    return this._ipc.call(DRAFT_JOURNAL_MAIN_NAMESPACE, 'queryReviewGames')
   }
 }

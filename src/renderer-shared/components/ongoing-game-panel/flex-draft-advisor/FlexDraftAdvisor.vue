@@ -30,6 +30,13 @@
     :linked-evidence="ownHistorySettled ? linkedEvidence : null"
     :hide-account-names="game.streamerMode"
     :scoreboard="scoreboard"
+    :learning="learning"
+    :learning-enabled="
+      journal && store.state.available ? store.settings.learningEnabled : undefined
+    "
+    :saving-learning="savingLearning"
+    :learning-error="learningError"
+    @update:learning-enabled="setLearningEnabled"
     @retry="retry"
     @retry-histories="retryHistories"
     @link-account="linkAccount"
@@ -42,9 +49,8 @@ import { useInstance } from '@renderer-shared/shards'
 import { DraftJournalRenderer } from '@renderer-shared/shards/draft-journal'
 import { useDraftJournalStore } from '@renderer-shared/shards/draft-journal/store'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
-import type { DraftAdviceRecordDto } from '@shared/shards/draft-journal'
 import { computeDraftScoreboard } from '@shared/shards/draft-journal/scoreboard'
-import { computed, shallowRef, watch } from 'vue'
+import { computed, ref } from 'vue'
 
 import DraftAdviceView from './DraftAdviceView.vue'
 import { useSharedDraftChoices } from './shared-choices'
@@ -73,6 +79,15 @@ const advisor = journal?.advisor ?? useOwnAdvisor()
  */
 function useOwnAdvisor() {
   const own = useDraftAdvisor({
+    journal: journal
+      ? {
+          enabled: () => store.settings.learningEnabled,
+          available: () => store.state.available,
+          revision: () => store.state.revision,
+          query: () => journal.queryRecords(),
+          review: () => journal.queryReviewGames()
+        }
+      : undefined,
     ownAccounts: () =>
       journal
         ? {
@@ -92,6 +107,8 @@ function useOwnAdvisor() {
 }
 const {
   context,
+  learning,
+  records,
   histories,
   role,
   target,
@@ -120,36 +137,20 @@ const {
   retry
 } = advisor
 
-// The scoreboard: read again whenever the records change, one read at a time.
-const records = shallowRef<DraftAdviceRecordDto[] | null>(null)
-let reading = false
-let stale = false
-async function readRecords() {
-  if (!journal || !store.state.available) return
-  if (reading) {
-    stale = true
-    return
-  }
-  reading = true
+const savingLearning = ref(false)
+const learningError = ref(false)
+async function setLearningEnabled(enabled: boolean) {
+  if (!journal || savingLearning.value) return
+  savingLearning.value = true
+  learningError.value = false
   try {
-    records.value = await journal.queryRecords()
+    await journal.setLearningEnabled(enabled)
   } catch {
-    // What is on screen stays.
+    learningError.value = true
   } finally {
-    reading = false
-    if (stale) {
-      stale = false
-      void readRecords()
-    }
+    savingLearning.value = false
   }
 }
-watch(
-  () => [Boolean(context.value), store.state.available, store.state.revision],
-  ([active]) => {
-    if (active) void readRecords()
-  },
-  { immediate: true }
-)
 const scoreboard = computed(() =>
   journal && store.state.available && records.value ? computeDraftScoreboard(records.value) : null
 )

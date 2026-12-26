@@ -1,5 +1,3 @@
-import { app } from 'electron'
-
 import type { AppCommonMainContext } from './context'
 import type { AppCommonMain } from './index'
 
@@ -37,7 +35,8 @@ export class AppCommonIpcHandlers {
     })
 
     ipc.onCall(namespace, 'exit', () => {
-      app.exit()
+      // Use the same shutdown path as the main window so pending settings can be flushed.
+      shared.global.quit()
     })
   }
 }

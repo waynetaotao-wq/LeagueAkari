@@ -36,11 +36,23 @@ import { RankLogLpNotificationController } from './lp-notification-controller'
 interface TrackedGame {
   gameId: number
   queueType: RankLogQueueType
+  /** Until a roster or history confirms the player, an empty roster is only a hint. */
+  confirmed: boolean
   /** null while the game is still running. */
   endedAt: number | null
 }
 
 const PLAYING_PHASES: ReadonlySet<string> = new Set(['GameStart', 'InProgress', 'Reconnect'])
+
+function hasOwnRankRoster(session: unknown, puuid?: string) {
+  const data = (session as { gameData?: { teamOne?: unknown; teamTwo?: unknown } } | null)?.gameData
+  if (!puuid || !data) return false
+  return (
+    [data.teamOne, data.teamTwo]
+      .flatMap((team) => (Array.isArray(team) ? team : []))
+      .filter((player) => player?.puuid === puuid).length === 1
+  )
+}
 
 function rankOf(snapshot: RankSnapshot, observedAt: number, lpDelta: number | null): RankFields {
   return {
@@ -89,7 +101,8 @@ export class RankLogController {
   private _generation = 0
   private _ownerKey = ''
   private _queue: Promise<unknown> = Promise.resolve()
-  private _isObserveQueued = false
+  private _queuedObservation: number | null = null
+  private _followUpGeneration = 0
   private readonly _timers = new Set<NodeJS.Timeout>()
   private readonly _disposers: Array<() => void> = []
   private readonly _lpNotifications: RankLogLpNotificationController
@@ -139,7 +152,17 @@ export class RankLogController {
         () =>
           [
             leagueClient.data.gameflow.phase,
+            leagueClient.data.gameflow.session?.phase,
             leagueClient.data.gameflow.session?.gameData?.gameId ?? 0,
+            hasOwnRankRoster(
+              leagueClient.data.gameflow.session,
+              leagueClient.data.summoner.me?.puuid
+            ),
+            // 同一局号下队列和名单可能分批到达。名单补全时要撤掉观战局，也要补上本人局。
+            readRankLogTrackedGame(
+              leagueClient.data.gameflow.session,
+              leagueClient.data.summoner.me?.puuid ?? ''
+            )?.queueType ?? null,
             this._readOwnerKey(),
             settings.enabled
           ] as const,
@@ -200,6 +223,7 @@ export class RankLogController {
           this._trackedGames.some((game) => game.gameId === gameId && game.queueType === queueType),
         () => this._isCurrentOwner(owner, generation)
       )
+      if (!this._isCurrentOwner(owner, generation)) return false
       settled.forEach((gameId) => this._untrack(gameId))
       return settled.length > 0
     } catch (error) {
@@ -211,29 +235,51 @@ export class RankLogController {
   /** Follows the client through a game so the rank change after it can be tied to that game. */
   trackGameflow(phase: string | null, session: unknown) {
     const owner = this._readOwner()
+    if (!owner || !this._context.settings.enabled) return
+    const game = readRankLogTrackedGame(session, owner.puuid)
+    const sessionPhase = (session as { phase?: string } | null)?.phase
+    const data = (session as { gameData?: { gameId?: number; queue?: { id?: number } } } | null)
+      ?.gameData
+    // 会话缺数据时仍可等下一次更新；明确是别人的对局、自定义或其他队列时不要认领。
+    const spectating = phase === 'WatchInProgress' || sessionPhase === 'WatchInProgress'
+    if (data?.gameId && (spectating || (!game && data.queue?.id))) {
+      this._untrack(data.gameId)
+    }
     if (phase !== null && PLAYING_PHASES.has(phase)) {
-      if (!owner || !this._context.settings.enabled) {
-        return
-      }
+      if (!game || spectating || (sessionPhase && !PLAYING_PHASES.has(sessionPhase))) return
+      const confirmed = hasOwnRankRoster(session, owner.puuid)
 
-      const game = readRankLogTrackedGame(session, owner.puuid)
-      if (!game) {
-        return
-      }
-
+      // 客户端也可能跳过结算，直接给下一局的会话。只有旧的那一局已经打完。
+      this._finishGamesExcept(game.gameId)
       const tracked = this._trackedGames.find((candidate) => candidate.gameId === game.gameId)
       if (tracked) {
         // 重连回到同一局：这一局还没结束。
+        tracked.queueType = game.queueType
+        tracked.confirmed ||= confirmed
         tracked.endedAt = null
       } else {
-        this._trackedGames.push({ ...game, endedAt: null })
+        this._trackedGames.push({ ...game, confirmed, endedAt: null })
         this._context.logger.info(`Tracking ranked game ${game.gameId} (${game.queueType})`)
       }
       return
     }
 
+    // The first complete roster may arrive together with the settlement. This can confirm
+    // a game we saw running, but cannot by itself create a new watched game.
+    if (game && !spectating && hasOwnRankRoster(session, owner.puuid)) {
+      const tracked = this._trackedGames.find(
+        (candidate) => candidate.gameId === game.gameId && candidate.queueType === game.queueType
+      )
+      if (tracked) tracked.confirmed = true
+    }
     // 结算、回到大厅、客户端退出：对这台电脑来说这一局结束了，开始等胜点变化。
-    const running = this._trackedGames.filter((game) => game.endedAt === null)
+    this._finishGamesExcept()
+  }
+
+  private _finishGamesExcept(runningId?: number) {
+    const running = this._trackedGames.filter(
+      (game) => game.endedAt === null && game.gameId !== runningId
+    )
     if (!running.length) {
       return
     }
@@ -248,22 +294,25 @@ export class RankLogController {
    * failed step is logged by the queue and the next reading starts from the stored rows again.
    */
   observe(): Promise<void> {
-    if (this._isObserveQueued) {
+    const generation = this._generation
+    if (this._queuedObservation === generation) {
       return this._queue.then(() => undefined)
     }
 
-    this._isObserveQueued = true
+    this._queuedObservation = generation
     return this._enqueue(async () => {
-      this._isObserveQueued = false
+      if (this._queuedObservation === generation) this._queuedObservation = null
+      if (generation !== this._generation) return
       await this._observe()
     }).catch(() => undefined)
   }
 
   /** Reads match history first and the rank after it, so one unseen game can be recognised. */
   sync(historyCount = RANK_LOG_HISTORY_FULL_COUNT): Promise<RankLogSyncResult> {
+    const generation = this._generation
     return this._enqueue(async () => {
       const { settings, state } = this._context
-      if (!state.available) {
+      if (!state.available || generation !== this._generation) {
         return { result: 'failed', reason: 'unavailable', historyLoaded: false }
       }
       if (!settings.enabled) {
@@ -277,7 +326,6 @@ export class RankLogController {
 
       state.setSyncing(true)
       try {
-        const generation = this._generation
         const historyLoaded = await this._loadHistory(owner, historyCount)
         if (!this._isCurrentOwner(owner, generation))
           return { result: 'failed', reason: 'unavailable', historyLoaded: false }
@@ -309,9 +357,18 @@ export class RankLogController {
   }
 
   private _readOwner(): RankLogOwner | null {
+    if (!this._context.leagueClient.state.isConnected) return null
     const puuid = this._context.leagueClient.data.summoner.me?.puuid
     const sgpServerId = this._context.sgp.state.availability.sgpServerId
-    return puuid && sgpServerId ? { puuid, sgpServerId } : null
+    if (
+      !puuid?.trim() ||
+      puuid !== puuid.trim() ||
+      /^0+(?:-0+)*$/.test(puuid) ||
+      !sgpServerId?.trim() ||
+      /^TENCENT_?$/i.test(sgpServerId.trim())
+    )
+      return null
+    return { puuid, sgpServerId }
   }
 
   private _readOwnerKey() {
@@ -451,7 +508,7 @@ export class RankLogController {
     const rank = rankOf(snapshot, observedAt.current, change.lpDelta)
     const candidates = await this._trackedCandidates(owner, snapshot.queueType, change.win, now)
     if (!this._isCurrentOwner(owner, generation)) return
-    const only = candidates.length === 1 ? candidates[0] : null
+    const only = candidates.length === 1 && candidates[0].confirmed ? candidates[0] : null
     let row = only
       ? (only.row ??
         createEntry(owner, {
@@ -465,7 +522,7 @@ export class RankLogController {
       if (!isHistoryFresh) {
         await this._loadHistory(owner, RANK_LOG_HISTORY_RECENT_COUNT)
       }
-      if (!candidates.length)
+      if (candidates.length <= 1)
         row = await this._pickHistoryRow(owner, snapshot.queueType, {
           after: observedAt.previous,
           before: observedAt.current,
@@ -514,7 +571,12 @@ export class RankLogController {
     )
 
     const generation = this._generation
-    const candidates: Array<{ gameId: number; endedAt: number; row: RankLogEntry | null }> = []
+    const candidates: Array<{
+      gameId: number
+      endedAt: number
+      row: RankLogEntry | null
+      confirmed: boolean
+    }> = []
     for (const game of [...this._trackedGames]) {
       if (game.queueType !== queueType || game.endedAt === null) {
         continue
@@ -522,6 +584,12 @@ export class RankLogController {
 
       const row = await this._entryLoader.findGame(owner, game.gameId)
       if (!this._isCurrentOwner(owner, generation)) return []
+      if (
+        !this._trackedGames.includes(game) ||
+        game.endedAt === null ||
+        game.queueType !== queueType
+      )
+        continue
       if (row && row.observedAt !== null) {
         this._untrack(game.gameId)
         continue
@@ -534,7 +602,14 @@ export class RankLogController {
         continue
       }
 
-      candidates.push({ gameId: game.gameId, endedAt: game.endedAt, row })
+      // An unnamed game cannot own points on its own, but removing it from an ambiguous
+      // sequence would incorrectly promote the next game to the sole remaining candidate.
+      candidates.push({
+        gameId: game.gameId,
+        endedAt: game.endedAt,
+        row,
+        confirmed: game.confirmed || !!row?.championId
+      })
     }
 
     return candidates
@@ -597,12 +672,14 @@ export class RankLogController {
   }
 
   private async _applyFacts(owner: RankLogOwner, facts: RankLogGameFacts) {
+    const generation = this._generation
     if (facts.remake) {
       // 重开不动胜点，不会再有变化来认领它。
       this._untrack(facts.gameId)
     }
 
     const row = await this._entryLoader.findGame(owner, facts.gameId)
+    if (!this._isCurrentOwner(owner, generation)) return false
     if (!row) {
       await this._entryLoader.save(
         createEntry(owner, { kind: 'game', gameId: facts.gameId, ...factsOf(facts) })
@@ -681,10 +758,13 @@ export class RankLogController {
         .sort((a, b) => a.occurredAt - b.occurredAt)
       const matching =
         changes.length === 1 ? games.filter((game) => game.win === changes[0].win) : games
-      if (matching.length !== changes.length) continue
+      if (matching.length < changes.length) continue
+      const nextEnd = await this._entryLoader.nextGameEnd(owner, queueType, before)
+      const inOrder = matching.filter((game) => game.occurredAt < nextEnd)
+      if (inOrder.length !== changes.length) continue
       const pairs = changes.map((reading, i) => ({
         reading,
-        game: matching[i],
+        game: inOrder[i],
         watched: readPendingGames(reading.pendingGames)
       }))
       if (
@@ -693,7 +773,7 @@ export class RankLogController {
             watched?.length === 0 ||
             reading.win !== game.win ||
             game.occurredAt > reading.observedAt! + RANK_LOG_CLOCK_TOLERANCE_MS ||
-            (i > 0 && game.occurredAt === matching[i - 1].occurredAt)
+            (i > 0 && game.occurredAt === inOrder[i - 1].occurredAt)
         )
       )
         continue
@@ -754,14 +834,20 @@ export class RankLogController {
   }
 
   private async _followUp() {
+    const generation = this._followUpGeneration
     await this._syncInBackground(RANK_LOG_HISTORY_RECENT_COUNT)
+    if (generation !== this._followUpGeneration) return
 
     try {
       const owner = this._readOwner()
       const isWaiting =
         this._trackedGames.some((game) => game.endedAt !== null) ||
-        (owner !== null && (await this._entryLoader.hasGamesWithoutFacts(owner)))
-      if (!isWaiting) {
+        (owner !== null &&
+          (await this._entryLoader.hasGamesWithoutFacts(
+            owner,
+            this._now() - RANK_LOG_TRACKED_GAME_TTL_MS
+          )))
+      if (!isWaiting && generation === this._followUpGeneration) {
         this._clearTimers()
       }
     } catch (error) {
@@ -770,6 +856,7 @@ export class RankLogController {
   }
 
   private _clearTimers() {
+    this._followUpGeneration++
     this._timers.forEach((timer) => clearTimeout(timer))
     this._timers.clear()
   }

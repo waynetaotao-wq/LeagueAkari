@@ -9,12 +9,19 @@ import {
 } from '@renderer-shared/components/ongoing-game-panel/flex-draft-advisor/use-draft-advisor'
 import { createAkariOngoingGameProvider } from '@renderer-shared/providers/ongoing-game/akari'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
-import type { DraftAdviceSnapshot, DraftAdviceSummary } from '@shared/shards/draft-journal'
+import type {
+  DraftAdviceRecordDto,
+  DraftAdviceSnapshot,
+  DraftAdviceSummary
+} from '@shared/shards/draft-journal'
+import type { DraftReviewGame } from '@shared/shards/draft-journal/review'
 
 import { useDraftJournalStore } from './store'
 
 /** What the host hands on to the main process. */
 export interface DraftAdvisorHostSink {
+  queryRecords(): Promise<DraftAdviceRecordDto[]>
+  queryReviewGames(): Promise<DraftReviewGame[]>
   reportAdvice(draftKey: string, advice: DraftAdviceSnapshot): Promise<unknown>
   publishSummary(summary: DraftAdviceSummary | null): Promise<unknown>
   setManualChoices(draftKey: string, choices: DraftChoices): Promise<unknown>
@@ -39,6 +46,13 @@ export function hostDraftAdvisor(sink: DraftAdvisorHostSink): DraftAdvisor {
   const session = () => leagueClient.champSelect.session
   const advisor = useDraftAdvisor({
     game: createAkariOngoingGameProvider(),
+    journal: {
+      enabled: () => store.settings.learningEnabled,
+      available: () => store.state.available,
+      revision: () => store.state.revision,
+      query: () => sink.queryRecords(),
+      review: () => sink.queryReviewGames()
+    },
     ownAccounts: () => ({
       linked: store.state.accounts.filter((account) => account.linked).map(({ puuid }) => puuid),
       mastery: store.state.linkedMastery

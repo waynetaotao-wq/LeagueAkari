@@ -1,4 +1,8 @@
-import { DRAFT_JOURNAL_MAIN_NAMESPACE } from '@shared/shards/draft-journal'
+import {
+  DRAFT_JOURNAL_MAIN_NAMESPACE,
+  isDraftAccountId,
+  matchesDraftSeat
+} from '@shared/shards/draft-journal'
 
 import type { AkariIpcMain } from '../ipc'
 import type { LeagueClientMain } from '../league-client'
@@ -20,7 +24,7 @@ import type { DraftJournalLiveState, DraftJournalState } from './state'
  * 账号的名字和标识只留在本机数据库和本程序自己的窗口里，不写日志。
  * 第 3 条不需要数据表：表建不出来时只有 1、2 停用。
  */
-export { DRAFT_JOURNAL_MAIN_NAMESPACE }
+export { DRAFT_JOURNAL_MAIN_NAMESPACE, isDraftAccountId }
 
 /** An unfinished row is taken up again by the same champion select within this time. */
 export const DRAFT_RECORD_REOPEN_MS = 15 * 60_000
@@ -94,7 +98,58 @@ export function currentDraftJournalOwner(
 ): DraftJournalOwner | null {
   const puuid = context.leagueClient.data.summoner.me?.puuid
   const sgpServerId = context.sgp.state.availability.sgpServerId
-  return puuid && sgpServerId ? { puuid, sgpServerId } : null
+  // A Tencent client without its platform is reported as TENCENT_. That is not a
+  // server on which different logins may share a list of personal accounts.
+  if (
+    !context.leagueClient.state.isConnected ||
+    !isDraftAccountId(puuid) ||
+    !sgpServerId?.trim() ||
+    /^TENCENT_?$/i.test(sgpServerId.trim())
+  )
+    return null
+  return { puuid, sgpServerId }
+}
+
+/** The client can still be sending the previous account's select after a login change. */
+export function currentDraftSession(context: DraftJournalMainContext) {
+  const owner = currentDraftJournalOwner(context)
+  const session = context.leagueClient.data.champSelect.session
+  if (
+    !owner ||
+    !session ||
+    session.isSpectating ||
+    session.isCustomGame ||
+    !matchesDraftSeat(session, owner.puuid)
+  )
+    return null
+  const queue = session.queueId || context.leagueClient.data.gameflow.session?.gameData?.queue?.id
+  if ((queue === 700 || queue === 710) && session.theirTeam?.length !== 5) return null
+  return session
+}
+
+/** A linked account seated here belongs to another player for this champion select. */
+export function linkedDraftOwners(context: DraftJournalMainContext) {
+  const owner = currentDraftJournalOwner(context)
+  if (!owner) return []
+  // gameflow-phase, gameflow/session and champ-select/session are separate LCU
+  // events. A seat is already occupied even if gameflow-phase is one event behind.
+  const { gameflow, champSelect } = context.leagueClient.data
+  const session = champSelect?.session
+  if (
+    (gameflow.phase === 'ChampSelect' || gameflow.session?.phase === 'ChampSelect') &&
+    !currentDraftSession(context)
+  )
+    return []
+  const seated = new Set(
+    [...(session?.myTeam ?? []), ...(session?.theirTeam ?? [])].map((slot) => slot.puuid)
+  )
+  return context.ownAccountLinks.accounts.filter(
+    (account) =>
+      account.sgpServerId === owner.sgpServerId &&
+      isDraftAccountId(account.puuid) &&
+      account.puuid !== owner.puuid &&
+      !seated.has(account.puuid)
+  )
 }
 
 /**

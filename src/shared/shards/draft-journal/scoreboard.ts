@@ -10,7 +10,8 @@ import {
   type DraftAdviceRecordDto,
   type DraftOpponentGuess,
   type DraftOutcomeResult,
-  type DraftRecordStatus
+  type DraftRecordStatus,
+  trustedLockGuess
 } from './index'
 
 /**
@@ -107,6 +108,12 @@ function shownBans(record: DraftAdviceRecordDto) {
 function readRow(record: DraftAdviceRecordDto): DraftScoreboardRow {
   const { advice, outcome } = record
   const ownPick = outcome?.ownChampionId || advice.pick.own
+  const locked = advice.pick.atLock
+  // A traded champion was not the one chosen from these cards. Keep the real pick
+  // in the row, while leaving it out of the suggested/not-suggested comparison.
+  const changed =
+    (locked && (locked.championId !== ownPick || locked.role !== advice.role)) ||
+    (advice.pick.own > 0 && advice.pick.own !== ownPick)
   const picks = suggestedPicks(record)
   // A ban is judged against the cards of its own turn: a Clash captain's first ban against the
   // first list, not against the list before the last ban.
@@ -116,12 +123,20 @@ function readRow(record: DraftAdviceRecordDto): DraftScoreboardRow {
     : null
   // A guess is about the lane I was given; it can only be judged when I also played there.
   const comparable =
+    record.status === 'done' &&
     outcome !== null &&
+    outcome.result !== 'remake' &&
     outcome.laneOpponentChampionId !== null &&
+    outcome.enemyChampionIds.includes(outcome.laneOpponentChampionId) &&
     advice.role !== null &&
     outcome.playedRole === advice.role
   const judge = (guess: DraftOpponentGuess | null) =>
-    guess && comparable ? guess.championId === outcome.laneOpponentChampionId : null
+    guess &&
+    comparable &&
+    !['manual', 'client', 'unresolved', 'lane'].includes(guess.source) &&
+    outcome.enemyChampionIds.includes(guess.championId)
+      ? guess.championId === outcome.laneOpponentChampionId
+      : null
   return {
     id: record.id,
     createdAt: record.createdAt,
@@ -129,11 +144,11 @@ function readRow(record: DraftAdviceRecordDto): DraftScoreboardRow {
     status: record.status,
     role: advice.role,
     ownPick,
-    pickInList: picks && picks.length && ownPick ? picks.includes(ownPick) : null,
+    pickInList: !changed && picks && picks.length && ownPick ? picks.includes(ownPick) : null,
     ownBan,
     banInList: banCards && banCards.length ? banCards.includes(ownBan) : null,
     guess: advice.opponent.atLock?.championId ?? 0,
-    guessRight: judge(advice.opponent.atLock),
+    guessRight: judge(trustedLockGuess(record)),
     finalGuess: advice.opponent.final?.championId ?? 0,
     finalGuessRight: judge(advice.opponent.final),
     actual: outcome?.laneOpponentChampionId ?? 0,
@@ -143,11 +158,24 @@ function readRow(record: DraftAdviceRecordDto): DraftScoreboardRow {
 
 export function computeDraftScoreboard(records: DraftAdviceRecordDto[]): DraftScoreboard {
   const ordered = [...records].sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)
-  const rows = ordered.map(readRow)
+  // Keep the journal visible even when two drafts claim one game. As in learning,
+  // neither can establish whose prediction it was, so neither may move the rates.
+  const games = new Map<number, number>()
+  for (const { gameId } of ordered) {
+    if (gameId) games.set(gameId, (games.get(gameId) ?? 0) + 1)
+  }
+  const samples = ordered.filter(
+    ({ gameId, queueId, advice }) =>
+      (!gameId || (games.get(gameId) === 1 && (!advice.gameId || advice.gameId === gameId))) &&
+      queueId === advice.queueId
+  )
+  const rows = samples.map(readRow)
   const guessed = rows.filter((row) => row.guessRight !== null)
   const guessedFinal = rows.filter((row) => row.finalGuessRight !== null)
   const picked = rows.filter((row) => row.pickInList !== null)
-  const decided = picked.filter((row) => row.result === 'win' || row.result === 'loss')
+  const decided = picked.filter(
+    (row) => row.status === 'done' && (row.result === 'win' || row.result === 'loss')
+  )
   const inside = decided.filter((row) => row.pickInList)
   const outside = decided.filter((row) => !row.pickInList)
   const wins = (list: DraftScoreboardRow[]) => list.filter((row) => row.result === 'win').length
@@ -155,7 +183,7 @@ export function computeDraftScoreboard(records: DraftAdviceRecordDto[]): DraftSc
   let openListed = 0
   let openPicked = 0
   let openSelects = 0
-  for (const record of ordered) {
+  for (const record of samples) {
     const bans = shownBans(record)
     // The other side's five picks: from the game when it is known, else a finished select.
     const enemyPicks =
@@ -175,8 +203,8 @@ export function computeDraftScoreboard(records: DraftAdviceRecordDto[]): DraftSc
   const hitRate = (list: DraftScoreboardRow[], hit: (row: DraftScoreboardRow) => boolean | null) =>
     rate(list.filter(hit).length, list.length, list.length, SCOREBOARD_MIN_RATE_SAMPLE)
   return {
-    selects: rows.length,
-    completed: rows.filter((row) => row.result !== null).length,
+    selects: ordered.length,
+    completed: rows.filter((row) => row.status === 'done' && row.result !== null).length,
     opponent: hitRate(guessed, (row) => row.guessRight),
     opponentFinal: hitRate(guessedFinal, (row) => row.finalGuessRight),
     pickInList: hitRate(picked, (row) => row.pickInList),
@@ -188,6 +216,6 @@ export function computeDraftScoreboard(records: DraftAdviceRecordDto[]): DraftSc
       ...rate(openPicked, openListed, openSelects, SCOREBOARD_MIN_RATE_SAMPLE),
       selects: openSelects
     },
-    recent: rows.slice(0, SCOREBOARD_RECENT)
+    recent: ordered.slice(0, SCOREBOARD_RECENT).map(readRow)
   }
 }

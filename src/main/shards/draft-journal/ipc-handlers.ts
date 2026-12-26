@@ -1,12 +1,14 @@
 import type { DraftAdviceRecordController } from './advice-record-controller'
 import type { DraftJournalMainContext } from './context'
 import type { DraftOwnAccountsController } from './own-accounts-controller'
+import type { DraftReviewController } from './review-controller'
 
 export class DraftJournalIpcHandlers {
   constructor(
     private readonly _context: DraftJournalMainContext,
     private readonly _ownAccounts: DraftOwnAccountsController,
-    private readonly _records: DraftAdviceRecordController
+    private readonly _records: DraftAdviceRecordController,
+    private readonly _reviews: DraftReviewController
   ) {}
 
   register() {
@@ -29,5 +31,6 @@ export class DraftJournalIpcHandlers {
     )
 
     ipc.onCall(namespace, 'queryRecords', () => this._records.query())
+    ipc.onCall(namespace, 'queryReviewGames', () => this._reviews.query())
   }
 }

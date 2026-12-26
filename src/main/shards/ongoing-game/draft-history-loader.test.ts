@@ -970,6 +970,24 @@ describe('anonymous ranked drafts: only the local player’s own history', () =>
     expect(h.sgpApi.mock.calls.map((call) => call[0])).toEqual(['player-2', 'player-2'])
   })
 
+  it('does not start a personal history read on someone else’s stale seat after a login switch', async () => {
+    const h = anonymous(440)
+    runInAction(() => {
+      h.data.champSelect.session.myTeam[2].puuid = 'previous-account'
+      h.links.set([{ puuid: 'also-me', sgpServerId: 'NA1' }])
+    })
+    h.loader.watch()
+    await flush()
+    expect(h.sgpApi).not.toHaveBeenCalled()
+    runInAction(() => {
+      h.data.champSelect.session.myTeam[2].puuid = ''
+    })
+    await flush()
+    expect(new Set(h.sgpApi.mock.calls.map((call) => call[0]))).toEqual(
+      new Set(['player-2', 'also-me'])
+    )
+  })
+
   it('starts over with the right people when the queue changes between drafts', async () => {
     const h = anonymous(420)
     h.loader.watch()

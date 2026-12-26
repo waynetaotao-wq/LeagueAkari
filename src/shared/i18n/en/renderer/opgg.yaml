@@ -211,8 +211,23 @@ opgg:
     widened: 'Too few {{selected}} games for this matchup on this patch; matchup data is from {{population}}'
     widenedIncomplete: '{{selected}} data for this matchup is incomplete on this patch; matchup data is from {{population}}'
     widenSwitch: When matchup data falls short, use the complete matchup build of the same rank from the previous patch (its source is labelled)
-    widenedHint: The win rate, the game count and the matchup build all belong to that population.
-    unchecked: It names a rune or an item the client no longer has, so it is shown only; the automatic loadout keeps the general build.
+    widenedHint: The win rate, game count and matchup build come from the listed population. Patch comparisons cover the most popular picks in the same region and rank. They do not measure strength.
+    waitingForClient: Waiting for client data before auto-applying this matchup build.
+    unchecked: The client lacks an item, rune or summoner spell. This build will not auto-apply.
+    itemUnavailable: An item is no longer sold or allowed in item sets. This build will not auto-apply.
+    omittedItems: Skipped unavailable alternative item builds. First choices are unchanged.
+    runeUnavailable: The first rune page conflicts with the current mode, paths or slots. This build will not auto-apply.
+    spellUnavailable: The first spell pair is unavailable for this mode, role or account level. This build will not auto-apply.
+    differentChoices: '{{choices}} · The top pick on {{version}} differs from the previous patch.'
+    sameChoices: '{{choices}} · Same top picks as on {{version}}.'
+    topPick: '{{choices}} · New top pick on {{version}} is {{name}} ({{rate}} pick rate).'
+    topTwo: '{{choices}} · New top pick on {{version}} is {{name}} ({{rate}} pick rate, runner-up {{second}}).'
+    choices:
+      runes: Keystone and secondary path
+      boots: Boots
+      core_items: Core item order
+      summoner_spells: Summoner spells
+      starter_items: Starting items
     header: 'Matchup data from {{population}}'
   titlebar:
     title: Champion Data
@@ -352,6 +367,7 @@ opgg:
     runes: Rune Builds
     setSpellsFailedMessage: 'Failed to set summoner spells: {{reason}}'
     setRunesFailedMessage: 'Failed to set rune builds: {{reason}}'
+    autoRunePageUnavailable: No safe rune page is available. Free a page in the client and try again.
     spellsSet: '[$t(common:appName)] Summoner spells set: {{spell1}} | {{spell2}}'
     runesSet: '[$t(common:appName)] {{action}} rune build: {{name}}'
     sessionChampions:

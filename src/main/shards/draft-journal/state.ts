@@ -6,6 +6,18 @@ import type {
 } from '@shared/shards/draft-journal'
 import { makeAutoObservable, observableRef } from 'mobx'
 
+export class DraftJournalSettings {
+  learningEnabled = true
+
+  setLearningEnabled(enabled: boolean) {
+    this.learningEnabled = enabled
+  }
+
+  constructor() {
+    makeAutoObservable(this)
+  }
+}
+
 export class DraftJournalState {
   /** 数据表是否可用；不可用时记账号、存记录都停用，选人助手和转给别的窗口的内容照常 */
   available: boolean = false
@@ -16,7 +28,7 @@ export class DraftJournalState {
   /** 已勾选账号的英雄成就点数，按账号分 */
   linkedMastery: Record<string, Record<number, DraftLinkedMastery>> = {}
 
-  /** 记录每变一次加一，成绩单据此重新读取 */
+  /** 记录新增、完结或补出赛果时刷新成绩单。亮英雄和倒计时不重读整表。 */
   revision: number = 0
 
   setAvailable(available: boolean) {

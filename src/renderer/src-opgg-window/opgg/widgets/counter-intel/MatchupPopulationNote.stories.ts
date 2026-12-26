@@ -53,9 +53,24 @@ export const PanelWorldwideSelected: Story = {
 }
 export const PanelNarrow: Story = { parameters: { akariStoryPanelMaxWidth: 300 } }
 /** The previous-patch build names a rune or an item the client no longer has: shown, not written. */
-export const PanelUnchecked: Story = { args: { unchecked: true } }
+export const PanelUnchecked: Story = { args: { check: 'unknown' } }
 export const PanelUncheckedNarrow: Story = {
-  args: { unchecked: true },
+  args: { check: 'unknown' },
+  parameters: { akariStoryPanelMaxWidth: 300 }
+}
+export const PanelItemUnavailable: Story = { args: { check: 'itemUnavailable' } }
+export const PanelPatchComparison: Story = {
+  args: {
+    reason: 'incomplete',
+    population: { region: 'kr', tier: 'emerald_plus', version: '16.23' },
+    expanded: true,
+    choiceName: () => '召唤：艾黎 + 坚决',
+    comparison: {
+      version: '16.24',
+      changed: [{ section: 'runes', ids: [8214, 8400], pickRate: 0.3729, runnerUpRate: 0.3591 }],
+      same: ['boots']
+    }
+  },
   parameters: { akariStoryPanelMaxWidth: 300 }
 }
 /** Next to the win rate and the game count of the champion card. */

@@ -50,7 +50,11 @@
       :population="matchupPopulation"
       :selected="{ region, tier, version: opggVersion }"
       :reason="matchupWidenReason"
-      :unchecked="matchupIdsUnverified"
+      :check="matchupIdCheck"
+      :comparison="matchupIdsUnverified ? undefined : patchComparison"
+      :omitted-items="!!matchupOverlay?.__matchupOmittedItems"
+      :choice-name="matchupChoiceName"
+      :expanded="expanded"
     />
 
     <template v-if="expanded">
@@ -360,6 +364,8 @@ import type {
   BzMatchupRow,
   CounterIntelResult,
   MatchupBuildResult,
+  MatchupChoiceChange,
+  MatchupPatchComparison,
   MatchupPopulation,
   MatchupWidenReason,
   RolePriors
@@ -394,8 +400,8 @@ import {
 } from '../../matchup-lifecycle'
 import {
   type LoadoutIdCheck,
+  type MatchupClientRules,
   type MatchupOverlayIdentity,
-  checkLoadoutIds,
   hasCompleteMatchupLoadout,
   matchesMatchupOverlayIdentity,
   opggPositionToMatchupLane,
@@ -774,12 +780,52 @@ function setWidenOn(enabled: boolean) {
 const matchupStatus = ref('')
 /**
  * 上个补丁的构筑对客户端当前资料的核对结论（null：数据就在所选补丁上，不用核对）。没通过核对的
- * 构筑只展示、不交给自动配置。只有资料到齐后确实查不到编号（unknown）才写出原因——写在人群标注
- * 那一行下面（状态行是单行、会被截断，写在末尾看不到）；资料还没到（pending）时什么都不说，
- * 等它到了再核对一次（见下面对 lcs.gameData 的 watch）。
+ * 构筑只展示、不交给自动配置。资料晚到时先提示等待，查不到编号或确认不适用时再给具体原因。
  */
 const matchupIdCheck = ref<LoadoutIdCheck | null>(null)
-const matchupIdsUnverified = computed(() => matchupIdCheck.value === 'unknown')
+const currentMap = computed(() => {
+  const flow = lcs.gameflow.session
+  if (!flow?.map) return undefined
+  const gameId = flow.gameData?.gameId
+  if (isCurrentMatchupGameData(observedMatchupSession.value, gameId)) return flow.map
+  // 选人中 gameflow 可能仍为 0。此时只认同一选人队列的峡谷规则，不接收另一局的地图。
+  const queue = flow.gameData?.queue
+  if (
+    gameId === 0 &&
+    lcs.gameflow.phase === 'ChampSelect' &&
+    flow.phase === 'ChampSelect' &&
+    queue?.id > 0 &&
+    queue.id === session.value?.queueId &&
+    queue.gameMode === 'CLASSIC' &&
+    queue.mapId === 11
+  )
+    return flow.map
+  return undefined
+})
+const clientRules = computed<MatchupClientRules>(() => ({
+  seat: assignedLane.value,
+  summonerLevel: lcs.summoner.me?.summonerLevel,
+  map: currentMap.value,
+  runesDisabled: currentMap.value?.properties?.suppressRunesMasteriesPerks === true
+}))
+const matchupIdsUnverified = computed(() => {
+  const check = matchupIdCheck.value
+  return check !== null && check !== 'pending' && check !== 'known'
+})
+const patchComparison = ref<MatchupPatchComparison>()
+
+/** 只展示当前客户端能命名的完整组合，不用不明编号猜名字。 */
+function matchupChoiceName({ section, ids }: MatchupChoiceChange) {
+  const data = lcs.gameData
+  const names =
+    section === 'runes'
+      ? [data.perks[ids[0]]?.name, data.perkstyles.styles[ids[1]]?.name]
+      : ids.map((id) =>
+          section === 'summoner_spells' ? data.summonerSpells[id]?.name : data.items[id]?.name
+        )
+  return names.every(Boolean) ? names.join(section === 'core_items' ? ' → ' : ' + ') : ''
+}
+
 const displayMatchupStatus = computed(() => {
   const fallback = matchupOverlay.value && !hasCompleteMatchupLoadout(matchupOverlay.value)
   return `${matchupStatus.value}${fallback ? ' · 自动配置暂用通用构筑' : ''}`
@@ -1000,6 +1046,7 @@ function clearMatchupOverlay(status = '') {
   matchupSections.value = []
   matchupPopulation.value = null
   matchupIdCheck.value = null
+  patchComparison.value = undefined
   setMatchupLoadoutPending(false)
   setMatchupOverlay(null)
   syncAutomaticLoadout()
@@ -1148,28 +1195,34 @@ async function loadMatchupForIdentity(
     ]
       .filter(Boolean)
       .join(' · ')
-    // 取自上个补丁的构筑：符文、装备、召唤师技能的编号要在客户端当前资料里都查得到，才交给
-    // 自动配置；查不到、或资料还没到，就先只展示。资料之后到了会再核对（不重新请求）。
-    const idCheck =
-      population && population.version !== options.query.version
-        ? checkLoadoutIds(merged.overlay, lcs.gameData)
-        : null
-    setMatchupOverlay(
+    // 取自上个补丁的构筑，复用客户端当前资料核对可用性。资料之后到了会再核对（不重新请求）。
+    const idCheck = setMatchupOverlay(
       {
         ...merged.overlay,
-        __matchupPreviewOnly: draftPreviewOnly.value,
-        ...(idCheck && idCheck !== 'known' ? { __matchupIdsUnverified: true } : {})
+        __matchupPreviewOnly: draftPreviewOnly.value
       },
       labelText,
       identity,
       result?.meta ? { ...result.meta, sourceVersion: result.sourceVersion } : null,
       resolveMatchupLoadoutSource(!!result?.overlay, !!bz && (!bz.stale || !!bz.imageReference)) ??
         'OP.GG',
-      population
+      population,
+      { catalogue: lcs.gameData, rules: clientRules.value }
     )
     matchupPopulation.value = population
     matchupWidenReason.value = (population && result?.widenedBecause) || 'refused'
     matchupIdCheck.value = idCheck
+    // Bz 置顶或筛选过的内容不是 OP.GG 原始首选，不对它显示跨版本比较。
+    const comparison = result?.patchComparison
+    const overrides = new Set<string>(merged.sections)
+    patchComparison.value =
+      comparison && population
+        ? {
+            version: comparison.version,
+            same: comparison.same.filter((section) => !overrides.has(section)),
+            changed: comparison.changed.filter(({ section }) => !overrides.has(section))
+          }
+        : undefined
     const previousLock = matchupLock.value
     matchupLock.value = {
       owner: { ...options.requestToken.owner },
@@ -1458,11 +1511,12 @@ watch(
     lcs.gameData.items,
     lcs.gameData.perks,
     lcs.gameData.perkstyles,
-    lcs.gameData.summonerSpells
+    lcs.gameData.summonerSpells,
+    clientRules.value
   ],
   () => {
     const before = matchupOverlay.value
-    const check = recheckMatchupOverlayIds(lcs.gameData)
+    const check = recheckMatchupOverlayIds(lcs.gameData, clientRules.value)
     if (check === null) return
     matchupIdCheck.value = check
     if (matchupOverlay.value !== before) syncAutomaticLoadout()

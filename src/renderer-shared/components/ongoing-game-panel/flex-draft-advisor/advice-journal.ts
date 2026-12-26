@@ -19,12 +19,15 @@ import {
   type DraftAdviceSummary,
   type DraftPickKind,
   type DraftStatisticsState,
-  advanceDraftAdvice
+  SETTLED_OPPONENT_PROBABILITY,
+  advanceDraftAdvice,
+  draftKeyForSession
 } from '@shared/shards/draft-journal'
 import type { ChampSelectSession } from '@shared/types/league-client/champ-select'
 import { computed, watch } from 'vue'
 
 import type { BlindBanAdvice, DraftMeta } from './blind-model'
+import type { DraftLearning } from './learning'
 import type { DraftMatchups } from './matchup-loader'
 import type {
   BanAdvice,
@@ -35,9 +38,6 @@ import type {
   TargetPool
 } from './model'
 import type { DraftAdvisor } from './use-draft-advisor'
-
-/** The lane opponent counts as settled from this likelihood on. */
-export const SETTLED_OPPONENT_PROBABILITY = 0.9
 
 /** The advisor's results as plain values: exactly what the panel is drawn from. */
 export interface DraftAdviceState {
@@ -89,6 +89,53 @@ export function guessLaneOpponent(context: DraftContext, target: TargetPool) {
       top && top.weight >= SETTLED_OPPONENT_PROBABILITY && lockedIds.has(top.championId)
         ? top.championId
         : 0
+  }
+}
+
+/**
+ * Adjust confidence only. Keep the first locked opponent first, preserve relative odds
+ * between all the alternatives (including the unknown mass) and leave player choices,
+ * client assignments and settled opponents alone.
+ */
+export function calibrateOpponent(
+  context: DraftContext,
+  target: TargetPool,
+  learning: DraftLearning | null
+) {
+  if (!learning || learning.checks.opponent.status !== 'active') return target
+  const { named, source, likely } = guessLaneOpponent(context, target)
+  const top = named[0]
+  if (
+    !top ||
+    top.weight >= SETTLED_OPPONENT_PROBABILITY ||
+    source === 'manual' ||
+    source === 'client'
+  )
+    return target
+  const runnerUp = likely[1]?.weight
+  const change = learning.opponent({
+    source,
+    championId: top.championId,
+    probability: top.weight,
+    runnerUp
+  })
+  if (!change) return target
+  const second = runnerUp ?? 0
+  const minimum = second / (1 - top.weight + second)
+  const probability = Math.max(minimum + 1e-9, top.weight + change)
+  if (Math.abs(top.weight - probability) < 1e-6 || (probability - top.weight) * change <= 0)
+    return target
+  const scale = (1 - probability) / (1 - top.weight)
+  return {
+    ...target,
+    originalProbability: top.weight,
+    players: target.players.map((row) => ({
+      ...row,
+      weight: row.player.lockedChampionId === top.championId ? probability : row.weight * scale
+    })),
+    champions: target.champions
+      .map((row) => ({ ...row, weight: row === top ? probability : row.weight * scale }))
+      .sort((a, b) => b.weight - a.weight || a.championId - b.championId)
   }
 }
 
@@ -213,7 +260,18 @@ export function lookAtDraftAdvice(
       ? {
           championId: guess.named[0].championId,
           source: guess.source,
-          probability: guess.named[0].weight
+          probability: guess.named[0].weight,
+          ...(guess.likely[1] && guess.named[0].weight < 1
+            ? {
+                runnerUp:
+                  (guess.likely[1].weight *
+                    (1 - (state.target.originalProbability ?? guess.named[0].weight))) /
+                  (1 - guess.named[0].weight)
+              }
+            : {}),
+          ...(state.target.originalProbability !== undefined
+            ? { originalProbability: state.target.originalProbability }
+            : {})
         }
       : null,
     ownPick: context.self.lockedChampionId,
@@ -265,13 +323,21 @@ export function summarizeDraftAdvice(state: DraftAdviceState): DraftAdviceSummar
     ownPick: context.self.lockedChampionId,
     opponents: guess.named.map((row) => ({ championId: row.championId, probability: row.weight })),
     opponentSource: guess.source,
+    ...(state.target.originalProbability !== undefined ||
+    state.picks.slice(0, DRAFT_ADVICE_SHOWN).some((row) => row.personalShift) ||
+    (listed &&
+      [...state.bans, ...state.blindBans]
+        .slice(0, DRAFT_ADVICE_SHOWN)
+        .some((row) => row.personalShift))
+      ? { personalized: true }
+      : {}),
     statistics: overall
   }
 }
 
 /** Tells one champion select from the next; the main process adds whose it is. */
 export function draftKeyOf(context: DraftContext, session: ChampSelectSession | null) {
-  return `${context.queueId}:${session?.id || session?.gameId || 0}`
+  return draftKeyForSession(context.queueId, session)
 }
 
 /** Where the record and the summary go. */
@@ -310,10 +376,8 @@ export function readDraftAdviceState(advisor: DraftAdvisor): DraftAdviceState | 
  * Follows one advisor for as long as its scope lives: keeps the record of the champion select
  * up to date and hands it, and the summary, to the sink whenever they change.
  *
- * The record of a select is kept while the advisor has nothing to say for a moment (the client
- * connection dropped and came back): it goes on from where it was when the same select returns
- * and starts anew only for another select. What a window that has started over cannot know is
- * put back from the stored record by the main process (mergeDraftAdvice).
+ * Reconnecting windows start fresh. The main process can put back the stored snapshot after
+ * checking both the local account and the live select (mergeDraftAdvice).
  */
 export function useDraftAdviceJournal(
   advisor: DraftAdvisor,
@@ -333,6 +397,7 @@ export function useDraftAdviceJournal(
       return current
         ? {
             key: draftKeyOf(current.context, live),
+            accountKey: current.context.key,
             look: lookAtDraftAdvice(current, live),
             summary: summarizeDraftAdvice(current)
           }
@@ -344,12 +409,19 @@ export function useDraftAdviceJournal(
         published = summary
         sink.publish(value?.summary ?? null)
       }
-      if (!value) return
-      if (value.key !== key) {
-        key = value.key
+      // Reconnect to a known game without forgetting the turn the user already saw.
+      // A select with no game id, or the next account, has no such continuity.
+      if (!value && record?.gameId) return
+      if (
+        !value ||
+        value.accountKey !== key ||
+        (record?.gameId && value.look.gameId && value.look.gameId !== record.gameId)
+      ) {
+        key = value?.accountKey ?? null
         record = null
         reported = ''
       }
+      if (!value) return
       record = advanceDraftAdvice(record, value.look, now())
       const text = JSON.stringify(record)
       if (record && text !== reported) {

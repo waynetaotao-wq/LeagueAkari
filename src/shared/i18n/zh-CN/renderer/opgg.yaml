@@ -205,8 +205,23 @@ opgg:
     widened: '{{selected}} 本版本的该对位样本不足，对位数据取自 {{population}}'
     widenedIncomplete: '{{selected}} 本版本的该对位数据不全，对位数据取自 {{population}}'
     widenSwitch: 对位数据不够时，自动改用同段位上个版本的完整对位构筑（会标明来源）
-    widenedHint: 胜率、场次和对位构筑都是这一人群自己的数据。
-    unchecked: 其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。
+    widenedHint: 胜率、场次和对位构筑取自标注的人群。跨版本只比较同区同段位的热门选择，无法据此判断强弱。
+    waitingForClient: 正在等待客户端资料，暂不自动应用这套对位构筑。
+    unchecked: 客户端缺少这套构筑中的装备、符文或召唤师技能，已暂停自动应用这套构筑。
+    itemUnavailable: 有装备已下架或不能加入装备方案，暂不自动应用这套构筑。
+    omittedItems: 已略过当前客户端不可用的备选装备组合，首选不变。
+    runeUnavailable: 当前模式或符文页不支持这套符文，暂不自动应用这套构筑。
+    spellUnavailable: 当前模式、分路或账号等级不支持首选召唤师技能，暂不自动应用这套构筑。
+    differentChoices: '{{version}} 的热门{{choices}}与上版不同'
+    sameChoices: '{{choices}}与 {{version}} 的热门选择一致'
+    topPick: '{{version}} 热门{{choices}}改为{{name}}（选用率 {{rate}}）'
+    topTwo: '{{version}} 热门{{choices}}改为{{name}}（选用率 {{rate}}，第二名 {{second}}）'
+    choices:
+      runes: 基石与副系组合
+      boots: 鞋子
+      core_items: 核心装顺序
+      summoner_spells: 召唤师技能
+      starter_items: 出门装
     header: '对位数据取自 {{population}}'
   titlebar:
     title: 英雄数据
@@ -346,6 +361,7 @@ opgg:
     runes: 符文配法
     setSpellsFailedMessage: 设置召唤师技能失败：{{reason}}
     setRunesFailedMessage: 设置符文配法失败：{{reason}}
+    autoRunePageUnavailable: 没有可安全使用的符文页。请在客户端腾出一页后重试。
     spellsSet: '[$t(common:appName)] 已设置召唤师技能: {{spell1}} | {{spell2}}'
     runesSet: '[$t(common:appName)] 已{{action}}符文配法: {{name}}'
     sessionChampions:

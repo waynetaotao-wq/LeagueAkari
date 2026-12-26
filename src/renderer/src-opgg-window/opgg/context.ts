@@ -23,10 +23,16 @@ import {
   getChampionDataCapability
 } from '@shared/data-adapter/champion-data'
 import {
+  type PresetTarget,
+  canConfigureSeat,
+  personalPresets
+} from '@shared/shards/auto-champ-config'
+import {
   ModeType,
   OpggAramMayhemChampionAugmentsResponse,
   OpggChampionBuildResponse,
   OpggChampionsResponse,
+  type OpggRuneBuild,
   PositionType,
   RegionType,
   TierType
@@ -54,6 +60,7 @@ import {
   toOpggChampionOverviewViewModel,
   toOpggMayhemAugmentsViewModel
 } from './champion-data-view-model'
+import { areSameMatchupSession } from './matchup-lifecycle'
 import {
   applyMatchupOverlay,
   getMatchupLoadoutIdentity,
@@ -61,19 +68,11 @@ import {
   matchesMatchupOverlayIdentity,
   matchupOverlay,
   matchupOverlayIdentity,
+  matchupOverlayPopulation,
   opggPositionToMatchupLane,
   requestMatchupRefresh
 } from './matchup-overlay'
-import { hasItemsSets, useLoadout } from './utils/loadout'
-
-// 对齐 auto champ config (暂定)
-const AUTO_CHAMP_CONFIG_GAME_MODE_MAP: Record<string, string> = {
-  CLASSIC: 'normal',
-  URF: 'urf',
-  ARAM: 'aram',
-  NEXUSBLITZ: 'nexusblitz',
-  ULTBOOK: 'ultbook'
-}
+import { type ManualSlot, hasItemsSets, itemSetContentKey, useLoadout } from './utils/loadout'
 
 const OPGG_TO_UNIFIED_POSITION: Readonly<Record<string, ChampionDataPosition>> = {
   all: 'all',
@@ -179,7 +178,7 @@ export type OpggContext = {
    * [lolps] Zed99 卡片报告它在当前选人里已交回的项目（null 表示卡片不在了）。交回的项目
    * 立即按通用自动配置处理；没有报告时勾选的项目仍为 Zed99 保留。
    */
-  handBackZed99: (state: Zed99HandBack | null) => void
+  handBackZed99: (state: Zed99HandBack | null, held?: HeldSlots) => void
 
   cancel: () => void
 }
@@ -192,19 +191,14 @@ export type Zed99HandBack = {
   spells: boolean
 }
 
-type AutoChampConfigCheckOptions = {
-  championId: number | null
-  gameMode: string
-  queueType: string
-  assignedPosition?: string | null
-}
+type HeldSlots = Partial<Record<'runes' | 'spells', true>>
 
 type AutoChampConfigCheckResult = {
   hasRunesConfig: boolean
   hasSummonerSpellsConfig: boolean
 }
 
-type AutoChampConfigCheckFn = (options: AutoChampConfigCheckOptions) => AutoChampConfigCheckResult
+type AutoChampConfigCheckFn = (options: PresetTarget) => AutoChampConfigCheckResult
 
 class ChampionDataUnavailableError extends Error {
   constructor(readonly hasRequestFailure: boolean) {
@@ -213,6 +207,16 @@ class ChampionDataUnavailableError extends Error {
 }
 
 const LOADOUT_LANES = ['top', 'jungle', 'middle', 'bottom', 'utility']
+
+function runeIds(runes: OpggRuneBuild) {
+  return [
+    runes.primary_page_id,
+    runes.secondary_page_id,
+    ...runes.primary_rune_ids,
+    ...runes.secondary_rune_ids,
+    ...runes.stat_mod_ids
+  ].join(',')
+}
 
 /**
  * [lolps] 版本列表和英雄列表最多沿用这么久，超过后下一次取数时重取，窗口显示与否都一样
@@ -233,61 +237,21 @@ export const CHAMPION_LISTS_FRESH_AT_SESSION_START_MS = 60_000
 type AutoLoadoutRecord = {
   sessionId: string
   gameId: number
+  player: string
+  championId: number
   spells?: string
   runes?: string
+  spellSelection?: string
+  runeSelection?: string
   items?: string
-}
-
-/** 物品方案里真正写进客户端的装备；不含胜率、场次这类每次刷新都会浮动的统计。 */
-function itemSetContentKey(build: OpggChampionBuildResponse) {
-  const { starter_items, boots, prism_items, core_items, last_items } = build.data
-  return JSON.stringify(
-    [starter_items, boots, prism_items, core_items, last_items].map((rows) =>
-      (rows ?? []).map((row) => row.ids)
-    )
-  )
 }
 
 export function useHasAutoChampConfig(): AutoChampConfigCheckFn {
   const acs = useAutoChampConfigStore()
 
-  const resolveConfigKeys = (options: AutoChampConfigCheckOptions): string[] => {
-    if (options.gameMode === 'CLASSIC') {
-      if (options.queueType.startsWith('RANKED_')) {
-        const rankedKey = `ranked-${options.assignedPosition ?? 'undefined'}`
-        return [rankedKey, 'ranked-default']
-      }
-
-      return ['normal']
-    }
-
-    const mappedKey = AUTO_CHAMP_CONFIG_GAME_MODE_MAP[options.gameMode]
-    return mappedKey ? [mappedKey] : []
-  }
-
   return (options) => {
-    if (!options.championId) {
-      return {
-        hasRunesConfig: false,
-        hasSummonerSpellsConfig: false
-      }
-    }
-
-    const configKeys = resolveConfigKeys(options)
-    if (configKeys.length === 0) {
-      return {
-        hasRunesConfig: false,
-        hasSummonerSpellsConfig: false
-      }
-    }
-
-    const runesConfig = acs.settings.runesV2[options.championId]
-    const spellsConfig = acs.settings.summonerSpells[options.championId]
-
-    return {
-      hasRunesConfig: configKeys.some((key) => Boolean(runesConfig?.[key])),
-      hasSummonerSpellsConfig: configKeys.some((key) => Boolean(spellsConfig?.[key]))
-    }
+    const { runes, spells } = personalPresets(acs.settings, options)
+    return { hasRunesConfig: !!runes, hasSummonerSpellsConfig: !!spells }
   }
 }
 
@@ -303,7 +267,20 @@ export function provideOpgg() {
 
   const message = useMessage()
 
-  const { setSummonerSpells, setRunes, writeItemSets } = useLoadout()
+  // A manual choice in one section outranks even an unfinished first automatic read.
+  // Keep the other sections independent and let a trade or another draft start afresh.
+  const manualSlots = new Map<ManualSlot, symbol>()
+  const { setSummonerSpells, setRunes, writeItemSets } = useLoadout((slot) => {
+    const selection = Symbol()
+    const player = lcs.summoner.me?.puuid
+    const phase = lcs.gameflow.phase
+    manualSlots.set(slot, selection)
+    return () =>
+      manualSlots.get(slot) === selection &&
+      lcs.isConnected &&
+      lcs.summoner.me?.puuid === player &&
+      lcs.gameflow.phase === phase
+  })
   const autoLoadoutQueue = createLatestWinsAsyncQueue()
   const matchupLoadoutPending = ref(false)
   let lastAutoLoadout: AutoLoadoutRecord | null = null
@@ -464,6 +441,7 @@ export function provideOpgg() {
     maxListAgeMs?: number
   }) => {
     const generation = ++updateGeneration
+    const sessionAtRequest = activeSession.value
     queueKeeper.cancelAll()
     autoLoadoutQueue.invalidate()
     const maxListAgeMs = opts.maxListAgeMs ?? CHAMPION_LISTS_MAX_AGE_MS
@@ -605,6 +583,7 @@ export function provideOpgg() {
       if (generation !== updateGeneration) return false
 
       // commit：筛选、来源和数据始终属于同一轮请求。
+      loadedForSession = targetChampionId ? sessionAtRequest : null
       fallbackReason.value = null
       isDataUnavailable.value = false
       version.value = nextVersion
@@ -847,11 +826,9 @@ export function provideOpgg() {
     const queue = lcs.gameflow.session.gameData.queue
     // A trade changes the seat but leaves the completed pick action on the old champion.
     const championId =
-      queue.gameMode === 'KIWI'
+      queue.gameMode === 'KIWI' || self.championId > 0
         ? self.championId
-        : queue.gameMode === 'CLASSIC' && self.championId > 0
-          ? self.championId
-          : (selfActionChampionId ?? self.championId)
+        : (selfActionChampionId ?? self.championId)
 
     if (!championId) {
       return null
@@ -865,15 +842,53 @@ export function provideOpgg() {
       assignedPosition: self.assignedPosition
     })
 
+    const player = lcs.summoner?.me?.puuid ?? ''
+    const currentChampion = lcs.champSelect.currentChampion ?? 0
     return {
       sessionId: lcs.champSelect.session.id,
       gameId: lcs.champSelect.session.gameId,
+      player,
+      selfCellId,
+      writable:
+        lcs.isConnected &&
+        ows.settings.enabled === true &&
+        lcs.gameflow.phase === 'ChampSelect' &&
+        !!queue.type &&
+        (queue.gameMode !== 'CLASSIC' || currentChampion <= 0 || currentChampion === championId) &&
+        !lcs.champSelect.disabledChampionIds.has(championId) &&
+        canConfigureSeat(lcs.champSelect.session, lcs.gameflow.session, player, championId),
       championId,
       assignedPosition: self.assignedPosition,
       gameMode: queue.gameMode,
       hasAutoRunesConfig: autoChampConfig.hasRunesConfig,
       hasAutoSpellsConfig: autoChampConfig.hasSummonerSpellsConfig
     }
+  })
+
+  // A new draft can have the same champion and lane as the last one. The previous page
+  // stays visible during the debounce, but only a page loaded for this seat can be applied.
+  let loadedForSession: typeof activeSession.value = null
+
+  // The matchup may be replaced or lose eligibility independently of the champion page.
+  // A preview is not a change to the general loadout currently in use.
+  const approvedMatchup = computed(() =>
+    (!matchupOverlayPopulation.value ||
+      championDataStore.settings.widenMatchupPopulation !== false) &&
+    hasCompleteMatchupLoadout(matchupOverlay.value)
+      ? matchupOverlay.value
+      : null
+  )
+  // A background refresh can publish a new object with unchanged choices. While a
+  // client read is pending, compare the actual target and choices, not the win rates.
+  const approvedSlots = computed(() => {
+    const patch = approvedMatchup.value
+    if (!patch) return null
+    const { runes, summoner_spells } = patch as Partial<OpggChampionBuildResponse['data']>
+    return JSON.stringify([
+      getMatchupLoadoutIdentity(patch),
+      runes?.[0] && runeIds(runes[0]),
+      summoner_spells?.[0].ids
+    ])
   })
 
   const assignedPositionToLane = (assignedPosition?: string | null) => {
@@ -909,29 +924,39 @@ export function provideOpgg() {
   // opponent, a game it may not use, no firm opponent once the enemy picks are in. Those follow
   // the general rules below exactly like any other champion. A slot Zed99 has written is never
   // reported, so it is never overwritten here.
-  const zed99HandBack = shallowRef<Zed99HandBack | null>(null)
+  const zed99HandBack = shallowRef<(Zed99HandBack & { held: HeldSlots }) | null>(null)
   const handedBackByZed99 = (kind: 'autoZed99Runes' | 'autoZed99Spells') => {
     const state = zed99HandBack.value
     const active = activeSession.value
     if (!state || !active) return false
-    const sameDraft = state.sessionId
-      ? state.sessionId === active.sessionId
-      : state.gameId > 0 && state.gameId === active.gameId
-    return sameDraft && (kind === 'autoZed99Runes' ? state.runes : state.spells)
+    return (
+      areSameMatchupSession(state, active) &&
+      (kind === 'autoZed99Runes' ? state.runes : state.spells)
+    )
   }
 
-  // [lolps] Only reserve the opted-in slots on Zed in a known lane: Zed99 imports for any
-  // lane the panel or the client names, and for none that is only assumed. Never change
-  // recommendations, personal presets, item sets, or the user's ordinary auto-apply preferences.
+  // The card decides when a missing lane is settled. A provisional map ID or a late
+  // assignment must not let the general writer slip in just before that decision.
   const reservedByZed99 = (kind: 'autoZed99Runes' | 'autoZed99Spells') => {
     const active = activeSession.value
+    const state = zed99HandBack.value
+    // A switch stops future imports. It does not undo an import, a manual edit or an
+    // unconfirmed submission that may already have reached the client.
+    if (
+      active?.championId === 238 &&
+      active.gameMode === 'CLASSIC' &&
+      state?.held[kind === 'autoZed99Runes' ? 'runes' : 'spells'] &&
+      areSameMatchupSession(state, active)
+    )
+      return true
+    const mapId = lcs.gameflow.session?.gameData.queue.mapId
     return (
       ogs.frontendSettings[kind] === true &&
       championDataStore.availability.sources.opgg.enabled &&
       active?.championId === 238 &&
       active.gameMode === 'CLASSIC' &&
-      resolveLoadoutLane(active) !== null &&
-      lcs.gameflow.session?.gameData.queue.mapId === 11 &&
+      !!(active.sessionId || active.gameId) &&
+      (!mapId || mapId === 11) &&
       !handedBackByZed99(kind)
     )
   }
@@ -947,6 +972,8 @@ export function provideOpgg() {
       championId: number
       gameMode: string
       lane: string | null
+      player: string
+      selfCellId: number
     }
   ) => {
     if (!build || build.data.summary.id !== expected.championId) {
@@ -955,89 +982,101 @@ export function provideOpgg() {
     }
 
     const generation = updateGeneration
+    const matchupAtRequest = approvedSlots.value
     void autoLoadoutQueue.enqueue(async () => {
       // 排队期间选人、英雄、模式或真实分路可能已变化；执行前必须用最新状态复验。
       const active = activeSession.value
       if (
-        generation !== updateGeneration ||
-        isLoading.value ||
-        !effectiveSource.value ||
-        matchupLoadoutPending.value ||
-        !active ||
-        String(lcs.gameflow.phase) !== 'ChampSelect'
-      ) {
-        return
-      }
-      if (
+        !active?.writable ||
+        active !== loadedForSession ||
         active.sessionId !== expected.sessionId ||
         active.gameId !== expected.gameId ||
+        active.player !== expected.player ||
+        active.selfCellId !== expected.selfCellId ||
         active.championId !== expected.championId ||
-        active.gameMode !== expected.gameMode ||
-        active.championId === -3 ||
-        lcs.champSelect.disabledChampionIds.has(active.championId)
+        active.gameMode !== expected.gameMode
       ) {
         return
       }
-      if (resolveLoadoutLane(active) !== expected.lane) return
+      const current = () => {
+        const session = lcs.champSelect.session
+        return (
+          generation === updateGeneration &&
+          (active.gameMode !== 'CLASSIC' || matchupAtRequest === approvedSlots.value) &&
+          !isLoading.value &&
+          !!effectiveSource.value &&
+          !matchupLoadoutPending.value &&
+          ows.settings.enabled === true &&
+          lcs.isConnected &&
+          String(lcs.gameflow.phase) === 'ChampSelect' &&
+          activeSession.value === active &&
+          resolveLoadoutLane(active) === expected.lane &&
+          expected.selfCellId === session?.localPlayerCellId &&
+          expected.sessionId === session.id &&
+          expected.gameId === session.gameId &&
+          expected.player === lcs.summoner.me?.puuid &&
+          !lcs.champSelect.disabledChampionIds.has(active.championId) &&
+          canConfigureSeat(session, lcs.gameflow.session, expected.player, active.championId)
+        )
+      }
+      if (!current()) return
 
       // [lolps] 换了选人会话就从头记；同一局里每种内容只在与上次自动写入不同时才写。
       if (
-        lastAutoLoadout?.sessionId !== active.sessionId ||
-        lastAutoLoadout.gameId !== active.gameId
+        !lastAutoLoadout ||
+        lastAutoLoadout.player !== active.player ||
+        lastAutoLoadout.championId !== active.championId ||
+        !areSameMatchupSession(lastAutoLoadout, active)
       ) {
-        lastAutoLoadout = { sessionId: active.sessionId, gameId: active.gameId }
+        lastAutoLoadout = {
+          sessionId: active.sessionId,
+          gameId: active.gameId,
+          player: active.player,
+          championId: active.championId
+        }
+      } else {
+        // The game ID may arrive late. Do not turn a new identifier into a second write.
+        lastAutoLoadout.sessionId ||= active.sessionId
+        lastAutoLoadout.gameId ||= active.gameId
       }
       const written = lastAutoLoadout
       const matchup = getMatchupLoadoutIdentity(build.data)
       const matchupKey = matchup ? `${matchup.opponentChampionId}:${matchup.source}` : ''
 
       const writes: Promise<unknown>[] = []
-      const canWrite = (kind: 'autoZed99Runes' | 'autoZed99Spells') =>
-        !reservedByZed99(kind) &&
-        String(lcs.gameflow.phase) === 'ChampSelect' &&
-        activeSession.value === active &&
-        resolveLoadoutLane(active) === expected.lane
+      const canWrite = (slot: 'runes' | 'spells') =>
+        current() &&
+        !manualSlots.has(slot) &&
+        !reservedByZed99(slot === 'runes' ? 'autoZed99Runes' : 'autoZed99Spells') &&
+        (slot === 'runes'
+          ? ogs.frontendSettings.autoApplyRunes
+          : ogs.frontendSettings.autoApplySpells) === true
       const summonerSpells = build.data.summoner_spells
       const runes = build.data.runes
 
-      if (
-        !isMayhem &&
-        !active.hasAutoSpellsConfig &&
-        summonerSpells?.[0] &&
-        ogs.frontendSettings.autoApplySpells &&
-        !reservedByZed99('autoZed99Spells')
-      ) {
-        const key = [active.championId, summonerSpells[0].ids.join(','), flashPosition.value].join(
-          '|'
-        )
-        if (written.spells !== key) {
+      if (!isMayhem && !active.hasAutoSpellsConfig && summonerSpells?.[0] && canWrite('spells')) {
+        const spellKey = (preference: typeof flashPosition.value) =>
+          [active.championId, summonerSpells[0].ids.join(','), preference].join('|')
+        if (written.spells !== spellKey(flashPosition.value)) {
           writes.push(
-            setSummonerSpells(summonerSpells[0].ids, flashPosition.value, () =>
-              canWrite('autoZed99Spells')
-            ).then((ok) => {
-              if (ok === true) written.spells = key
+            setSummonerSpells(summonerSpells[0].ids, () => flashPosition.value, {
+              current: () => canWrite('spells'),
+              matches: (selection) =>
+                (selection.cellId == null || selection.cellId === active.selfCellId) &&
+                (selection.championId == null || selection.championId === active.championId) &&
+                (!selection.puuid || selection.puuid === active.player),
+              previous: written.spellSelection,
+              remember: (value, preference) => {
+                written.spellSelection = value
+                written.spells = spellKey(preference)
+              }
             })
           )
         }
       }
 
-      if (
-        !isMayhem &&
-        !active.hasAutoRunesConfig &&
-        runes?.[0] &&
-        ogs.frontendSettings.autoApplyRunes &&
-        !reservedByZed99('autoZed99Runes')
-      ) {
-        const key = [
-          active.championId,
-          position0,
-          matchupKey,
-          runes[0].primary_page_id,
-          runes[0].secondary_page_id,
-          runes[0].primary_rune_ids.join(','),
-          runes[0].secondary_rune_ids.join(','),
-          runes[0].stat_mod_ids.join(',')
-        ].join('|')
+      if (!isMayhem && !active.hasAutoRunesConfig && runes?.[0] && canWrite('runes')) {
+        const key = [active.championId, position0, matchupKey, runeIds(runes[0])].join('|')
         if (written.runes !== key) {
           writes.push(
             setRunes(
@@ -1047,15 +1086,24 @@ export function provideOpgg() {
                 position: position0,
                 matchup
               },
-              () => canWrite('autoZed99Runes')
-            ).then((ok) => {
-              if (ok === true) written.runes = key
-            })
+              {
+                current: () => canWrite('runes'),
+                previous: written.runeSelection,
+                remember: (value) => {
+                  written.runeSelection = value
+                  written.runes = key
+                }
+              }
+            )
           )
         }
       }
 
-      if (hasItemsSets(build) && ogs.frontendSettings.autoApplyItems) {
+      if (
+        !manualSlots.has('items') &&
+        hasItemsSets(build) &&
+        ogs.frontendSettings.autoApplyItems === true
+      ) {
         const key = [
           active.championId,
           mode0,
@@ -1065,12 +1113,19 @@ export function provideOpgg() {
         ].join('|')
         if (written.items !== key) {
           writes.push(
-            writeItemSets(build, {
-              position: position0,
-              mode: mode0,
-              region: region.value,
-              tier: tier.value
-            }).then((ok) => {
+            writeItemSets(
+              build,
+              {
+                position: position0,
+                mode: mode0,
+                region: region.value,
+                tier: tier.value
+              },
+              () =>
+                current() &&
+                !manualSlots.has('items') &&
+                ogs.frontendSettings.autoApplyItems === true
+            ).then((ok) => {
               if (ok === true) written.items = key
             })
           )
@@ -1105,7 +1160,7 @@ export function provideOpgg() {
     }
 
     const identity = matchupOverlayIdentity.value
-    const patch = matchupOverlay.value
+    const patch = approvedMatchup.value
     const lane = resolveLoadoutLane(active)
     const viewIdentity = {
       gameId: active.gameId,
@@ -1119,7 +1174,6 @@ export function provideOpgg() {
     const canUseMatchup =
       !!identity &&
       !!patch &&
-      hasCompleteMatchupLoadout(patch) &&
       active.championId === identity.myChampionId &&
       matchesMatchupOverlayIdentity(active.championId, identity, viewIdentity)
     const requiredLane = canUseMatchup && identity ? identity.lane : lane
@@ -1134,6 +1188,8 @@ export function provideOpgg() {
     enqueueAutomaticLoadout(build, laneToPosition(effectiveLane), mode.value, false, {
       sessionId: active.sessionId,
       gameId: active.gameId,
+      player: active.player,
+      selfCellId: active.selfCellId,
       championId: active.championId,
       gameMode: active.gameMode,
       lane
@@ -1142,10 +1198,10 @@ export function provideOpgg() {
 
   // [lolps] A slot that has just been handed back is written now, from the build in effect, not
   // at the next change of that build. The queue still writes only what differs from its last write.
-  const handBackZed99 = (state: Zed99HandBack | null) => {
+  const handBackZed99 = (state: Zed99HandBack | null, held: HeldSlots = {}) => {
     const wasRunes = handedBackByZed99('autoZed99Runes')
     const wasSpells = handedBackByZed99('autoZed99Spells')
-    zed99HandBack.value = state
+    zed99HandBack.value = state ? { ...state, held } : null
     if (
       (!wasRunes && handedBackByZed99('autoZed99Runes')) ||
       (!wasSpells && handedBackByZed99('autoZed99Spells'))
@@ -1153,14 +1209,52 @@ export function provideOpgg() {
       syncAutomaticLoadout()
   }
 
+  // Once the matchup has settled there may be no further draft event. Apply a newly
+  // enabled slot, or one that is no longer waiting for Zed99, from the current build.
+  watch(
+    [
+      () => ogs.frontendSettings.autoApplyRunes,
+      () => ogs.frontendSettings.autoApplySpells,
+      () => ogs.frontendSettings.autoApplyItems,
+      () => ogs.frontendSettings.autoZed99Runes,
+      () => ogs.frontendSettings.autoZed99Spells
+    ],
+    (
+      [runes, spells, items, zedRunes, zedSpells],
+      [wasRunes, wasSpells, wasItems, reservedRunes, reservedSpells]
+    ) => {
+      if (
+        (runes && (!wasRunes || (reservedRunes && !zedRunes))) ||
+        (spells && (!wasSpells || (reservedSpells && !zedSpells))) ||
+        (items && !wasItems)
+      )
+        syncAutomaticLoadout()
+    }
+  )
+
   // 在 500ms 的数据防抖之前同步淘汰旧选人快照，队列任务随后还会复验完整身份。
-  watch(activeSession, () => autoLoadoutQueue.invalidate(), { flush: 'sync' })
+  watch(
+    activeSession,
+    (next, previous) => {
+      autoLoadoutQueue.invalidate()
+      if (
+        !next ||
+        !previous ||
+        !areSameMatchupSession(next, previous) ||
+        next.championId !== previous.championId ||
+        next.player !== previous.player
+      )
+        manualSlots.clear()
+    },
+    { flush: 'sync' }
+  )
 
   watch(
     () => lcs.gameflow.phase,
     (phase) => {
       if (String(phase) !== 'ChampSelect') {
         autoLoadoutQueue.invalidate()
+        manualSlots.clear()
         // 选人结束后不再沿用“已写过”的记录：对局结束会清掉物品方案，下一局必须重新写。
         lastAutoLoadout = null
       }
@@ -1236,7 +1330,7 @@ export function provideOpgg() {
             : {})
         })
 
-        if (!updated) return
+        if (!updated || active !== activeSession.value) return
         listsCheckedForSession = listsSession
 
         // 处理自动化。若对位 overlay 已先返回，这里直接排入对位版；否则在
@@ -1254,14 +1348,13 @@ export function provideOpgg() {
         const canUseMatchup =
           active.gameMode === 'CLASSIC' &&
           !!identity &&
-          !!matchupOverlay.value &&
-          hasCompleteMatchupLoadout(matchupOverlay.value) &&
+          !!approvedMatchup.value &&
           active.championId === identity.myChampionId &&
           position0 === laneToPosition(identity.lane) &&
           matchesMatchupOverlayIdentity(active.championId, identity, viewIdentity)
         const effectiveBuild = applyMatchupOverlay(
           champion.value,
-          matchupOverlay.value,
+          approvedMatchup.value,
           canUseMatchup ? identity : null,
           viewIdentity
         )
@@ -1274,6 +1367,8 @@ export function provideOpgg() {
           {
             sessionId: active.sessionId,
             gameId: active.gameId,
+            player: active.player,
+            selfCellId: active.selfCellId,
             championId: active.championId,
             gameMode: active.gameMode,
             lane

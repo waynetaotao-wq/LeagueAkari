@@ -2,7 +2,8 @@ import {
   DRAFT_JOURNAL_MAX_RECORDS,
   type DraftAdviceLook,
   type DraftOutcomeGame,
-  advanceDraftAdvice
+  advanceDraftAdvice,
+  readDraftOutcome
 } from '@shared/shards/draft-journal'
 import { observable, reaction, runInAction } from 'mobx'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -13,7 +14,7 @@ import { DraftAdviceRecordEntity } from '../storage/entities/DraftAdviceRecord'
 import { DraftOwnAccountEntity } from '../storage/entities/DraftOwnAccount'
 import { createTestDataSource, isSqliteAvailable } from '../storage/test-database'
 import { DraftAdviceRecordController } from './advice-record-controller'
-import type { DraftJournalClientDataLoader } from './client-data-loader'
+import { DraftJournalClientDataLoader } from './client-data-loader'
 import {
   DRAFT_LINKED_MASTERY_TTL_MS,
   DRAFT_OUTCOME_FOLLOW_UP_DELAYS_MS,
@@ -67,6 +68,15 @@ async function createHarness(options: { timers?: boolean; available?: boolean } 
     sgpServerId: 'NA1',
     tokenReady: true,
     phase: null as string | null,
+    flowPhase: null as string | null,
+    selectId: 'select-1' as string | null,
+    selectGameId: 0,
+    localPuuid: null as string | null,
+    spectating: false,
+    playingSeats: [] as string[],
+    enemySeats: [] as string[],
+    localPick: null as number | null,
+    seated: [] as string[],
     queueId: 0,
     gameId: 0
   })
@@ -94,6 +104,36 @@ async function createHarness(options: { timers?: boolean; available?: boolean } 
         }
       },
       data: {
+        champSelect: {
+          get session() {
+            return client.selectId === null
+              ? null
+              : {
+                  id: client.selectId,
+                  queueId: client.queueId,
+                  gameId: client.selectGameId,
+                  localPlayerCellId: 0,
+                  isSpectating: client.spectating,
+                  ...(client.localPick !== null
+                    ? {
+                        actions: [
+                          [{ actorCellId: 0, type: 'pick', completed: client.localPick > 0 }]
+                        ]
+                      }
+                    : {}),
+                  myTeam: Array.from({ length: 5 }, (_, cellId) => ({
+                    cellId,
+                    puuid: cellId
+                      ? (client.seated[cellId - 1] ?? '')
+                      : (client.localPuuid ?? client.account?.puuid)
+                  })),
+                  theirTeam: Array.from({ length: 5 }, (_, index) => ({
+                    puuid: client.enemySeats[index] ?? '',
+                    cellId: 5 + index
+                  }))
+                }
+          }
+        },
         summoner: {
           get me() {
             return client.account
@@ -105,7 +145,14 @@ async function createHarness(options: { timers?: boolean; available?: boolean } 
           },
           get session() {
             return client.phase
-              ? { gameData: { gameId: client.gameId, queue: { id: client.queueId } } }
+              ? {
+                  phase: client.flowPhase ?? client.phase,
+                  gameData: {
+                    gameId: client.gameId,
+                    queue: { id: client.queueId },
+                    teamOne: client.playingSeats.map((puuid) => ({ puuid }))
+                  }
+                }
               : null
           }
         }
@@ -243,7 +290,7 @@ const playedGame = (
 
 /** A champion select of the logged-in account that reported once and then went into a game. */
 async function playSelect(h: Harness, gameId: number, key = `420:select-${gameId}`) {
-  await h.set({ phase: 'ChampSelect', queueId: 420, gameId: 0 })
+  await h.set({ phase: 'ChampSelect', queueId: 420, gameId: 0, selectId: key.split(':')[1] })
   await h.records.report(key, advice({ pick: { own: 103 } }))
   await h.set({ phase: 'GameStart', gameId })
   await h.set({ phase: 'InProgress' })
@@ -255,7 +302,104 @@ const ticked = (h: Harness) =>
     .map((account) => account.puuid)
     .toSorted()
 
+describe('draft outcomes from the local match-history fallback', () => {
+  it('requires an unambiguous participant id and uses game duration without inventing a lane', async () => {
+    const identity = { participantId: 7, player: { puuid: 'acc-a' } }
+    const participant = { participantId: 7, championId: 103, teamId: 100, stats: { win: true } }
+    const game = {
+      gameId: 42,
+      queueId: 420,
+      gameCreation: START,
+      gameDuration: 1200,
+      participantIdentities: [identity],
+      participants: [participant]
+    }
+    const games = [
+      game,
+      { ...game, gameId: 43, gameDuration: 120 },
+      { ...game, gameId: 44, gameDuration: 120, endOfGameResult: 'Abort_TooFewPlayers' },
+      {
+        ...game,
+        gameId: 45,
+        participantIdentities: [identity, { ...identity, player: { puuid: 'acc-b' } }]
+      },
+      { ...game, gameId: 46, participantIdentities: [identity, { ...identity, participantId: 8 }] },
+      {
+        ...game,
+        gameId: 47,
+        participants: [participant, { ...participant, stats: { win: false } }]
+      },
+      { ...game, gameId: 48, participants: [{ ...participant, participantId: 8 }] },
+      {
+        ...game,
+        gameId: 49,
+        participants: [{ ...participant, participantId: 0 }],
+        participantIdentities: [{ ...identity, participantId: 0 }]
+      },
+      { ...game, gameId: 50, participants: null },
+      { ...game, gameId: 51, participantIdentities: null }
+    ]
+    const getMatchHistory = vi.fn(async () => ({ data: { games: { games } } }))
+    const loader = new DraftJournalClientDataLoader({
+      sgp: { state: { isTokenReady: false } },
+      leagueClient: { api: { matchHistory: { getMatchHistory } } }
+    } as unknown as DraftJournalMainContext)
+    const rows = await loader.loadHistory('acc-a', 20)
+    expect(rows.map((row) => row.gameId)).toEqual([42, 43, 44])
+    expect(rows.map((row) => readDraftOutcome(row, 'acc-a'))).toMatchObject([
+      {
+        result: 'win',
+        ownChampionId: 103,
+        playedRole: null,
+        laneOpponentChampionId: null,
+        endedAt: START + 1200 * SECOND
+      },
+      null,
+      { result: 'remake' }
+    ])
+  })
+})
+
 describe.skipIf(!isSqliteAvailable)('own accounts ("these are mine too")', () => {
+  it('never groups logins under missing platforms or placeholder identities', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a, 'TENCENT_')
+    await h.login(ACCOUNTS.b, 'TENCENT_')
+    expect(await h.accounts.setLinked('acc-a', true)).toBe(false)
+    await h.login({ ...ACCOUNTS.b, puuid: '00000000-0000-0000-0000-000000000000' })
+    await h.set({ phase: 'ChampSelect', queueId: 420 })
+    expect(await h.records.report('420:select-1', advice())).toBe(false)
+    await h.login(ACCOUNTS.a, '  ')
+    expect(await h.dataSource.manager.find(DraftOwnAccountEntity)).toEqual([])
+    await h.login(ACCOUNTS.a, 'TENCENT_HN1')
+    expect(await h.records.report('420:select-1', advice())).toBe(true)
+    expect(await h.rows()).toMatchObject([{ sgpServerId: 'TENCENT_HN1' }])
+  })
+
+  it('waits for seats and excludes linked accounts when gameflow-session precedes gameflow-phase', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.b)
+    await playSelect(h, 100)
+    await h.set({ phase: 'Lobby', gameId: 0, selectId: null })
+    await h.login(ACCOUNTS.a)
+    await h.accounts.setLinked('acc-b', true)
+    await h.set({
+      phase: 'ReadyCheck',
+      flowPhase: 'ChampSelect',
+      queueId: 420,
+      selectId: 'draft',
+      enemySeats: ['acc-b']
+    })
+    expect(await h.records.query()).toEqual([])
+    await h.set({ phase: 'ChampSelect', selectId: null })
+    expect(await h.records.query()).toEqual([])
+    await h.set({ selectId: 'draft' })
+    expect(h.loadMastery).not.toHaveBeenCalled()
+    await h.set({ enemySeats: [] })
+    expect(await h.records.query()).toHaveLength(1)
+    expect(h.loadMastery).toHaveBeenCalledTimes(1)
+  })
+
   it('remembers every login and lists the other accounts of the same server, none ticked', async () => {
     const h = await createHarness()
     await h.login(ACCOUNTS.a)
@@ -444,6 +588,224 @@ describe.skipIf(!isSqliteAvailable)('own accounts ("these are mine too")', () =>
 })
 
 describe.skipIf(!isSqliteAvailable)('champion select records', () => {
+  it('aborts the previous login’s outstanding look, including a round trip through another server', async () => {
+    const h = await createHarness({ timers: true })
+    await h.login(ACCOUNTS.a)
+    await playSelect(h, 9002)
+    const pending = Promise.withResolvers<DraftOutcomeGame[]>()
+    h.loadHistory.mockReturnValueOnce(pending.promise)
+    h.change({ phase: 'Lobby' })
+    await vi.advanceTimersByTimeAsync(1)
+    const signal = h.loadHistory.mock.calls[0][2]
+    expect(signal?.aborted).toBe(false)
+    const stale = h.records.query()
+    h.change({ sgpServerId: 'EUW' })
+    h.change({ sgpServerId: 'NA1' })
+    expect(signal?.aborted).toBe(true)
+    pending.resolve([playedGame(9002, 'acc-a')])
+    expect(await stale).toEqual([])
+    await h.settle()
+    expect(await h.rows()).toMatchObject([{ gameId: 9002, status: 'pending' }])
+  })
+
+  it('does not revive the last draft when a new zero id arrives without an intermediate phase', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 420, selectId: '' })
+    await h.records.report('420:0', advice({ pick: { own: 103 }, allBans: [99] }))
+    await h.records.report('420:0', advice({ allBans: [23] }))
+    expect(await h.records.query()).toMatchObject([
+      { status: 'open', advice: { pick: { own: 0 }, allBans: [23] } },
+      { status: 'no-game', advice: { pick: { own: 103 }, allBans: [99] } }
+    ])
+  })
+
+  it('still accepts the last matching report on the way into the game, only for one minute', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await playSelect(h, 9001, '420:select-1')
+    await h.set({ selectId: null })
+    expect(await h.records.report('420:select-2', advice())).toBe(false)
+    expect(await h.records.report('420:select-1', advice({ gameId: 123 }))).toBe(false)
+    expect(
+      await h.records.report('420:select-1', advice({ gameId: 9001, pick: { own: 84 } }))
+    ).toBe(true)
+    h.clock.now += MINUTE + 1
+    expect(await h.records.report('420:select-1', advice({ pick: { own: 33 } }))).toBe(false)
+    expect(await h.records.query()).toMatchObject([
+      { gameId: 9001, status: 'pending', advice: { pick: { own: 84 } } }
+    ])
+  })
+
+  it('accepts a corrected queue, but not the last account’s session or its late reports', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 440, selectId: 'old', localPuuid: 'acc-a' })
+    await h.set({ queueId: 420, selectGameId: 40 })
+    expect(await h.records.report('420:old', advice({ gameId: 40 }))).toBe(true)
+    await h.login(ACCOUNTS.b, 'EUW')
+    expect(await h.records.report('420:old', advice({ gameId: 40 }))).toBe(false)
+    await h.set({ localPuuid: 'acc-b', selectId: 'new', selectGameId: 41 })
+    expect(await h.records.report('420:old', advice({ gameId: 40 }))).toBe(false)
+    expect(await h.records.report('420:new', advice({ gameId: 40 }))).toBe(false)
+    expect(h.records.setManualChoices('420:old', { role: 'top' })).toBe(false)
+    expect(await h.records.report('420:new', advice({ gameId: 41 }))).toBe(true)
+    expect(await h.records.query()).toMatchObject([{ gameId: 41 }])
+    expect(await h.rows()).toMatchObject([
+      { puuid: 'acc-a', sgpServerId: 'NA1', draftKey: '420:old' },
+      { puuid: 'acc-b', sgpServerId: 'EUW', draftKey: '420:new' }
+    ])
+  })
+
+  it('upgrades a provisional key during the first insert and preserves its bans and manual choices', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 710, selectId: '000' })
+    h.records.setManualChoices('710:0', { role: 'jungle' })
+    const scout = { mode: 'scouted', queueId: 710, allBans: [55] }
+    const first = h.records.report('710:0', advice({ ...scout, ban: { own: [55] } }))
+    h.change({ selectId: ' ', selectGameId: 725 })
+    const last = h.records.report('710:725', advice({ ...scout, gameId: 725, pick: { own: 103 } }))
+    expect(h.live.choices).toMatchObject({ draftKey: '710:725', role: 'jungle' })
+    expect(await h.records.report('710:0', advice(scout))).toBe(false)
+    h.change({ phase: 'GameStart', gameId: 724 })
+    expect(await Promise.all([first, last])).toEqual([true, true])
+    await h.set({ phase: 'InProgress', gameId: 725 })
+    expect(await h.rows()).toMatchObject([{ draftKey: '710:725', gameId: 725, status: 'pending' }])
+    expect(await h.records.query()).toMatchObject([
+      { advice: { ban: { own: [55] }, pick: { own: 103 } } }
+    ])
+  })
+
+  it('distinguishes same-queue replacements without a phase change and a restart with the same provisional key', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 420, selectId: 'one' })
+    const first = h.records.report('420:one', advice({ gameId: 1 }))
+    h.change({ selectId: 'two', selectGameId: 2 })
+    const second = h.records.report('420:two', advice({ gameId: 2 }))
+    expect(await Promise.all([first, second])).toEqual([true, true])
+    await h.set({ phase: 'Matchmaking' })
+    await h.set({ phase: 'ChampSelect', selectId: '', selectGameId: 0 })
+    await h.records.report('420:0', advice({ pick: { own: 103 }, allBans: [22] }))
+    await h.set({ selectId: null })
+    await h.set({ selectId: '0', localPick: 0 })
+    expect(await h.records.report('420:0', advice({ pick: { own: 103 }, allBans: [22] }))).toBe(
+      false
+    )
+    await h.records.report('420:0', advice({ allBans: [84] }))
+    expect(
+      (await h.rows()).map((row) => [row.draftKey, row.status, JSON.parse(row.advice).pick.own])
+    ).toEqual([
+      ['420:one', 'no-game', 0],
+      ['420:two', 'no-game', 0],
+      ['420:0', 'no-game', 103],
+      ['420:0', 'open', 0]
+    ])
+  })
+
+  it('attaches only a matching playing session and never a later spectated game', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 710, selectId: '' })
+    const scout = advice({ queueId: 710, mode: 'scouted', pick: { own: 103 } })
+    await h.records.report('710:0', scout)
+    await h.set({ phase: 'GameStart', flowPhase: 'ChampSelect', gameId: 777 })
+    expect(await h.rows()).toMatchObject([{ gameId: null, status: 'pending' }])
+    await h.set({ phase: 'InProgress', flowPhase: null, gameId: 0 })
+    await h.set({ phase: 'EndOfGame' })
+    await h.set({ phase: 'Lobby' })
+    await h.set({ phase: 'WatchInProgress', gameId: 77 })
+    expect(await h.rows()).toMatchObject([{ gameId: null, status: 'pending' }])
+    h.histories.set('acc-a', [playedGame(88, 'acc-a', { queueId: 710 })])
+    await h.set({ phase: 'Lobby' })
+    await h.records.complete(true)
+    expect(await h.rows()).toMatchObject([{ gameId: 88, status: 'done' }])
+  })
+
+  it('finishes the last report even when game start arrives during the first save', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 420, selectId: 'quick' })
+    const previous = advanceDraftAdvice(
+      null,
+      look({
+        pickTurn: true,
+        enemyPicks: [4],
+        opponent: { championId: 4, source: 'mixed', probability: 0.72, originalProbability: 0.65 }
+      }),
+      START
+    )!
+    const atLock = advanceDraftAdvice(
+      previous,
+      look({
+        ownPick: 103,
+        opponent: { championId: 4, source: 'mixed', probability: 0.72, originalProbability: 0.65 }
+      }),
+      START + 100
+    )!
+    const changed = advanceDraftAdvice(atLock, look({ ownPick: 61, role: 'top' }), START + 500)!
+    const first = h.records.report('420:quick', atLock)
+    const last = h.records.report('420:quick', changed)
+    h.change({ phase: 'GameStart', gameId: 9001 })
+    await Promise.all([first, last, h.settle()])
+    const rows = await h.records.query()
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({
+      status: 'pending',
+      gameId: 9001,
+      advice: {
+        pick: { own: 61, atLock: { championId: 103, role: 'middle' } },
+        opponent: { atLock: { championId: 4, originalProbability: 0.65 } }
+      }
+    })
+    expect(await h.records.report('420:quick', advice({ gameId: 9999 }))).toBe(false)
+    expect((await h.rows())[0].gameId).toBe(9001)
+  })
+
+  it('does not query a seated linked account or retain its subscription after switching accounts', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.b)
+    await playSelect(h, 9001)
+    await h.set({ phase: 'Lobby' })
+    await h.login(ACCOUNTS.a)
+    await h.accounts.setLinked('acc-b', true)
+    expect(await h.records.query()).toHaveLength(1)
+    await h.set({ phase: 'ChampSelect', queueId: 420, seated: ['acc-b'] })
+    expect(await h.records.query()).toEqual([])
+    expect(h.loadMastery).not.toHaveBeenCalled()
+    h.loadHistory.mockClear()
+    await h.records.complete(true)
+    expect(h.loadHistory).not.toHaveBeenCalled()
+    await h.set({ seated: [] })
+    expect(await h.records.query()).toHaveLength(1)
+    expect(h.loadMastery).toHaveBeenCalledTimes(1)
+    const stale = h.records.query()
+    h.change({ account: ACCOUNTS.d })
+    expect(h.links.accounts).toEqual([])
+    expect(await stale).toEqual([])
+    await h.settle()
+    expect(await h.records.query()).toEqual([])
+  })
+
+  it('rejects mismatched queues and defers a contradictory result rather than training on it', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 420 })
+    expect(await h.records.report('710:test', advice({ mode: 'scouted', queueId: 710 }))).toBe(
+      false
+    )
+    expect(await h.records.report('420:test', advice({ mode: 'scouted' }))).toBe(false)
+    await playSelect(h, 9010)
+    h.histories.set('acc-a', [playedGame(9010, 'acc-a', { queueId: 440 })])
+    await h.set({ phase: 'Lobby' })
+    await h.records.complete(true)
+    expect((await h.rows())[0].status).toBe('pending')
+    h.histories.set('acc-a', [playedGame(9010, 'acc-a')])
+    await h.records.complete(true)
+    expect((await h.rows())[0].status).toBe('done')
+  })
+
   it('keeps one row per champion select, owned by the logged-in account, without anybody else in it', async () => {
     const h = await createHarness()
     await h.login(ACCOUNTS.a)
@@ -513,7 +875,8 @@ describe.skipIf(!isSqliteAvailable)('champion select records', () => {
         allBans: [84, 9],
         pickTurn: true,
         showing: 103,
-        enemyPicks: [62]
+        enemyPicks: [62],
+        opponent: { championId: 62, source: 'mixed', probability: 0.3 }
       }),
       look({
         banDone: true,
@@ -578,7 +941,7 @@ describe.skipIf(!isSqliteAvailable)('champion select records', () => {
   it('does not take up an old row for another champion select that carries the same key', async () => {
     const h = await createHarness()
     await h.login(ACCOUNTS.a)
-    await h.set({ phase: 'ChampSelect', queueId: 710 })
+    await h.set({ phase: 'ChampSelect', queueId: 710, selectId: '0' })
     await h.records.report(
       '710:0',
       advice({ queueId: 710, mode: 'scouted', ban: { own: [13] }, allBans: [13, 1] })
@@ -658,6 +1021,116 @@ describe.skipIf(!isSqliteAvailable)('champion select records', () => {
     expect(await h.rows()).toMatchObject([{ status: 'pending', gameId: 9003 }])
   })
 
+  it('withdraws a conflicting start id and waits for one unclaimed game of the locked champion', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 710, selectId: '0' })
+    await h.records.report('710:0', advice({ queueId: 710, mode: 'scouted', pick: { own: 103 } }))
+    h.clock.now += 4 * MINUTE
+    h.change({ phase: 'GameStart', gameId: 111 })
+    await h.set({ phase: 'InProgress', gameId: 222 })
+    expect(await h.rows()).toMatchObject([{ status: 'pending', gameId: null }])
+    h.clock.now += 30 * MINUTE
+    const previous = playedGame(111, 'acc-a', { queueId: 710, gameCreation: START - 33 * MINUTE })
+    const actual = playedGame(222, 'acc-a', { queueId: 710 })
+    h.histories.set('acc-a', [previous, actual, { ...actual, gameId: 333 }])
+    await h.set({ phase: 'EndOfGame' })
+    await h.records.complete(true)
+    expect(await h.rows()).toMatchObject([{ status: 'pending', gameId: null }])
+    h.histories.set('acc-a', [previous, actual])
+    await h.records.complete(true)
+    expect(await h.rows()).toMatchObject([{ status: 'done', gameId: 222 }])
+  })
+
+  it('repairs stale inferred ids on restart without double claiming an older game or overriding a trade', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await h.set({ phase: 'ChampSelect', queueId: 420, selectGameId: 101 })
+    await h.records.report('420:select-1', advice({ gameId: 101, pick: { own: 238 } }))
+    await h.set({ phase: 'InProgress', gameId: 100 })
+    h.clock.now += 32 * MINUTE
+    h.histories.set('acc-a', [playedGame(101, 'acc-a')])
+    await h.set({ phase: 'Lobby', selectGameId: 0 })
+    await h.records.complete(true)
+    const [old] = await h.rows()
+    expect(old).toMatchObject({ gameId: 101, status: 'done' })
+    // Earlier builds persisted an id from the first playing event even when it was stale.
+    for (const gameId of [101, 102]) {
+      await h.entities.saveRecord(
+        Object.assign(new DraftAdviceRecordEntity(), old, {
+          id: undefined,
+          draftKey: '420:0',
+          createdAt: h.clock.now,
+          updatedAt: h.clock.now,
+          gameId,
+          advice: JSON.stringify(advice({ pick: { own: 103 } })),
+          status: 'pending',
+          outcome: null
+        })
+      )
+      h.clock.now += 32 * MINUTE
+    }
+    const games = [101, 102, 103].map((id, index) =>
+      playedGame(id, 'acc-a', { gameCreation: START + (5 + index * 32) * MINUTE })
+    )
+    h.histories.set('acc-a', games)
+    await h.records.complete(true)
+    expect((await h.rows()).map((row) => [row.gameId, row.status])).toEqual([
+      [101, 'done'],
+      [102, 'done'],
+      [103, 'done']
+    ])
+  })
+
+  it('does not replace a still-uncorroborated transition id with another match during a delayed update', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    await playSelect(h, 99)
+    const actual = playedGame(99, 'acc-a')
+    h.histories.set('acc-a', [playedGame(98, 'acc-a'), { ...actual, gameCreation: undefined }])
+    await h.set({ phase: 'EndOfGame' })
+    await h.records.complete(true)
+    expect(await h.rows()).toMatchObject([{ status: 'pending', gameId: 99 }])
+    h.histories.set('acc-a', [playedGame(98, 'acc-a'), actual])
+    await h.records.complete(true)
+    expect(await h.rows()).toMatchObject([{ status: 'done', gameId: 99 }])
+  })
+
+  it('lets history resolve a transient lobby only when the playing session corroborates this select', async () => {
+    const h = await createHarness()
+    await h.login(ACCOUNTS.a)
+    for (const [index, entry] of [
+      { gameId: 199, playingSeats: ['acc-a'] },
+      { gameId: 201, playingSeats: ['acc-b'] },
+      { gameId: 202, playingSeats: ['acc-a'], spectating: true },
+      { gameId: 203, playingSeats: ['acc-a'] }
+    ].entries()) {
+      const id = 200 + index
+      await h.set({
+        phase: 'ChampSelect',
+        queueId: 420,
+        selectGameId: id,
+        flowPhase: null,
+        spectating: false
+      })
+      await h.records.report('420:select-1', advice({ gameId: id }))
+      await h.set({ phase: 'Lobby', flowPhase: 'InProgress', ...entry })
+      h.clock.now += MINUTE
+    }
+    expect((await h.rows()).map((row) => row.status)).toEqual([
+      'no-game',
+      'no-game',
+      'no-game',
+      'open'
+    ])
+    await h.set({ phase: 'InProgress' })
+    h.clock.now += 30 * MINUTE
+    h.histories.set('acc-a', [playedGame(203, 'acc-a')])
+    await h.set({ phase: 'EndOfGame', flowPhase: null })
+    await h.records.complete(true)
+    expect((await h.rows())[3]).toMatchObject({ gameId: 203, status: 'done' })
+  })
+
   it('finds the game of a select whose end it never saw', async () => {
     const h = await createHarness()
     await h.login(ACCOUNTS.a)
@@ -690,7 +1163,7 @@ describe.skipIf(!isSqliteAvailable)('champion select records', () => {
     // Eight minutes later: a new select, the same champion, and this one is played.
     h.clock.now += 8 * MINUTE
     await h.login(ACCOUNTS.a)
-    await h.set({ phase: 'ChampSelect', queueId: 710, gameId: 0 })
+    await h.set({ phase: 'ChampSelect', queueId: 710, gameId: 0, selectId: 'select-2' })
     await h.records.report(
       '710:select-2',
       advice({ queueId: 710, mode: 'scouted', pick: { own: 103 } })
@@ -754,7 +1227,7 @@ describe.skipIf(!isSqliteAvailable)('champion select records', () => {
     for (const account of [ACCOUNTS.b, ACCOUNTS.d]) {
       await h.login(account)
       h.clock.now += MINUTE
-      await h.set({ phase: 'ChampSelect', queueId: 420 })
+      await h.set({ phase: 'ChampSelect', queueId: 420, selectId: account.puuid })
       await h.records.report(`420:${account.puuid}`, advice())
       await h.set({ phase: 'Lobby' })
     }
@@ -876,7 +1349,7 @@ describe.skipIf(!isSqliteAvailable)('when match history is asked for a finished 
     await h.tick(10 * SECOND)
     await h.set({ phase: 'Matchmaking' })
     await h.tick(70 * SECOND)
-    await h.set({ phase: 'ChampSelect', queueId: 420, gameId: 0 })
+    await h.set({ phase: 'ChampSelect', queueId: 420, gameId: 0, selectId: 'select-2' })
     // The panel reads the scoreboard whenever the record of the running select changes.
     for (let index = 0; index < 60; index++) {
       await h.records.report(
@@ -955,7 +1428,7 @@ describe.skipIf(!isSqliteAvailable)('when match history is asked for a finished 
     await vi.advanceTimersByTimeAsync(SECOND)
     expect(h.loadHistory).toHaveBeenCalledTimes(1)
 
-    h.change({ phase: 'ChampSelect', queueId: 420, gameId: 0 })
+    h.change({ phase: 'ChampSelect', queueId: 420, gameId: 0, selectId: 'select-2' })
     const stored = await Promise.all(
       [0, 1, 2].map((index) =>
         h.records.report(

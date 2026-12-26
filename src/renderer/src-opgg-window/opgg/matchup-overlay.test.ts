@@ -310,17 +310,143 @@ describe('a build of the previous patch against the client’s current catalogue
     expect(hasCompleteMatchupLoadout({ ...build, __matchupIdsUnverified: true })).toBe(false)
   })
 
+  it('checks the purchasable recipe, preserving passive items and ignoring upgrades outside the store', () => {
+    const client = catalogue()
+    client.items[3042] = { id: 3042, inStore: false, displayInItemSets: false }
+    client.items[3004] = { id: 3004, inStore: true, active: false }
+    expect(checkLoadoutIds(build, client, 'middle')).toBe('known')
+    client.items[3004] = { id: 3004, inStore: false }
+    expect(checkLoadoutIds(build, client, 'middle')).toBe('itemUnavailable')
+    client.items[3004] = { id: 3004, inStore: true, displayInItemSets: false }
+    expect(checkLoadoutIds(build, client, 'middle')).toBe('itemUnavailable')
+  })
+
+  it('checks the spell pair to be written against the mode and lane, without requiring Flash', () => {
+    const client = catalogue()
+    client.summonerSpells[3] = { id: 3, gameModes: ['CLASSIC'] }
+    client.summonerSpells[11] = { id: 11, gameModes: ['CLASSIC'] }
+    client.summonerSpells[32] = { id: 32, gameModes: ['ARAM'] }
+    const spells = (...pairs: number[][]) => ({ ...build, summoner_spells: pairs.map(pick) })
+    expect(checkLoadoutIds(spells([3, 14], [4, 32]), client, 'middle')).toBe('known')
+    expect(checkLoadoutIds(spells([4, 32], [3, 14]), client, 'middle')).toBe('spellUnavailable')
+    expect(checkLoadoutIds(spells([4, 11]), client, 'middle')).toBe('spellUnavailable')
+    expect(checkLoadoutIds(build, client, 'jungle')).toBe('spellUnavailable')
+    expect(checkLoadoutIds(spells([11, 3]), client, 'jungle')).toBe('known')
+  })
+
+  it('checks map restrictions, seat, and level without changing the player’s selected pair', () => {
+    const client = catalogue()
+    client.summonerSpells[14] = { id: 14, gameModes: ['CLASSIC'], summonerLevel: 9 }
+    const map = {
+      perPositionDisallowedSummonerSpells: { MID: { spells: [14] } },
+      perPositionRequiredSummonerSpells: { SUPPORT: { spells: [7] } }
+    }
+    expect(checkLoadoutIds(build, client, 'middle', { map })).toBe('spellUnavailable')
+    expect(checkLoadoutIds(build, client, 'top', { map, seat: 'utility' })).toBe('spellUnavailable')
+    expect(checkLoadoutIds(build, client, 'middle', { seat: 'jungle' })).toBe('spellUnavailable')
+    expect(checkLoadoutIds(build, client, 'top', { map, summonerLevel: 8 })).toBe(
+      'spellUnavailable'
+    )
+    expect(checkLoadoutIds(build, client, 'top', { map, summonerLevel: 9 })).toBe('known')
+    expect(checkLoadoutIds(build, client, 'top', { runesDisabled: true })).toBe('runeUnavailable')
+    expect(build.summoner_spells[0].ids).toEqual([4, 14])
+  })
+
+  it('rejects a moved rune, wrong shard slot or colliding secondary rows even when every id exists', () => {
+    const client = catalogue()
+    const regular = (...perks: number[]) => ({ type: 'kMixedRegularSplashable', perks })
+    const main = {
+      allowedSubStyles: [8200],
+      slots: [
+        { type: 'kKeyStone', perks: [8112] },
+        regular(8139),
+        regular(8143),
+        regular(8106),
+        ...[
+          [5008, 5005],
+          [5008, 5001],
+          [5011, 5001]
+        ].map((perks) => ({ type: 'kStatMod', perks }))
+      ]
+    }
+    client.perkstyles.styles[8100] = main
+    client.perkstyles.styles[8200] = {
+      slots: [regular(8226, 8275), regular(8210), regular(8236)]
+    }
+    const page = (change: Partial<(typeof build.runes)[0]>) => ({
+      ...build,
+      runes: [{ ...build.runes[0], ...change }]
+    })
+    // Reversed secondary order and repeated fragments from different slots are valid.
+    expect(checkLoadoutIds(page({ secondary_rune_ids: [8210, 8226] }), client)).toBe('known')
+    expect(checkLoadoutIds(page({ secondary_rune_ids: [8226, 8275] }), client)).toBe(
+      'runeUnavailable'
+    )
+    expect(checkLoadoutIds(page({ stat_mod_ids: [5011, 5008, 5008] }), client)).toBe(
+      'runeUnavailable'
+    )
+    expect(checkLoadoutIds(page({ primary_rune_ids: [8112, 8143, 8139, 8106] }), client)).toBe(
+      'runeUnavailable'
+    )
+    const wrongGroup = { ...build, runes: [{ ...build.runes[0], id: 8128, is_group_total: true }] }
+    expect(checkLoadoutIds(wrongGroup, client)).toBe('runeUnavailable')
+    client.perkstyles.styles[8100] = {
+      ...main,
+      slots: main.slots.map((slot, i) => (i === 1 ? regular() : slot))
+    }
+    expect(checkLoadoutIds(build, client)).toBe('runeUnavailable')
+    client.perkstyles.styles[8100] = { ...main, allowedSubStyles: [8000] }
+    expect(checkLoadoutIds(build, client)).toBe('runeUnavailable')
+  })
+
+  it('omits only incompatible alternative item rows, restoring the original rows without changing preview eligibility', () => {
+    const previous = { region: 'kr', tier: 'emerald_plus', version: '16.16' }
+    const core_items = [pick([3142, 3042]), pick([6694, 6656]), pick([3004, 6694])]
+    const original = { ...build, core_items }
+    const client = catalogue()
+    client.items[6656] = { id: 6656, inStore: false }
+    expect(
+      setMatchupOverlay(original, '', identity, null, 'OP.GG', previous, {
+        catalogue: client,
+        rules: {}
+      })
+    ).toBe('known')
+    expect(matchupOverlay.value?.core_items).toEqual([core_items[0], core_items[2]])
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(original.core_items).toHaveLength(3)
+    const checked = matchupOverlay.value
+    expect(recheckMatchupOverlayIds(client)).toBe('known')
+    expect(matchupOverlay.value).toBe(checked)
+    setMatchupOverlayPreviewOnly(true)
+    client.items[6656] = { id: 6656, inStore: true }
+    expect(recheckMatchupOverlayIds(client)).toBe('known')
+    expect(matchupOverlay.value?.core_items).toEqual(core_items)
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    setMatchupOverlayPreviewOnly(false)
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    // If the leading combination is no longer usable, leave everything visible. Never promote the next one.
+    client.items[3142] = { id: 3142, inStore: false }
+    expect(recheckMatchupOverlayIds(client)).toBe('itemUnavailable')
+    expect(matchupOverlay.value?.core_items).toEqual(core_items)
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    // The same row in Bz may be an intentional promoted recommendation. Never trim it.
+    const mixed = { ...build, core_items: [core_items[2], core_items[0]] }
+    expect(
+      setMatchupOverlay(mixed, '', identity, null, 'OP.GG+BZ', previous, {
+        catalogue: client,
+        rules: {}
+      })
+    ).toBe('itemUnavailable')
+    expect(matchupOverlay.value?.core_items).toEqual(mixed.core_items)
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    setMatchupOverlay(null)
+  })
+
   it('checks the build on screen again when the catalogue changes, and only a build of another patch', () => {
     const previousPatch = { region: 'kr', tier: 'emerald_plus', version: '16.16' }
     // Published before the catalogue arrived: on screen, not handed to the automatic loadout.
-    setMatchupOverlay(
-      { ...build, __matchupIdsUnverified: true },
-      '',
-      identity,
-      null,
-      'OP.GG',
-      previousPatch
-    )
+    expect(setMatchupOverlay(build, '', identity, null, 'OP.GG', previousPatch)).toBe('pending')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
     expect(recheckMatchupOverlayIds(empty())).toBe('pending')
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
 

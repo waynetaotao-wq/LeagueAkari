@@ -85,7 +85,20 @@ vi.mock('i18next-vue', () => {
       '{{selected}} 本版本的该对位数据不全，对位数据取自 {{population}}',
     'opgg.matchup.widenSwitch':
       '对位数据不够时，自动改用同段位上个版本的完整对位构筑（会标明来源）',
-    'opgg.matchup.unchecked': '其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。'
+    'opgg.matchup.unchecked':
+      '客户端缺少这套构筑中的装备、符文或召唤师技能，已暂停自动应用这套构筑。',
+    'opgg.matchup.waitingForClient': '正在等待客户端资料，暂不自动应用这套对位构筑。',
+    'opgg.matchup.itemUnavailable': '有装备已下架或不能加入装备方案，暂不自动应用这套构筑。',
+    'opgg.matchup.omittedItems': '已略过当前客户端不可用的备选装备组合，首选不变。',
+    'opgg.matchup.spellUnavailable':
+      '当前模式、分路或账号等级不支持首选召唤师技能，暂不自动应用这套构筑。',
+    'opgg.matchup.differentChoices': '{{version}} 的热门{{choices}}与上版不同',
+    'opgg.matchup.sameChoices': '{{choices}}与 {{version}} 的热门选择一致',
+    'opgg.matchup.topTwo':
+      '{{version}} 热门{{choices}}改为{{name}}（选用率 {{rate}}，第二名 {{second}}）',
+    'opgg.matchup.choices.runes': '基石与副系组合',
+    'opgg.matchup.choices.boots': '鞋子',
+    'opgg.matchup.choices.core_items': '核心装顺序'
   }
   const t = (key: string, options: Record<string, unknown> = {}) =>
     (texts[key] ?? String(options.defaultValue ?? key)).replace(
@@ -735,6 +748,100 @@ describe('matchup data from a wider population', () => {
     expect(shown(view)).toContain(WIDEN_SWITCH)
   })
 
+  it('flags changed picks in the collapsed panel, omits Bz overrides, and prioritizes a compatibility issue', async () => {
+    const view = mount([22, 41, 86])
+    Object.assign(view.state.gameData.perks[8128], { name: '黑暗收割' })
+    Object.assign(view.state.gameData.perkstyles.styles[8200], { name: '巫术' })
+    const population = { region: 'kr', tier: 'emerald_plus', version: '16.17' }
+    const normal = mocks.call.getMockImplementation()!
+    mocks.call.mockImplementation(async (namespace, method, query) => {
+      if (method === 'counterIntel/matchupBuild')
+        return {
+          ...draftBuild(query, population, 'incomplete'),
+          patchComparison: {
+            version: '16.18',
+            same: ['boots'],
+            changed: [
+              { section: 'runes', ids: [8128, 8200], pickRate: 0.3729, runnerUpRate: 0.3591 },
+              { section: 'core_items', ids: [3142, 6692], pickRate: 0.2292 }
+            ]
+          }
+        }
+      if (method === 'counterIntel/bzGuide') {
+        return { found: true, row: { champion: '英雄 41', coreItemIds: [6692, 6694] } }
+      }
+      return normal(namespace, method, query)
+    })
+    await settle()
+    expect(shown(view)).toContain(
+      '16.18 热门基石与副系组合改为黑暗收割 + 巫术（选用率 37.29%，第二名 35.91%）'
+    )
+    expect(shown(view)).not.toContain('核心装顺序')
+    expect(shown(view)).not.toContain('热门选择一致')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    setExpanded(view.root, true)
+    await settle()
+    expect(shown(view)).toContain('鞋子与 16.18 的热门选择一致')
+    const catalogue = draftCatalogue()
+    Object.assign(catalogue.items[3158], { inStore: false })
+    view.state.gameData.items = catalogue.items
+    await settle()
+    expect(shown(view)).toContain('有装备已下架或不能加入装备方案')
+    expect(shown(view)).not.toContain('热门')
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(buildCalls()).toHaveLength(1)
+  })
+
+  it('labels a skipped alternative and returns it on resync without changing the recommended first item', async () => {
+    const view = mount([22, 41, 86])
+    const population = { region: 'kr', tier: 'emerald_plus', version: '16.17' }
+    const normal = mocks.call.getMockImplementation()!
+    mocks.call.mockImplementation(async (namespace, method, query) => {
+      if (method !== 'counterIntel/matchupBuild') return normal(namespace, method, query)
+      const result = draftBuild(query, population, 'incomplete')
+      result.overlay!.core_items = [
+        { ids: [3142], play: 81, win: 42, pick_rate: 0.6 },
+        { ids: [6692, 3158], play: 40, win: 27, pick_rate: 0.3 }
+      ]
+      return result
+    })
+    delete view.state.gameData.items[6692]
+    await settle()
+    expect(shown(view)).toContain('已略过当前客户端不可用的备选装备组合，首选不变')
+    expect(matchupOverlay.value?.core_items).toEqual([
+      { ids: [3142], play: 81, win: 42, pick_rate: 0.6 }
+    ])
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    view.state.gameData.items = draftCatalogue().items
+    await settle()
+    expect(shown(view)).not.toContain('已略过')
+    expect(matchupOverlay.value?.core_items).toHaveLength(2)
+    expect(buildCalls()).toHaveLength(1)
+  })
+
+  it('rechecks draft map rules before gameflow has a game id and ignores a different game’s rules', async () => {
+    const view = mount([22, 41, 86])
+    view.state.champSelect.session.queueId = 420
+    const flow = (gameId: number) => ({
+      gameData: { gameId, queue: { id: 420, mapId: 11, gameMode: 'CLASSIC' } },
+      phase: 'ChampSelect',
+      map: { perPositionDisallowedSummonerSpells: { MID: { spells: [14] } } }
+    })
+    view.state.gameflow.session = flow(0)
+    answerFrom({ region: 'kr', tier: 'emerald_plus', version: '16.17' }, 'incomplete')
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(shown(view)).toContain('不支持首选召唤师技能')
+    view.state.gameflow.session = flow(999)
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(shown(view)).not.toContain('不支持首选召唤师技能')
+    view.state.gameflow.session = flow(101)
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(buildCalls()).toHaveLength(1)
+  })
+
   it('turning the switch off stores the choice and goes back to the selected population’s own data', async () => {
     const view = mount([22, 41, 86])
     answerFrom({ region: 'kr', tier: 'emerald_plus', version: '16.17' }, 'incomplete')
@@ -780,7 +887,7 @@ describe('matchup data from a wider population', () => {
     expect(shown(view)).toContain('对位数据取自 全球 · 翡翠 + · 16.17 版本')
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
     expect(shown(view)).toContain(
-      '其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。'
+      '客户端缺少这套构筑中的装备、符文或召唤师技能，已暂停自动应用这套构筑。'
     )
     expect(shown(view)).toContain('7/7 项） · 自动配置暂用通用构筑')
   })
@@ -801,7 +908,8 @@ describe('matchup data from a wider population', () => {
 
     // Shown and labelled, not handed to the automatic loadout yet — and nothing untrue is said.
     expect(shown(view)).toContain('对位数据取自 韩国 · 翡翠 + · 16.17 版本')
-    expect(shown(view)).not.toContain('查不到')
+    expect(shown(view)).toContain('正在等待客户端资料')
+    expect(shown(view)).not.toContain('客户端缺少')
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
     const asked = requests('counterIntel/matchupBuild').length
     mocks.sync.mockClear()
@@ -810,14 +918,14 @@ describe('matchup data from a wider population', () => {
     view.state.gameData.items = draftCatalogue().items
     await settle()
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
-    expect(shown(view)).not.toContain('查不到')
+    expect(shown(view)).not.toContain('客户端缺少')
     expect(mocks.sync).not.toHaveBeenCalled()
 
     // All there: the build on screen is checked against it and handed over, once, with no request.
     Object.assign(view.state.gameData, draftCatalogue())
     await settle()
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
-    expect(shown(view)).not.toContain('查不到')
+    expect(shown(view)).not.toContain('正在等待客户端资料')
     expect(shown(view)).not.toContain('自动配置暂用通用构筑')
     expect(mocks.sync).toHaveBeenCalledTimes(1)
     expect(requests('counterIntel/matchupBuild')).toHaveLength(asked)
@@ -834,7 +942,7 @@ describe('matchup data from a wider population', () => {
     Object.assign(view.state.gameData, noCatalogue())
     answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.17' })
     await settle()
-    expect(shown(view)).not.toContain('查不到')
+    expect(shown(view)).not.toContain('客户端缺少')
 
     const late = draftCatalogue()
     delete late.items[3142]
@@ -843,7 +951,7 @@ describe('matchup data from a wider population', () => {
 
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
     expect(shown(view)).toContain(
-      '其中有当前客户端查不到的符文或装备，只展示，自动配置仍用通用构筑。'
+      '客户端缺少这套构筑中的装备、符文或召唤师技能，已暂停自动应用这套构筑。'
     )
     expect(shown(view)).toContain('7/7 项） · 自动配置暂用通用构筑')
   })
@@ -855,7 +963,7 @@ describe('matchup data from a wider population', () => {
     await settle()
 
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
-    expect(shown(view)).not.toContain('查不到')
+    expect(shown(view)).not.toContain('客户端缺少')
   })
 
   it('drops the note as soon as the data on screen is the selected population’s own', async () => {

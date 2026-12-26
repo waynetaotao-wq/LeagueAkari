@@ -83,7 +83,7 @@ export class RankLogLpNotificationController {
 
     const { notification } = result
     const ownerKey = ownerKeyOf(owner)
-    const key = `${ownerKey}|${notification.gameId}`
+    const key = `${ownerKey}|${notification.queueType}|${notification.gameId}`
     const known = this._evidence.get(key)
     // 客户端一局会连着推两三次同样的内容。
     if (
@@ -137,17 +137,32 @@ export class RankLogLpNotificationController {
       // 候选名单损坏的读数留在曲线里，不靠任何证据去猜。
       if (watched?.length === 0) continue
 
+      const matches = own.filter(
+        (item) =>
+          !item.isSettled &&
+          item.notification.queueType === reading.queueType &&
+          rankLpNotificationConfirms(item.notification, readingOf(reading))
+      )
+      if (!matches.length) continue
+      // 胜负计数可能随赛季重置。旧通知就算每项都对得上，也不能跨过上一个已知边界。
+      const after = await this._entryLoader.attributionStart(
+        owner,
+        reading.queueType,
+        reading.observedAt!
+      )
+      if (!isCurrent()) return settled
+      if (after === null) continue
+      const nextEnd = await this._entryLoader.nextGameEnd(
+        owner,
+        reading.queueType,
+        reading.observedAt!
+      )
+      if (!isCurrent()) return settled
       const fits: { item: Evidence; game: RankLogEntry }[] = []
-      for (const item of own) {
-        if (
-          item.isSettled ||
-          item.notification.queueType !== reading.queueType ||
-          !rankLpNotificationConfirms(item.notification, readingOf(reading))
-        )
-          continue
+      for (const item of matches) {
         const game = await this._eligibleGame(owner, reading, watched, item.notification.gameId)
         if (!isCurrent()) return settled
-        if (game) fits.push({ item, game })
+        if (game && game.occurredAt > after && game.occurredAt < nextEnd) fits.push({ item, game })
       }
       if (fits.length !== 1) continue
 

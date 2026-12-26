@@ -36,6 +36,7 @@
           {{ t('ongoingGame.flexDraft.retryHistories') }}
         </NButton>
         <NSelect
+          class="role-select"
           :value="selectedRole"
           :options="roleOptions"
           size="small"
@@ -47,6 +48,7 @@
           @update:value="emit('update:selectedRole', $event)"
         />
         <NSelect
+          class="opponent-select"
           :value="selectedOpponent"
           :options="opponentOptions"
           size="small"
@@ -74,8 +76,8 @@
       </div>
     </div>
 
-    <div class="draft-columns">
-      <div class="draft-section">
+    <div class="draft-columns" :class="{ 'draft-picking': !showBans }">
+      <div v-if="showBans" class="draft-section">
         <div class="draft-section-title">
           <span class="draft-dot draft-dot-ban" />{{ t('ongoingGame.flexDraft.bans')
           }}<span
@@ -100,6 +102,7 @@
             v-for="(ban, index) in blindBans.slice(0, 3)"
             :key="ban.championId"
             class="draft-card"
+            :class="{ 'draft-ban-first': index === 0 }"
           >
             <ChampionIcon :champion-id="ban.championId" class="draft-champion" />
             <div class="draft-card-copy">
@@ -128,11 +131,19 @@
               <span v-if="expanded && ban.banRate !== null" class="draft-muted">{{
                 t('ongoingGame.flexDraft.blindBan.banRate', { rate: decimal(ban.banRate) })
               }}</span>
+              <span v-if="banHistory[ban.championId]" class="draft-personal">{{
+                banHistory[ban.championId]
+              }}</span>
             </div>
           </div>
         </div>
         <div v-else-if="!isBlind && bans.length" class="draft-cards">
-          <div v-for="(ban, index) in bans" :key="ban.championId" class="draft-card">
+          <div
+            v-for="(ban, index) in bans"
+            :key="ban.championId"
+            class="draft-card"
+            :class="{ 'draft-ban-first': index === 0 }"
+          >
             <ChampionIcon :champion-id="ban.championId" class="draft-champion" />
             <div class="draft-card-copy">
               <strong>{{ index + 1 }}. {{ championName(ban.championId) }}</strong>
@@ -166,6 +177,9 @@
               <span v-if="expanded && ban.allyCost >= 0.03" class="draft-caution">{{
                 t('ongoingGame.flexDraft.allyCost')
               }}</span>
+              <span v-if="banHistory[ban.championId]" class="draft-personal">{{
+                banHistory[ban.championId]
+              }}</span>
             </div>
           </div>
         </div>
@@ -181,19 +195,44 @@
                 ? 'ongoingGame.flexDraft.lockedPick'
                 : 'ongoingGame.flexDraft.picks'
             )
-          }}<span class="draft-muted">{{ t('ongoingGame.flexDraft.pickBasis') }}</span>
+          }}
+          <span v-if="opponentGuess.named.length" class="draft-target">
+            <span>{{ t('ongoingGame.flexDraft.strip.opponent') }}</span>
+            <span v-for="row in opponentGuess.named" :key="row.championId" class="draft-opponent">
+              <ChampionIcon :champion-id="row.championId" class="draft-target-icon" />
+              {{ championName(row.championId) }}
+              <span class="draft-muted">{{
+                target.source === 'manual'
+                  ? t('ongoingGame.flexDraft.strip.manual')
+                  : t('ongoingGame.flexDraft.strip.likelihood', { rate: percent(row.weight) })
+              }}</span>
+            </span>
+          </span>
+          <span v-else class="draft-muted">{{ t('ongoingGame.flexDraft.pickBasis') }}</span>
         </div>
-        <div v-if="picks.length" class="draft-cards">
+        <div
+          v-if="picks.length"
+          class="draft-cards"
+          :class="{ 'one-pick': picks.length === 1 && !showBans }"
+        >
           <div
             v-for="(pick, index) in picks.slice(0, 3)"
             :key="pick.championId"
             class="draft-card"
-            :class="{ 'draft-card-first': index === 0 && pick.outlook === 'favorable' }"
+            :class="{
+              'draft-card-first':
+                index === 0 &&
+                pick.score !== null &&
+                !pick.suggested &&
+                pick.outlook !== 'unfavorable' &&
+                !context.self.lockedChampionId
+            }"
           >
             <ChampionIcon :champion-id="pick.championId" class="draft-champion" />
             <div class="draft-card-copy">
               <strong
-                >{{ pick.score !== null ? `${rankOf(index)}. ` : ''
+                >{{
+                  pick.score !== null && !context.self.lockedChampionId ? `${rankOf(index)}. ` : ''
                 }}{{ championName(pick.championId) }}</strong
               >
               <span
@@ -232,6 +271,9 @@
                   }
                 )
               }}</span>
+              <span v-if="personalRows[pick.championId]" class="draft-personal">
+                {{ personalRows[pick.championId] }}
+              </span>
               <!-- Not for the settled lane opponent: the line above already gives that matchup. -->
               <span
                 v-if="
@@ -271,6 +313,9 @@
           <NButton v-if="role" text type="primary" size="small" @click="expanded = true">{{
             t('ongoingGame.flexDraft.editPool')
           }}</NButton>
+        </div>
+        <div v-if="leaderReason" class="draft-pick-note">
+          {{ leaderReason }}
         </div>
         <div v-if="noFavorablePick" class="draft-pick-note">
           {{ t('ongoingGame.flexDraft.noFavorablePick') }}
@@ -312,6 +357,15 @@
       }}</NButton>
     </div>
 
+    <DraftLearningPanel
+      v-if="learningEnabled !== undefined && learningEnabled !== null"
+      :learning="learning"
+      :enabled="learningEnabled"
+      :saving="savingLearning"
+      :error="learningError"
+      :effects="learningEffects"
+      @change="emit('update:learningEnabled', $event)"
+    />
     <DraftScoreboard
       v-if="scoreboard"
       :scoreboard="scoreboard"
@@ -461,16 +515,18 @@
 
 <script setup lang="ts">
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
-import type { DraftOwnAccount } from '@shared/shards/draft-journal'
+import { type DraftOwnAccount, draftOpponentPercent } from '@shared/shards/draft-journal'
 import type { DraftScoreboard as DraftScoreboardData } from '@shared/shards/draft-journal/scoreboard'
 import { TranslationComponent, useTranslation } from 'i18next-vue'
 import { NButton, NSelect, useThemeVars } from 'naive-ui'
 import { computed, ref, watch } from 'vue'
 
+import DraftLearningPanel from './DraftLearningPanel.vue'
 import DraftOwnAccounts from './DraftOwnAccounts.vue'
 import DraftScoreboard from './DraftScoreboard.vue'
 import { guessLaneOpponent, pickVersus } from './advice-journal'
 import { type BlindBanAdvice, championOpponent } from './blind-model'
+import type { DraftLearning } from './learning'
 import {
   DRAFT_ROLES,
   MAX_CANDIDATES,
@@ -483,52 +539,60 @@ import {
 } from './model'
 import type { DraftHistoryStatus } from './use-draft-advisor'
 
-const props = defineProps<{
-  context: DraftContext
-  target: TargetPool
-  role: DraftRole | null
-  histories: Record<string, PlayerHistory>
-  bans: BanAdvice[]
-  /** Anonymous drafts (solo/duo, flex): what to ban without knowing who the opponents are. */
-  blindBans: BlindBanAdvice[]
-  /** The record and tables the ban advice rests on are still arriving. */
-  blindBansPending: boolean
-  /** The lanes' statistics could not be read. */
-  metaFailed: boolean
-  /** The older patch thin matchup tables were filled in from, if any. */
-  pooledPatch: string | null
-  /** Whose games the lanes' statistics are: the source's region name, rank and patch. */
-  laneStatistics: { region: string; tier: string; patch: string } | null
-  /** The worldwide rank range the matchup tables were read for. */
-  matchupBracket: string | null
-  picks: PickAdvice[]
-  championNames: Record<number, string>
-  pickableIds: number[]
-  playerNames: Record<string, string>
-  selectedRole: DraftRole | null
-  selectedOpponent: string | null
-  comfortable: number[] | null
-  loading: boolean
-  historyLoading: boolean
-  failed: boolean
-  patch: string | null
-  loadedPlayers: number
-  historyStatuses: Record<string, DraftHistoryStatus>
-  historyScans: Record<string, { source: 'sgp' | 'lcu'; scannedCount: number }>
-  /** [lolps] The user's other accounts on this server ("these are mine too"); none = no control. */
-  ownAccounts?: DraftOwnAccount[]
-  hideAccountNames?: boolean
-  /**
-   * What the ticked accounts add to the own pool: how many of them added games and how many
-   * games, how many added only champion mastery, out of how many ticked. Null = nothing to say
-   * (nothing ticked, or still being read).
-   */
-  linkedEvidence?: { ticked: number; accounts: number; games: number; masteryOnly: number } | null
-  /** What the stored champion selects add up to; absent = not shown. */
-  scoreboard?: DraftScoreboardData | null
-  scoreboardOpen?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    learning?: DraftLearning | null
+    learningEnabled?: boolean | null
+    savingLearning?: boolean
+    learningError?: boolean
+    context: DraftContext
+    target: TargetPool
+    role: DraftRole | null
+    histories: Record<string, PlayerHistory>
+    bans: BanAdvice[]
+    /** Anonymous drafts (solo/duo, flex): what to ban without knowing who the opponents are. */
+    blindBans: BlindBanAdvice[]
+    /** The record and tables the ban advice rests on are still arriving. */
+    blindBansPending: boolean
+    /** The lanes' statistics could not be read. */
+    metaFailed: boolean
+    /** The older patch thin matchup tables were filled in from, if any. */
+    pooledPatch: string | null
+    /** Whose games the lanes' statistics are: the source's region name, rank and patch. */
+    laneStatistics: { region: string; tier: string; patch: string } | null
+    /** The worldwide rank range the matchup tables were read for. */
+    matchupBracket: string | null
+    picks: PickAdvice[]
+    championNames: Record<number, string>
+    pickableIds: number[]
+    playerNames: Record<string, string>
+    selectedRole: DraftRole | null
+    selectedOpponent: string | null
+    comfortable: number[] | null
+    loading: boolean
+    historyLoading: boolean
+    failed: boolean
+    patch: string | null
+    loadedPlayers: number
+    historyStatuses: Record<string, DraftHistoryStatus>
+    historyScans: Record<string, { source: 'sgp' | 'lcu'; scannedCount: number }>
+    /** [lolps] The user's other accounts on this server ("these are mine too"); none = no control. */
+    ownAccounts?: DraftOwnAccount[]
+    hideAccountNames?: boolean
+    /**
+     * What the ticked accounts add to the own pool: how many of them added games and how many
+     * games, how many added only champion mastery, out of how many ticked. Null = nothing to say
+     * (nothing ticked, or still being read).
+     */
+    linkedEvidence?: { ticked: number; accounts: number; games: number; masteryOnly: number } | null
+    /** What the stored champion selects add up to; absent = not shown. */
+    scoreboard?: DraftScoreboardData | null
+    scoreboardOpen?: boolean
+  }>(),
+  { learningEnabled: null }
+)
 const emit = defineEmits<{
+  'update:learningEnabled': [enabled: boolean]
   'update:selectedRole': [value: DraftRole | null]
   'update:selectedOpponent': [value: string | null]
   'update:comfortable': [value: number[] | null]
@@ -544,6 +608,7 @@ const MODE_KEYS: Record<DraftContext['queueId'], string> = {
   440: 'flex'
 }
 const isBlind = computed(() => props.context.mode === 'blind')
+const showBans = computed(() => props.context.banState !== 'finished')
 const modeName = computed(() =>
   t(`ongoingGame.flexDraft.modes.${MODE_KEYS[props.context.queueId]}`)
 )
@@ -629,10 +694,88 @@ watch(
   ],
   () => (showAllMatchups.value = false)
 )
-const percent = (value: number) => Math.round(value * 100)
+const percent = (value: number) => draftOpponentPercent(value, props.target.source)
 /** One decimal: lane shares of a few percent and win rates near 50% need it to tell apart. */
 const decimal = (value: number) => (value * 100).toFixed(1)
 const championName = (id: number) => props.championNames[id] ?? `#${id}`
+// Name the champion the player intends to pick. Only when there is no such
+// intent can we describe all encounters in this position against a ban candidate.
+const banHistory = computed(() => {
+  const result: Record<number, string> = {}
+  if (!props.learningEnabled || !props.learning || !showBans.value) return result
+  const mine = props.context.self.lockedChampionId || props.context.self.hoverChampionId
+  for (const ban of isBlind.value ? props.blindBans.slice(0, 3) : props.bans) {
+    if (isBlind.value && 'role' in ban && ban.role !== props.role) continue
+    const past = mine
+      ? props.learning.matchup(mine, ban.championId)
+      : props.learning.facing(ban.championId)
+    if (!past) continue
+    result[ban.championId] = t(
+      mine ? 'ongoingGame.flexDraft.learning.showing' : 'ongoingGame.flexDraft.learning.facing',
+      { champion: championName(mine), wins: past.wins, losses: past.games - past.wins }
+    )
+  }
+  return result
+})
+// Show an exact, directional matchup only for a settled opponent. A few past games
+// can be useful to remember even when there is no case for changing the ranking.
+const personalRows = computed(() => {
+  const result: Record<number, string> = {}
+  if (!props.learningEnabled || !props.learning) return result
+  for (const pick of props.picks.slice(0, 3)) {
+    const exact = props.learning.matchup(pick.championId, settledOpponent.value)
+    const history = exact ?? props.learning.using(pick.championId)
+    if (!history) continue
+    const label = t(
+      exact ? 'ongoingGame.flexDraft.learning.pair' : 'ongoingGame.flexDraft.learning.using',
+      {
+        champion: championName(settledOpponent.value),
+        wins: history.wins,
+        losses: history.games - history.wins
+      }
+    )
+    // Once an opponent is named, no pooled gold sample may look like an
+    // exact matchup. Keep the pool's overall W/L clearly labelled instead.
+    const gold = settledOpponent.value && !exact ? null : history.medianGold10
+    const extra =
+      gold === null
+        ? ''
+        : t('ongoingGame.flexDraft.learning.gold', {
+            gold: (gold > 0 ? '+' : '') + gold,
+            count: history.goldSamples
+          })
+    result[pick.championId] = extra ? `${label} · ${extra}` : label
+  }
+  return result
+})
+const learningEffects = computed(() => {
+  const changes = (items: Array<{ championId: number; personalShift?: number }>) =>
+    items
+      .slice(0, 3)
+      .filter((item) => item.personalShift && Math.abs(item.personalShift) > 1e-8)
+      .map((item) =>
+        t(
+          item.personalShift! > 0
+            ? 'ongoingGame.flexDraft.learning.higher'
+            : 'ongoingGame.flexDraft.learning.lower',
+          { champion: championName(item.championId) }
+        )
+      )
+      .join(' · ')
+  const enemy = opponentGuess.value.named[0]
+  return {
+    pick: changes(props.picks),
+    ban: changes(isBlind.value ? props.blindBans : props.bans),
+    opponent:
+      props.target.originalProbability !== undefined && enemy
+        ? t('ongoingGame.flexDraft.learning.change', {
+            champion: championName(enemy.championId),
+            before: decimal(props.target.originalProbability),
+            after: decimal(enemy.weight)
+          })
+        : ''
+  }
+})
 /** Why a champion is bad for the player: named by the champion being shown when there is one. */
 const shownChampion = computed(() => props.context.self.hoverChampionId > 0)
 function laneBanReason(ban: BlindBanAdvice) {
@@ -708,6 +851,36 @@ const noFavorablePick = computed(
     props.picks.length > 0 &&
     props.picks.every((p) => p.score !== null && p.outlook !== 'favorable')
 )
+// Compare the first two comparable, scored candidates. The label describes the
+// largest contribution to this ordering, never a predicted chance to win.
+const leaderReason = computed(() => {
+  const [first, second] = props.picks
+  if (
+    props.loading ||
+    props.context.self.lockedChampionId ||
+    !first ||
+    !second ||
+    first.suggested ||
+    second.suggested ||
+    first.score === null ||
+    second.score === null ||
+    first.matchupScore === null ||
+    second.matchupScore === null
+  )
+    return ''
+  const margin = first.score - second.score
+  const names = { first: championName(first.championId), second: championName(second.championId) }
+  if (margin < 0.001) return t('ongoingGame.flexDraft.lead.close', names)
+  const personal = (first.personalShift ?? 0) - (second.personalShift ?? 0)
+  if (personal > margin + 1e-8) return t('ongoingGame.flexDraft.lead.personal', names)
+  const parts = [
+    { key: 'matchup', edge: first.matchupScore - second.matchupScore },
+    { key: 'practice', edge: first.familiarityScore - second.familiarityScore },
+    { key: 'team', edge: first.composition.score - second.composition.score },
+    { key: 'personal', edge: personal }
+  ]
+  return t(`ongoingGame.flexDraft.lead.${parts.sort((a, b) => b.edge - a.edge)[0].key}`, names)
+})
 const ownPoolHasNoPosition = computed(() => {
   const history = props.histories[props.context.self.puuid]
   return history?.games > 0 && history.unknownRoleGames === history.games
@@ -799,6 +972,7 @@ function pairLabel(pick: PickAdvice, id: number) {
 
 <style scoped>
 .draft-advice {
+  container-type: inline-size;
   margin: 12px 16px 0;
   padding: 14px 16px;
   border: 1px solid rgb(var(--la-card-border-rgb) / 0.14);
@@ -837,12 +1011,15 @@ function pairLabel(pick: PickAdvice, id: number) {
 }
 .draft-controls {
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
-.draft-controls .n-select:first-of-type {
+.draft-controls .role-select {
   width: 112px;
 }
-.draft-controls .n-select:nth-of-type(2) {
-  width: 205px;
+.draft-controls .opponent-select {
+  width: 260px;
+  max-width: 100%;
 }
 .draft-muted,
 .draft-footer {
@@ -851,9 +1028,48 @@ function pairLabel(pick: PickAdvice, id: number) {
 }
 .draft-columns {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 20px;
-  margin-top: 14px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 12px;
+}
+.draft-picking {
+  grid-template-columns: minmax(0, 1fr);
+}
+.draft-target,
+.draft-opponent {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.draft-target {
+  margin-left: auto;
+  gap: 4px 12px;
+}
+.draft-target-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+}
+.draft-opponent {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+.draft-picking .draft-card-copy strong {
+  font-size: 14px;
+}
+.draft-picking .draft-champion {
+  flex-basis: 38px;
+  width: 38px;
+  height: 38px;
+}
+.draft-picking .one-pick {
+  grid-template-columns: minmax(0, 1fr);
+}
+.one-pick .draft-card-copy {
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 4px 12px;
 }
 .draft-section {
   min-width: 0;
@@ -891,8 +1107,12 @@ function pairLabel(pick: PickAdvice, id: number) {
   min-width: 0;
 }
 .draft-card-first {
-  border-color: color-mix(in srgb, #36b6a1 50%, transparent);
-  background: color-mix(in srgb, #36b6a1 7%, transparent);
+  border-color: color-mix(in srgb, var(--la-color-link) 52%, transparent);
+  background: color-mix(in srgb, var(--la-color-link) 7%, transparent);
+}
+.draft-ban-first {
+  border-color: color-mix(in srgb, #d18b5a 50%, transparent);
+  background: color-mix(in srgb, #d18b5a 7%, transparent);
 }
 .draft-champion {
   flex: 0 0 32px;
@@ -928,6 +1148,11 @@ function pairLabel(pick: PickAdvice, id: number) {
   margin-top: 8px;
   font-size: 11px;
   color: color-mix(in srgb, var(--la-color-text-primary) 80%, transparent);
+}
+.draft-personal {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--la-color-text-primary);
 }
 .draft-caution {
   color: color-mix(in srgb, var(--la-color-text-primary) 70%, transparent);
@@ -1003,25 +1228,43 @@ function pairLabel(pick: PickAdvice, id: number) {
   padding: 7px 10px;
   border-bottom: 1px solid rgb(var(--la-card-border-rgb) / 0.14);
 }
-@media (max-width: 1000px) {
+@container (max-width: 1010px) {
   .draft-columns {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
 }
-@media (max-width: 600px) {
-  .draft-advice {
-    margin: 8px;
-    padding: 12px;
-  }
-  .draft-card {
+@container (max-width: 520px) {
+  .draft-cards:not(.one-pick) .draft-card {
     flex-direction: column;
+  }
+  .draft-target {
+    margin-left: 0;
   }
   .draft-pool-editor {
     flex-wrap: wrap;
   }
   .draft-pool-editor .n-select {
     width: 100%;
+  }
+}
+@container (max-width: 350px) {
+  .draft-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .draft-cards:not(.one-pick) .draft-card {
+    flex-direction: row;
+  }
+  .draft-heading,
+  .draft-controls {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 600px) {
+  .draft-advice {
+    margin: 8px;
+    padding: 12px;
   }
 }
 </style>

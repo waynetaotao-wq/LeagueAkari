@@ -11,9 +11,9 @@ ongoingGame:
     samples: 'Visible opponents: {{visible}}/5 · With valid recent samples: {{players}}'
     blindSamples_one: 'Opponents are anonymous · Advice from patch statistics and your last ranked game'
     blindSamples_other: 'Opponents are anonymous · Advice from patch statistics and your last {{count}} ranked games'
-    blindSamplesEmpty: Opponents are anonymous · Advice from patch statistics; your ranked pool is not loaded yet
-    blindSamplesNone: Opponents are anonymous · Advice from patch statistics; no ranked games of yours in the last 90 days
-    chooseOpponentChampion: Lane opponent champion
+    blindSamplesEmpty: Opponents are anonymous · Loading your recent pool
+    blindSamplesNone: Opponents are anonymous · No usable games in your recent pool
+    chooseOpponentChampion: Lane opponent
     blindBanBasis: Ranked by threat to your pool · You ban one
     blindBanBasisStrength: Ranked by strength this patch · You ban one
     blindBan:
@@ -30,19 +30,67 @@ ongoingGame:
     blindNoBans: No champion is clearly worth a ban; ban as you prefer.
     metaLoading: Loading patch statistics…
     metaFailed: Patch statistics unavailable; no advice for now
-    suggestedPick: Strong this patch · no recent games of yours in this lane
-    masteryPick: 'Mastery {{k}}k · no recent ranked games in this lane'
+    suggestedPick: Patch suggestion · no lane sample in your recent pool
+    masteryPick: 'Mastery {{k}}k · no lane sample in your recent pool'
     linkedEvidence: 'other accounts: {{accounts}}, their games: {{games}}'
     linkedEvidenceWithMastery: 'other accounts: {{accounts}}, their games: {{games}}; mastery points only: {{masteryOnly}}'
-    linkedEvidenceMasteryOnly: 'other accounts without recent ranked games, counted by mastery points only: {{masteryOnly}}'
-    linkedEvidenceNone: 'ticked accounts without usable recent ranked games: {{ticked}}'
+    linkedEvidenceMasteryOnly: 'Mastery only in the recent pool · {{masteryOnly}} other accounts'
+    linkedEvidenceNone: 'No games added to the recent pool by {{ticked}} linked accounts'
     accounts:
       button: My other accounts
       buttonLinked: 'My other accounts · ticked: {{count}}'
       title: These are mine too
-      hint: A ticked account’s ranked history and champion mastery are put together with the logged-in account’s as your own champion pool. Only accounts that were logged in on this PC, on the same server, are listed; the app never decides by itself that two accounts are the same person. Unticking applies at once.
+      hint: Link only your own accounts. This combines champion pools, mastery and draft scoreboards. Personal learning also considers these accounts’ games and self-reviews in the same queue. Only accounts previously used on this PC and server appear here. Unlinking takes effect immediately.
       lastSeen: 'last login {{date}}'
       anonymous: 'Account {{index}}'
+    learning:
+      title: Personal learning
+      tag: Personalized
+      pick: Picks
+      ban: Bans
+      opponent: Opponent
+      off: Off
+      offHint: Original ranking is in use. Drafts and results still appear on the scoreboard.
+      wait: Waiting for history
+      waitHint: The original ranking stays in use until your position and eligible games in this queue are available.
+      error: Could not save. Try again.
+      applied: 'Adjusted · {{items}}'
+      ready_one: '1 game in lane · No change needed'
+      ready_other: '{{count}} games in lane · No change needed'
+      progress: 'Checked {{tested}} / {{needed}} games'
+      tested_one: 'Last game checked'
+      tested_other: 'Last {{count}} games checked'
+      errorPair: 'Trial mean squared error {{before}} → {{after}}'
+      using: 'My lane record · {{wins}}W {{losses}}L'
+      facing: 'Me facing them · {{wins}}W {{losses}}L'
+      showing: 'Me as {{champion}} vs them · {{wins}}W {{losses}}L'
+      pair: 'Me vs {{champion}} · {{wins}}W {{losses}}L'
+      gold_other: 'Median gold diff at 10 min {{gold}} ({{count}} games)'
+      gold_one: 'Median gold diff at 10 min {{gold}} (1 game)'
+      archive_one: '1 game has gold data at 10 minutes. Medians need at least 3 games, limited to the exact pair once the lane opponent is known.'
+      archive_other: '{{count}} games have gold data at 10 minutes. Medians need at least 3 games, limited to the exact pair once the lane opponent is known.'
+      higher: '{{champion}} ↑'
+      lower: '{{champion}} ↓'
+      change: '{{champion}} {{before}}% → {{after}}%'
+      needs:
+        pick: More practice and another champion or matchup to compare.
+        ban: More games facing the same enemy champion in lane.
+        opponent: Automatic guesses before lock-in with a verified lane result.
+      brief:
+        collecting_one: '1 game in lane · Collecting'
+        collecting_other: '{{count}} games in lane · Collecting'
+        checking_one: '1 game in lane · Checking'
+        checking_other: '{{count}} games in lane · Checking'
+        paused_one: '1 game in lane · Reverted'
+        paused_other: '{{count}} games in lane · Reverted'
+      status:
+        collecting: Collecting
+        checking: Checking
+        active: Overall check passed
+        paused: Reverted
+      scope_one: '1 game in this queue and lane over 90 days, including linked accounts. Picks and bans use actual matchup results. Opponent checks use guesses made before lock-in. The scoreboard counts recorded drafts only.'
+      scope_other: '{{count}} games in this queue and lane over 90 days, up to 300 including linked accounts. Picks and bans use actual matchup results. Opponent checks use guesses made before lock-in. The scoreboard counts recorded drafts only.'
+      method: 'Each replay uses only earlier completed games. A change needs at least 8 checks overall and 4 for the champion, matchup or confidence group in the last 45 days, with lower error and stable recent results. Arrows show score changes. Cards show public win rates. Lower error does not guarantee more wins.'
     scoreboard:
       title: How good was the advice
       empty: Nothing recorded yet. From this version on every solo/duo, flex, premade five and Clash champion select is recorded, and its result is added after the game.
@@ -58,7 +106,7 @@ ongoingGame:
       inside: Picked a suggested champion and won
       outside: Picked another champion and won
       openBans: Suggested bans nobody banned that the other side picked
-      note: This only counts the stored records; nothing is tuned from it automatically. With few cases a difference of twenty points can be luck alone, so no percentage is shown below the threshold.
+      note: These are counts from recorded drafts. Small samples only show counts. A difference in win rates cannot establish the effect of taking the advice.
       recent: Latest champion selects
       columns:
         time: Time
@@ -186,15 +234,21 @@ ongoingGame:
     picks: My pick options
     lockedPick: My locked champion
     pickBasis: Practice · Matchups · Team structure
+    lead:
+      close: '{{first}} and {{second}} are close. Pick whichever feels better.'
+      matchup: '{{first}} leads {{second}} mainly on matchup score.'
+      practice: '{{first}} leads {{second}} mainly on your experience and results.'
+      team: '{{first}} leads {{second}} mainly on team composition.'
+      personal: 'Personal learning is the main reason {{first}} leads {{second}}.'
     coverage: '{{rate}}% matchup data coverage'
     loading: Loading matchup statistics…
     updating: Loading remaining current statistics…
     insufficient: Insufficient data to rank
     familiarGames_one: '{{count}} recent {{mode}} game'
     familiarGames_other: '{{count}} recent {{mode}} games'
-    noRoleHistory: 'No recent {{mode}} history for this role'
-    versus_one: '{{rate}}% against {{champion}} / {{count}} game'
-    versus_other: '{{rate}}% against {{champion}} / {{count}} games'
+    noRoleHistory: 'No lane sample in your recent {{mode}} pool'
+    versus_one: 'Public vs {{champion}} · {{rate}}% / {{count}} game'
+    versus_other: 'Public vs {{champion}} · {{rate}}% / {{count}} games'
     outlook:
       favorable: Known matchups lean favorable
       even: Known matchups near even

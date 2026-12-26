@@ -2,6 +2,9 @@
   <section class="draft-strip" :aria-label="t('ongoingGame.flexDraft.strip.title')">
     <div class="draft-strip-head">
       <strong>{{ t('ongoingGame.flexDraft.strip.title') }}</strong>
+      <span v-if="summary.personalized && !collapsed" class="draft-strip-good">{{
+        t('ongoingGame.flexDraft.learning.tag')
+      }}</span>
       <span class="draft-strip-muted"
         >{{ t(`ongoingGame.flexDraft.modes.${MODE_KEYS[summary.queueId]}`)
         }}<template v-if="summary.role">
@@ -97,7 +100,7 @@
             summary.opponentSource === 'manual'
               ? t('ongoingGame.flexDraft.strip.manual')
               : t('ongoingGame.flexDraft.strip.likelihood', {
-                  rate: Math.round(opponent.probability * 100)
+                  rate: draftOpponentPercent(opponent.probability, summary.opponentSource)
                 })
           }}</span>
         </span>
@@ -108,7 +111,7 @@
 
 <script setup lang="ts">
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
-import type { DraftAdviceSummary } from '@shared/shards/draft-journal'
+import { type DraftAdviceSummary, draftOpponentPercent } from '@shared/shards/draft-journal'
 import { useTranslation } from 'i18next-vue'
 import { NButton } from 'naive-ui'
 import { computed } from 'vue'
@@ -174,10 +177,12 @@ const brief = computed(() => {
   align-items: center;
 }
 .draft-strip-head {
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
 .draft-strip-brief {
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -197,6 +202,7 @@ const brief = computed(() => {
   margin-top: 6px;
 }
 .draft-strip-label {
+  max-width: 9em;
   font-weight: 600;
   line-height: 20px;
 }

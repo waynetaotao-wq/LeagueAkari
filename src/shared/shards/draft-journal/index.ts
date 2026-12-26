@@ -8,6 +8,8 @@
  *   版本号这类格式固定的文字，别的东西进不了数据库。
  * - 这里全是类型和纯计算，主进程和界面共用。
  */
+import { EMPTY_PUUID } from '@shared/constants/common'
+
 import { type DraftRole, draftRole } from '../ongoing-game/draft-history'
 
 export const DRAFT_JOURNAL_MAIN_NAMESPACE = 'draft-journal-main'
@@ -19,12 +21,48 @@ export type DraftJournalQueueId = (typeof DRAFT_JOURNAL_QUEUES)[number]
 
 /** How many champion selects are kept on this PC, all accounts together. */
 export const DRAFT_JOURNAL_MAX_RECORDS = 300
+
+/** The client sometimes returns an empty UUID while restoring the local profile. */
+export function isDraftAccountId(puuid: unknown): puuid is string {
+  return (
+    typeof puuid === 'string' &&
+    Boolean(puuid.trim()) &&
+    puuid.trim() === puuid &&
+    !/^0+(?:-0+)*$/.test(puuid)
+  )
+}
+
+/** An anonymous seat cannot confirm identity. Reject any explicit contradiction
+ * or duplicate seat before associating personal games with a selection. */
+export function matchesDraftSeat(
+  session:
+    | {
+        localPlayerCellId: number
+        myTeam: { cellId: number; puuid?: string }[]
+        theirTeam?: { puuid?: string }[]
+      }
+    | null
+    | undefined,
+  owner: string | null | undefined
+) {
+  if (!isDraftAccountId(owner) || !session || session.myTeam?.length !== 5) return false
+  const local = session.myTeam.filter((slot) => slot.cellId === session.localPlayerCellId)
+  return (
+    local.length === 1 &&
+    (!isDraftAccountId(local[0].puuid) || local[0].puuid === owner) &&
+    !session.myTeam.some((slot) => slot !== local[0] && slot.puuid === owner) &&
+    !session.theirTeam?.some((slot) => slot.puuid === owner)
+  )
+}
+
 /** The cards a list shows: a ban or a pick is "in the list" when it is one of these. */
 export const DRAFT_ADVICE_SHOWN = 3
 /** Ranked pick candidates kept per record, the shown cards first. */
 export const DRAFT_ADVICE_MAX_PICKS = 10
 /** A lane opponent is named from this likelihood on (the same line the panel draws). */
 export const DRAFT_OPPONENT_MIN_PROBABILITY = 0.1
+/** A locked opponent with this much weight can be the subject of a matchup card. */
+export const SETTLED_OPPONENT_PROBABILITY = 0.9
 /** How many bans of one player a record keeps (a Clash captain bans five times). */
 const MAX_OWN_BANS = 5
 
@@ -58,6 +96,15 @@ export type DraftBanReason = 'lane' | 'strength' | 'scout'
 export type DraftPickKind = 'own' | 'mastery' | 'suggested' | 'shown'
 export type DraftOpponentSource =
   'manual' | 'client' | 'assignment' | 'history' | 'unresolved' | 'locked' | 'lane' | 'mixed'
+
+/** A draft inference can remain wrong even with only one plausible assignment.
+ * Keep its displayed confidence below certainty and below 90 until settled. */
+export function draftOpponentPercent(weight: number, source: DraftOpponentSource) {
+  if (source === 'client' || source === 'manual') return Math.round(weight * 100)
+  const cap = weight < SETTLED_OPPONENT_PROBABILITY ? SETTLED_OPPONENT_PROBABILITY * 100 - 1 : 99
+  return Math.min(cap, Math.round(weight * 100))
+}
+
 export type DraftStatisticsState = 'loading' | 'ready' | 'partial' | 'failed' | 'none'
 
 const BAN_REASONS: readonly DraftBanReason[] = ['lane', 'strength', 'scout']
@@ -98,6 +145,10 @@ export interface DraftOpponentGuess {
   source: DraftOpponentSource
   /** 0..1 */
   probability: number
+  /** Before personal calibration, so later replays never train on their own adjustment. */
+  originalProbability?: number
+  /** Runner-up among locked opponents, even below the display threshold. */
+  runnerUp?: number
 }
 
 /** Whose games the statistics were: the source's own region, rank and patch names. */
@@ -162,9 +213,11 @@ export interface DraftAdviceSnapshot {
     /** What I locked in; 0 before. */
     own: number
     lockedAt: number | null
+    /** Before a late lane change or champion trade. Absent on older snapshots. */
+    atLock?: { championId: number; role: DraftRole | null }
   }
   opponent: {
-    /** The guessed lane opponent at the moment I locked in; null when there was none yet. */
+    /** The guess last displayed before I locked. Never taken from the lock-in update. */
     atLock: DraftOpponentGuess | null
     /** The last guess of the champion select. */
     final: DraftOpponentGuess | null
@@ -204,6 +257,8 @@ export type DraftOutcomeResult = 'win' | 'loss' | 'remake'
 
 /** What match history says about the game a champion select led to. */
 export interface DraftOutcome {
+  /** When the game finished, when provided by the history service. */
+  endedAt?: number
   result: DraftOutcomeResult
   ownChampionId: number
   /** The lane I really played. */
@@ -224,6 +279,8 @@ export type DraftRecordStatus = 'open' | 'pending' | 'done' | 'no-game' | 'unkno
 export interface DraftAdviceRecordDto {
   id: number
   createdAt: number
+  /** Date the journal acquired the result. Used if no game end is available. */
+  completedAt?: number
   queueId: number
   gameId: number | null
   status: DraftRecordStatus
@@ -259,6 +316,8 @@ export interface DraftAdviceSummary {
   /** Likely lane opponents among the locked champions, the most likely first (at most two). */
   opponents: Array<{ championId: number; probability: number }>
   opponentSource: DraftOpponentSource
+  /** The first cards or opponent estimate include a personal correction. */
+  personalized?: boolean
   statistics: DraftStatisticsState
 }
 
@@ -348,10 +407,35 @@ function opponentGuess(value: unknown): DraftOpponentGuess | null {
   if (!isRecord(value)) return null
   const championId = championIdOf(value.championId)
   if (!championId) return null
+  const probability = Math.min(1, Math.max(0, finite(value.probability)))
+  const original = value.originalProbability
+  // Do not turn a malformed calibrated forecast into a seemingly raw training label.
+  if (
+    original !== undefined &&
+    (typeof original !== 'number' ||
+      !Number.isFinite(original) ||
+      original < DRAFT_OPPONENT_MIN_PROBABILITY ||
+      original >= 0.9 ||
+      Math.abs(original - probability) > 0.080001)
+  )
+    return null
+  const first = original ?? probability
+  const second = value.runnerUp
+  if (
+    second !== undefined &&
+    (typeof second !== 'number' ||
+      !Number.isFinite(second) ||
+      second < 0 ||
+      second > first + 1e-8 ||
+      first + second > 1 + 1e-8)
+  )
+    return null
   return {
     championId,
     source: oneOf(OPPONENT_SOURCES, value.source, 'unresolved'),
-    probability: Math.min(1, Math.max(0, finite(value.probability)))
+    ...(second ? { runnerUp: second } : {}),
+    probability,
+    ...(original !== undefined ? { originalProbability: original } : {})
   }
 }
 
@@ -435,7 +519,15 @@ export function sanitizeDraftAdviceSnapshot(value: unknown): DraftAdviceSnapshot
       showingAtTurn: championIdOf(pick.showingAtTurn),
       final: pickList(pick.final),
       own: championIdOf(pick.own),
-      lockedAt: time(pick.lockedAt)
+      lockedAt: time(pick.lockedAt),
+      ...(isRecord(pick.atLock) && championIdOf(pick.atLock.championId)
+        ? {
+            atLock: {
+              championId: championIdOf(pick.atLock.championId),
+              role: draftRole(typeof pick.atLock.role === 'string' ? pick.atLock.role : null)
+            }
+          }
+        : {})
     },
     opponent: { atLock: opponentGuess(opponent.atLock), final: opponentGuess(opponent.final) },
     enemyPicks: championIds(value.enemyPicks, 5),
@@ -450,7 +542,8 @@ export function sanitizeDraftAdviceSnapshot(value: unknown): DraftAdviceSnapshot
  *   advice was still being worked out, the first one shown during the turn (with the delay).
  * - The "final" list keeps following the screen until my last ban is confirmed / I lock in.
  * - Every ban of mine keeps the cards that were on screen right before it.
- * - The lane opponent "at lock" is what was guessed in the look in which my lock first showed.
+ * - The guess shown right before the first lock is frozen, even when the lock arrives
+ *   together with the other team's next picks. A missing guess is frozen as missing.
  */
 export function advanceDraftAdvice(
   previous: DraftAdviceSnapshot | null,
@@ -460,7 +553,12 @@ export function advanceDraftAdvice(
   const queueId = queueOf(look.queueId)
   if (!queueId) return null
   const base =
-    previous && previous.queueId === queueId && previous.mode === look.mode ? previous : null
+    previous &&
+    previous.queueId === queueId &&
+    previous.mode === look.mode &&
+    (!previous.gameId || !look.gameId || previous.gameId === look.gameId)
+      ? previous
+      : null
 
   const banTurnAt = base?.ban.turnAt ?? (look.banTurn && !look.banDone ? now : null)
   const banListNow = look.banDone ? null : look.bansShown
@@ -472,12 +570,24 @@ export function advanceDraftAdvice(
     return before >= 0 ? (base!.ban.ownSeen[before] ?? null) : (base?.ban.final ?? null)
   })
 
-  const locked = look.ownPick > 0
+  const alreadyLocked = base?.pick.lockedAt != null
+  const locked = alreadyLocked || look.ownPick > 0
   const pickTurnAt = base?.pick.turnAt ?? (look.pickTurn && !locked ? now : null)
   const pickListNow = locked ? null : look.picksShown
   const pickAtTurn = base?.pick.atTurn ?? (pickTurnAt !== null && pickListNow ? pickListNow : null)
   const lockedAt = base?.pick.lockedAt ?? (locked ? now : null)
   const guess = look.opponent && look.opponent.championId > 0 ? look.opponent : null
+  const priorGuess = base?.opponent.final
+  const lockGuess = alreadyLocked
+    ? base.opponent.atLock
+    : locked &&
+        base &&
+        priorGuess &&
+        base.role &&
+        base.role === look.role &&
+        base.enemyPicks.includes(priorGuess.championId)
+      ? priorGuess
+      : null
 
   return sanitizeDraftAdviceSnapshot({
     v: 1,
@@ -511,11 +621,17 @@ export function advanceDraftAdvice(
           : 0,
       final: pickListNow ?? base?.pick.final ?? null,
       own: look.ownPick || (base?.pick.own ?? 0),
+      atLock: alreadyLocked
+        ? base.pick.atLock
+        : locked
+          ? { championId: look.ownPick, role: look.role }
+          : undefined,
       lockedAt
     },
     opponent: {
-      atLock: base?.pick.lockedAt ? base.opponent.atLock : locked ? guess : null,
-      final: guess ?? base?.opponent.final ?? null
+      atLock: lockGuess,
+      // A cleared estimate must not be resurrected by the next lock or a role change.
+      final: guess
     },
     enemyPicks: look.enemyPicks.length ? look.enemyPicks : (base?.enemyPicks ?? []),
     allBans: look.allBans.length ? look.allBans : (base?.allBans ?? [])
@@ -531,7 +647,9 @@ export function isSameDraft(stored: DraftAdviceSnapshot, incoming: DraftAdviceSn
   const within = (part: number[], whole: number[]) => part.every((id) => whole.includes(id))
   return (
     stored.queueId === incoming.queueId &&
+    (!stored.gameId || !incoming.gameId || stored.gameId === incoming.gameId) &&
     stored.mode === incoming.mode &&
+    (!stored.pick.own || !!incoming.pick.own) &&
     within(stored.allBans, incoming.allBans) &&
     within(stored.enemyPicks, incoming.enemyPicks) &&
     within(stored.ban.own, incoming.ban.own)
@@ -551,7 +669,12 @@ export function mergeDraftAdvice(
   stored: DraftAdviceSnapshot | null,
   incoming: DraftAdviceSnapshot
 ): DraftAdviceSnapshot {
-  if (!stored || stored.queueId !== incoming.queueId || stored.mode !== incoming.mode)
+  if (
+    !stored ||
+    stored.queueId !== incoming.queueId ||
+    stored.mode !== incoming.mode ||
+    (stored.gameId && incoming.gameId && stored.gameId !== incoming.gameId)
+  )
     return incoming
 
   /** The list of a turn: the stored one, else the new one, timed from when the turn first began. */
@@ -573,14 +696,15 @@ export function mergeDraftAdvice(
     }
   }
   const banTurn = turn(stored.ban, incoming.ban)
-  const pickTurn = turn(stored.pick, incoming.pick)
+  const lockedBefore = stored.pick.lockedAt !== null
+  const fixedPick = lockedBefore ? stored.pick : incoming.pick
+  const pickTurn = turn(stored.pick, fixedPick)
   const ownBans =
     incoming.ban.own.length >= stored.ban.own.length ? incoming.ban.own : stored.ban.own
   const seenBefore = (championId: number, record: DraftAdviceSnapshot) => {
     const index = record.ban.own.indexOf(championId)
     return index >= 0 ? (record.ban.ownSeen[index] ?? null) : null
   }
-  const lockedBefore = stored.pick.lockedAt !== null
 
   return {
     ...incoming,
@@ -598,15 +722,16 @@ export function mergeDraftAdvice(
     },
     pick: {
       ...pickTurn,
-      showingAtTurn: stored.pick.atTurn ? stored.pick.showingAtTurn : incoming.pick.showingAtTurn,
-      final: incoming.pick.final ?? stored.pick.final,
+      showingAtTurn: stored.pick.atTurn ? stored.pick.showingAtTurn : fixedPick.showingAtTurn,
+      final: fixedPick.final ?? stored.pick.final,
       own: incoming.pick.own || stored.pick.own,
+      ...(fixedPick.atLock ? { atLock: fixedPick.atLock } : {}),
       lockedAt: stored.pick.lockedAt ?? incoming.pick.lockedAt
     },
     opponent: {
       // "Nobody could be guessed when I locked in" is a fact of its own and is kept as well.
       atLock: lockedBefore ? stored.opponent.atLock : incoming.opponent.atLock,
-      final: incoming.opponent.final ?? stored.opponent.final
+      final: incoming.opponent.final
     },
     enemyPicks: incoming.enemyPicks.length ? incoming.enemyPicks : stored.enemyPicks,
     allBans: incoming.allBans.length ? incoming.allBans : stored.allBans
@@ -669,8 +794,21 @@ export function sanitizeDraftAdviceSummary(value: unknown): DraftAdviceSummary |
       probability: Math.min(1, Math.max(0, finite(row.probability)))
     })).slice(0, 2),
     opponentSource: oneOf(OPPONENT_SOURCES, value.opponentSource, 'unresolved'),
+    ...(value.personalized === true ? { personalized: true } : {}),
     statistics: oneOf(STATISTICS_STATES, value.statistics, 'none')
   }
+}
+
+/** A missing or zero session id can occur until the gameflow id arrives. Never add
+ * a summoner identifier here: ownership is resolved separately in the main process. */
+export function draftKeyForSession(
+  queueId: number,
+  session: { id?: string; gameId?: number } | null | undefined
+) {
+  const id = typeof session?.id === 'string' ? session.id.trim() : ''
+  const gameId = session?.gameId
+  const fallback = gameId && Number.isSafeInteger(gameId) && gameId > 0 ? gameId : 0
+  return `${queueId}:${id && !/^[0-]+$/.test(id) ? id : fallback}`
 }
 
 /** The key of a champion select as it may be stored and passed on: letters, digits, `:_-`. */
@@ -707,6 +845,9 @@ type OutcomeParticipant = {
 
 export interface DraftOutcomeGame {
   gameId?: unknown
+  gameDuration?: unknown
+  gameStartTimestamp?: unknown
+  gameEndTimestamp?: unknown
   queueId?: unknown
   gameCreation?: unknown
   endOfGameResult?: unknown
@@ -721,8 +862,8 @@ export function readDraftOutcome(
   game: DraftOutcomeGame | null | undefined,
   puuid: string
 ): DraftOutcome | null {
-  const participants = Array.isArray(game?.participants) ? game.participants : null
-  if (!participants || !puuid) return null
+  if (!game || !Array.isArray(game.participants) || !puuid || puuid === EMPTY_PUUID) return null
+  const participants = game.participants
   const own = participants.filter((player) => player?.puuid === puuid)
   if (own.length !== 1) return null
   const me = own[0]!
@@ -730,34 +871,123 @@ export function readDraftOutcome(
   if (!ownChampionId) return null
   const remake =
     participants.some((player) => player?.gameEndedInEarlySurrender === true) ||
-    /abort|remake/i.test(String(game?.endOfGameResult ?? ''))
-  if (!remake && typeof me.win !== 'boolean') return null
-  const playedRole = draftRole(typeof me.teamPosition === 'string' ? me.teamPosition : null)
-  const enemies = participants.filter(
-    (player) => player && player.teamId !== me.teamId && championIdOf(player.championId) > 0
+    /abort|remake/i.test(String(game.endOfGameResult ?? ''))
+  const endedAt = draftGameEndedAt(game)
+  const startedAt = time(game.gameStartTimestamp) ?? time(game.gameCreation)
+  // Match the minimum duration of validDraftGames. A short incomplete summary isn't
+  // proof of a remake either: leave the result pending until it has a reliable flag.
+  if (
+    !remake &&
+    (typeof me.win !== 'boolean' ||
+      (game.gameDuration != null && finite(game.gameDuration) < 300) ||
+      (startedAt && endedAt && endedAt - startedAt < 300_000))
   )
-  const inLane = playedRole
-    ? enemies.filter(
-        (player) =>
-          draftRole(typeof player!.teamPosition === 'string' ? player!.teamPosition : null) ===
-          playedRole
-      )
-    : []
+    return null
+  const enemyTeam = me.teamId === 100 ? 200 : me.teamId === 200 ? 100 : null
+  const enemies = participants.filter(
+    (player): player is NonNullable<OutcomeParticipant> =>
+      !!player && enemyTeam !== null && player.teamId === enemyTeam
+  )
+  const position = (player: OutcomeParticipant) =>
+    draftRole(typeof player?.teamPosition === 'string' ? player.teamPosition : null)
+  const role = position(me)
+  // An LCU summary with only the local participant can still give the result. Never
+  // invent an opponent from an invalid team, duplicated seat or ambiguous position.
+  const playedRole =
+    role &&
+    enemyTeam !== null &&
+    !participants.some(
+      (player) =>
+        player && player !== me && player.teamId === me.teamId && position(player) === role
+    )
+      ? role
+      : null
+  const ids = championIds(
+    enemies.map((player) => player.championId),
+    5
+  )
+  const identities = enemies.flatMap((player) =>
+    typeof player.puuid === 'string' && player.puuid && player.puuid !== EMPTY_PUUID
+      ? [player.puuid]
+      : []
+  )
+  const consistent =
+    enemies.length === ids.length &&
+    !ids.includes(ownChampionId) &&
+    new Set(identities).size === identities.length
+  const inLane =
+    playedRole && consistent ? enemies.filter((player) => position(player) === playedRole) : []
   return {
+    ...(endedAt ? { endedAt } : {}),
     result: remake ? 'remake' : me.win ? 'win' : 'loss',
     ownChampionId,
     playedRole,
-    laneOpponentChampionId: inLane.length === 1 ? championIdOf(inLane[0]!.championId) : null,
-    enemyChampionIds: championIds(
-      enemies.map((player) => player!.championId),
-      5
-    )
+    laneOpponentChampionId: inLane.length === 1 ? championIdOf(inLane[0].championId) : null,
+    enemyChampionIds: consistent ? ids : []
   }
 }
 
 /** A champion select runs a few minutes; its game is created right after it. */
 const DRAFT_GAME_EARLIEST_MS = -2 * 60_000
 const DRAFT_GAME_LATEST_MS = 25 * 60_000
+
+export function draftGameEndedAt(game: DraftOutcomeGame) {
+  const start = time(game.gameStartTimestamp) ?? time(game.gameCreation)
+  const end = time(game.gameEndTimestamp)
+  if (end && end > (start ?? 0)) return end
+  const duration = finite(game.gameDuration)
+  return start && duration > 0 ? time(Math.round(start + duration * 1000)) : null
+}
+
+export function plausibleDraftStart(created: number, select: number) {
+  return created >= select + DRAFT_GAME_EARLIEST_MS && created <= select + DRAFT_GAME_LATEST_MS
+}
+
+/**
+ * Use the same evidence for the headline and for calibration. Old records still have
+ * useful results and final guesses, but lack the lock's champion and role. A reconnect
+ * after the lock cannot supply that missing evidence, even if the guess later agrees.
+ */
+export function trustedLockGuess(record: DraftAdviceRecordDto): DraftOpponentGuess | null {
+  const { advice, outcome, createdAt, completedAt, gameId } = record
+  const { atLock, turnAt, lockedAt, own } = advice.pick
+  const guess = advice.opponent.atLock
+  const blind = record.queueId === 420 || record.queueId === 440
+  if (!guess || !atLock || !atLock.role || !own || !outcome || !gameId || !turnAt || !lockedAt)
+    return null
+  const sameGame =
+    record.status === 'done' &&
+    outcome.result !== 'remake' &&
+    Number.isSafeInteger(gameId) &&
+    gameId > 0 &&
+    advice.queueId === record.queueId &&
+    (!advice.gameId || advice.gameId === gameId) &&
+    advice.mode === (blind ? 'blind' : 'scouted')
+  const sameLane =
+    atLock.championId === own &&
+    own === outcome.ownChampionId &&
+    atLock.role === advice.role &&
+    atLock.role === outcome.playedRole &&
+    outcome.laneOpponentChampionId !== null &&
+    outcome.enemyChampionIds.includes(outcome.laneOpponentChampionId)
+  const inTurn =
+    time(createdAt) !== null &&
+    plausibleDraftStart(turnAt, createdAt) &&
+    lockedAt > turnAt &&
+    plausibleDraftStart(lockedAt, createdAt) &&
+    lockedAt < (outcome.endedAt ?? Infinity) &&
+    lockedAt < (completedAt ?? Infinity)
+  const automatic =
+    guess.probability >= DRAFT_OPPONENT_MIN_PROBABILITY &&
+    guess.probability <= 1 &&
+    (blind ? ['mixed', 'locked'] : ['assignment', 'history']).includes(guess.source)
+  const seen =
+    advice.enemyPicks.includes(guess.championId) &&
+    advice.enemyPicks.every((id) => outcome.enemyChampionIds.includes(id)) &&
+    !outcome.enemyChampionIds.includes(own) &&
+    !advice.allBans.some((id) => id === own || outcome.enemyChampionIds.includes(id))
+  return sameGame && sameLane && inTurn && automatic && seen ? guess : null
+}
 
 /**
  * [lolps] The game a champion select led to: by its id when the client told it, otherwise the
@@ -774,23 +1004,42 @@ export function matchDraftGame<T extends DraftOutcomeGame>(
   puuid: string,
   limits: { before?: number | null; taken?: ReadonlySet<number> } = {}
 ): T | null {
-  if (record.gameId) return games.find((game) => game.gameId === record.gameId) ?? null
-  if (!record.ownPick) return null
-  const latest = Math.min(
-    record.createdAt + DRAFT_GAME_LATEST_MS,
-    limits.before ?? Number.POSITIVE_INFINITY
-  )
+  if (!puuid || puuid === EMPTY_PUUID || !queueOf(record.queueId)) return null
+  const seat = (game: T) => {
+    const own = Array.isArray(game.participants)
+      ? game.participants.filter((player) => player?.puuid === puuid)
+      : []
+    return own.length === 1 ? own[0] : null
+  }
+  if (record.gameId !== null) {
+    if (!Number.isSafeInteger(record.gameId) || record.gameId <= 0) return null
+    const matches = games.filter((game) => game.gameId === record.gameId)
+    const game = matches[0]
+    // The id remains authoritative across champion trades, but an id alone cannot
+    // attach a match belonging to somebody else or a conflicting queue.
+    return matches.length === 1 &&
+      (game.queueId === undefined || game.queueId === record.queueId) &&
+      seat(game)
+      ? game
+      : null
+  }
+  if (!championIdOf(record.ownPick) || !time(record.createdAt)) return null
   const candidates = games.filter((game) => {
-    const created = typeof game.gameCreation === 'number' ? game.gameCreation : NaN
+    const created = time(game.gameCreation)
     return (
+      typeof game.gameId === 'number' &&
+      Number.isSafeInteger(game.gameId) &&
+      game.gameId > 0 &&
       game.queueId === record.queueId &&
-      created >= record.createdAt + DRAFT_GAME_EARLIEST_MS &&
-      created <= latest &&
-      !(typeof game.gameId === 'number' && limits.taken?.has(game.gameId)) &&
-      game.participants?.some(
-        (player) => player?.puuid === puuid && player.championId === record.ownPick
-      )
+      created !== null &&
+      plausibleDraftStart(created, record.createdAt) &&
+      created < (limits.before ?? Number.POSITIVE_INFINITY) &&
+      !limits.taken?.has(game.gameId) &&
+      seat(game)?.championId === record.ownPick
     )
   })
-  return candidates.length === 1 ? candidates[0] : null
+  return candidates.length === 1 &&
+    games.filter((game) => game.gameId === candidates[0].gameId).length === 1
+    ? candidates[0]
+    : null
 }

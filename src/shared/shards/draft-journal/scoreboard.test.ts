@@ -37,7 +37,14 @@ function record(
 ): DraftAdviceRecordDto {
   const id = nextId++
   const pick = values.pick ?? 103
-  const enemyPicks = values.enemyPicks ?? [54, 64, values.actual ?? 4, 202, 111]
+  const enemyPicks = values.enemyPicks ?? [
+    54,
+    values.guess === 84 ? 84 : 64,
+    values.actual ?? 4,
+    202,
+    111
+  ]
+  const createdAt = 1_800_000_000_000 + id * 3_600_000
   const banCards = values.banCards === null ? null : (values.banCards ?? [4, 84, 55])
   const banList = (list: number[] | null) =>
     list?.map((championId) => ({ championId, reason: 'lane', score: 1 })) ?? null
@@ -57,6 +64,9 @@ function record(
       done: true
     },
     pick: {
+      turnAt: createdAt + 30_000,
+      lockedAt: createdAt + 40_000,
+      atLock: { championId: pick, role: 'middle' },
       atTurn:
         values.pickCards === null
           ? null
@@ -77,7 +87,7 @@ function record(
   const result = values.result === undefined ? 'win' : values.result
   return {
     id,
-    createdAt: 1_800_000_000_000 + id * 3_600_000,
+    createdAt,
     queueId: 420,
     gameId: 1000 + id,
     status: result ? 'done' : 'pending',
@@ -98,6 +108,21 @@ const many = (count: number, make: (index: number) => DraftAdviceRecordDto) =>
   Array.from({ length: count }, (_, index) => make(index))
 
 describe('draft advisor scoreboard', () => {
+  it('leaves manually supplied guesses, remakes and post-lock lane changes out of the headline', () => {
+    const manual = record({ guess: 4 })
+    manual.advice.opponent.atLock!.source = 'manual'
+    manual.advice.opponent.final!.source = 'manual'
+    const swap = record({ guess: 4 })
+    swap.advice.pick.atLock = { role: 'jungle', championId: 103 }
+    const board = computeDraftScoreboard([
+      manual,
+      swap,
+      record({ guess: 4, result: 'remake' }),
+      record({ guess: 84 })
+    ])
+    expect(board.opponent).toEqual({ hits: 0, total: 1, rate: null })
+    expect(board.opponentFinal).toEqual({ hits: 1, total: 2, rate: null })
+  })
   it('scores the guess my pick advice relied on: the one that stood when I locked in', () => {
     const board = computeDraftScoreboard([
       ...many(15, () => record({ guess: 4 })),
@@ -117,6 +142,23 @@ describe('draft advisor scoreboard', () => {
     expect(board.completed).toBe(26)
   })
 
+  it('keeps legacy results and later estimates without inferring a lock or crediting a champion trade', () => {
+    const legacy = record({ guess: 4 })
+    delete legacy.advice.pick.atLock
+    const late = record({ guess: 4 })
+    late.advice.pick.turnAt = null
+    const sameFrame = record({ guess: 4 })
+    sameFrame.advice.pick.lockedAt = sameFrame.advice.pick.turnAt
+    const trade = record({ guess: 4 })
+    trade.advice.pick.own = trade.outcome!.ownChampionId = 61
+    const board = computeDraftScoreboard([legacy, late, sameFrame, trade])
+    expect(board.opponent).toEqual({ hits: 0, total: 0, rate: null })
+    expect(board.opponentFinal).toEqual({ hits: 4, total: 4, rate: null })
+    expect(board.inside).toEqual({ hits: 3, total: 3, rate: null })
+    expect(board.outside.total).toBe(0)
+    expect(board.recent[0]).toMatchObject({ ownPick: 61, pickInList: null })
+  })
+
   it('says "too few" instead of a percentage below the honest sample sizes', () => {
     const few = computeDraftScoreboard(
       many(SCOREBOARD_MIN_RATE_SAMPLE - 1, () => record({ guess: 4 }))
@@ -131,6 +173,21 @@ describe('draft advisor scoreboard', () => {
     // Win rates need more: twenty games on one side say nothing yet.
     expect(enough.inside).toEqual({ hits: 20, total: 20, rate: null })
     expect(computeDraftScoreboard([]).opponent).toEqual({ hits: 0, total: 0, rate: null })
+  })
+
+  it('keeps conflicting claims visible but counts neither for any rate', () => {
+    const first = record({ guess: 4 })
+    const second = record({ guess: 84, result: 'loss' })
+    second.gameId = first.gameId
+    const valid = record({ guess: 4 })
+    const board = computeDraftScoreboard([valid, first, second])
+    expect(board.selects).toBe(3)
+    expect(board.recent).toHaveLength(3)
+    expect(board.completed).toBe(1)
+    expect(board.opponent).toMatchObject({ hits: 1, total: 1 })
+    expect(board.opponentFinal.total).toBe(1)
+    expect(board.openBans.selects).toBe(1)
+    expect(board.inside).toMatchObject({ hits: 1, total: 1 })
   })
 
   it('compares results with the pick inside and outside the list, leaving remakes out', () => {

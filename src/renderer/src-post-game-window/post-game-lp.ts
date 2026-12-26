@@ -73,6 +73,7 @@ export function buildPostGameLp(
   entries: readonly RankLogEntryDto[],
   options: {
     gameId: number
+    win?: boolean
     queueType: RankLogQueueType
     now: number
     shownSince: number
@@ -84,7 +85,13 @@ export function buildPostGameLp(
   const game = own.find((entry) => entry.kind === 'game' && entry.gameId === options.gameId)
   // 重开不动胜点。
   if (game?.remake) return null
-  if (!game || game.observedAt === null || game.tier === null || game.leaguePoints === null) {
+  if (
+    !game ||
+    (options.win !== undefined && game.win !== options.win) ||
+    game.observedAt === null ||
+    game.tier === null ||
+    game.leaguePoints === null
+  ) {
     return options.now - options.shownSince <= POST_GAME_LP_PENDING_MAX_MS
       ? { state: 'pending' }
       : null

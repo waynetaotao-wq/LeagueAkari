@@ -54,7 +54,7 @@ const stage = vi.hoisted(() => ({
   instances: new Map<unknown, unknown>(),
   events: new Map<string, (...args: unknown[]) => void>(),
   /** What main answers when the popup asks which game it brought up. */
-  missed: null as number | null,
+  missed: null as number | null | Promise<number | null>,
   calls: [] as string[],
   lcu: new Map<number, unknown>(),
   sgp: new Map<string, unknown[]>(),
@@ -249,9 +249,9 @@ async function shard(name: 'ipc' | 'league-client' | 'sgp' | 'rank-log' | 'setti
 
 async function mount(options: { me?: string | null; phase?: string } = {}) {
   stage.instances.set(await shard('ipc'), {
-    call: async (_namespace: string, name: string) => {
+    call: async (_namespace: string, name: string, owner?: string) => {
       stage.calls.push(name)
-      return name === 'getMissedGame' ? stage.missed : undefined
+      return name === 'getMissedGame' && owner === `${SERVER}:${ME}` ? stage.missed : undefined
     },
     onEventVue: (_namespace: string, name: string, listener: (...args: unknown[]) => void) => {
       stage.events.set(name, listener)
@@ -264,7 +264,7 @@ async function mount(options: { me?: string | null; phase?: string } = {}) {
         getGame: async (gameId: number) => {
           stage.calls.push(`lcu:${gameId}`)
           if (!stage.lcu.has(gameId)) throw new Error('404')
-          return { data: stage.lcu.get(gameId) }
+          return { data: await stage.lcu.get(gameId) }
         }
       }
     }
@@ -335,6 +335,7 @@ async function mount(options: { me?: string | null; phase?: string } = {}) {
 
   /** The client reaches the end-of-game phase of a game. */
   const endGame = (gameId: number) => {
+    stage.missed = gameId
     lcs.gameflow.session = { gameData: { gameId } } as never
     lcs.gameflow.phase = 'PreEndOfGame' as never
   }
@@ -359,6 +360,113 @@ afterEach(() => {
 })
 
 describe('post-game popup: what the view shows as the data comes in', () => {
+  it('keeps local data while tokens are missing and upgrades once authorised in the lobby', async () => {
+    const view = await mount()
+    view.sgps.isTokenReady = false
+    stage.lcu.set(620, lcuGame(620))
+    stage.sgp.set(ME, [sgpGame(620)])
+    view.endGame(620)
+    await settle()
+    expect(view.text()).toContain('Nightfall#TEST')
+    expect(stage.calls.filter((call) => call.startsWith('sgp:'))).toHaveLength(0)
+
+    view.lcs.gameflow.phase = 'Lobby'
+    view.lcs.gameflow.session = null
+    await settle()
+    view.sgps.isTokenReady = true
+    await settle()
+    expect(view.text()).toContain('footnote.sgp')
+    expect(stage.calls.filter((call) => call === 'lcu:620')).toHaveLength(1)
+  })
+
+  it('never replaces the player’s valid result with a same-numbered game of another player', async () => {
+    const view = await mount()
+    const other = sgpGame(621)
+    other.json.participants.find((player) => player.puuid === ME)!.puuid = 'stranger'
+    stage.lcu.set(621, lcuGame(621))
+    stage.sgp.set(ME, [other])
+    view.endGame(621)
+    await settle()
+    expect(view.text()).toContain('Nightfall#TEST')
+    expect(view.text()).not.toContain('footnote.sgp')
+    stage.sgp.set(ME, [sgpGame(621)])
+    await settle(3000)
+    expect(view.text()).toContain('footnote.sgp')
+  })
+
+  it('retries a partial LCU roster when the service is unavailable instead of permanently losing the result', async () => {
+    const view = await mount()
+    view.sgps.isTokenReady = false
+    const summary = lcuGame(632)
+    stage.lcu.set(632, { ...summary, participantIdentities: [] })
+    view.endGame(632)
+    await settle()
+    expect(view.text()).toContain('status.loading')
+    stage.lcu.set(632, summary)
+    await settle(3000)
+    expect(view.text()).toContain('Nightfall#TEST')
+  })
+
+  it('waits for the log to agree with the observed outcome before showing LP', async () => {
+    const view = await mount()
+    stage.entries = [
+      startOfLog(),
+      logEntry(['GOLD', 'II', 61], { gameId: 622, win: true, lpDelta: 21 })
+    ]
+    stage.sgp.set(ME, [sgpGame(622, { win: false })])
+    view.endGame(622)
+    await settle()
+    expect(view.text()).toContain('lp.pending')
+    expect(view.text()).not.toContain('lp.delta')
+    stage.entries = [
+      startOfLog(),
+      logEntry(['GOLD', 'II', 19], { gameId: 622, win: false, lpDelta: -21 })
+    ]
+    view.rankLog.state.revision++
+    await settle()
+    expect(view.text()).toContain('lp.delta{"delta":"-21"}')
+  })
+
+  it.each(['server result', 'another participant'])(
+    'honours a remake flagged only by the %s and never shows a provisional LP gain',
+    async (source) => {
+      const view = await mount()
+      const summary = sgpGame(627)
+      if (source === 'server result') summary.json.endOfGameResult = 'Remake'
+      else summary.json.participants.at(-1)!.gameEndedInEarlySurrender = true
+      stage.sgp.set(ME, [summary])
+      stage.entries = [
+        startOfLog(),
+        logEntry(['GOLD', 'II', 61], { gameId: 627, win: true, lpDelta: 21 })
+      ]
+      view.endGame(627)
+      await settle()
+      expect(view.text()).toContain('result.remake')
+      expect(view.text()).not.toContain('lp.')
+      expect(view.text()).not.toContain('review-entry')
+      expect(stage.calls).not.toContain('timeline:627')
+    }
+  )
+
+  it.each(['ChampSelect', 'WatchInProgress', 'hidden'])(
+    'releases the previous summary and stops all rereads when %s',
+    async (phase) => {
+      const view = await mount()
+      stage.lcu.set(623, lcuGame(623))
+      view.endGame(623)
+      await settle()
+      expect(view.text()).toContain('Nightfall#TEST')
+      if (phase === 'hidden') usePostGameWindowStore().show = false
+      else view.lcs.gameflow.phase = phase as never
+      await settle()
+      stage.calls.length = 0
+      view.rankLog.state.revision++
+      await settle(9_000)
+      expect(view.text()).not.toContain('Nightfall#TEST')
+      expect(stage.calls).toEqual([])
+    }
+  )
+
   it('shows the client’s own result first and replaces it with the full data', async () => {
     const view = await mount()
     expect(view.text()).toContain('status.idle')
@@ -462,6 +570,46 @@ describe('post-game popup: what the view shows as the data comes in', () => {
 })
 
 describe('post-game popup: the account changes or is not known yet', () => {
+  it('does not read the next selection on an old phase or a stale session main never presented', async () => {
+    const view = await mount()
+    view.endGame(630)
+    stage.missed = null
+    await settle()
+    expect(stage.calls.filter((call) => /^(lcu|sgp):/.test(call))).toEqual([])
+    stage.sgp.set(ME, [sgpGame(630)])
+    stage.missed = 630
+    stage.events.get('show-missed-game')!(630)
+    await settle()
+    expect(view.text()).toContain('result.win')
+    view.lcs.gameflow.session = { gameData: { gameId: 631 }, phase: 'ChampSelect' } as never
+    await settle()
+    expect(stage.calls).not.toContain('lcu:631')
+    expect(view.text()).not.toContain('result.win')
+  })
+  it('ignores the answer to the old account’s pending popup query', async () => {
+    const response = deferred<number | null>()
+    stage.missed = response.promise
+    const view = await mount({ phase: 'None' })
+    stage.missed = null
+    view.lcs.summoner.me = { puuid: 'another-account' } as never
+    await settle()
+    stage.lcu.set(624, lcuGame(624))
+    response.resolve(624)
+    await settle()
+    expect(view.text()).toContain('status.idle')
+    expect(stage.calls.filter((call) => /^(sgp|lcu):/.test(call))).toEqual([])
+  })
+
+  it('recovers the finished game from main when the session has already disappeared', async () => {
+    const view = await mount()
+    stage.missed = 625
+    stage.sgp.set(ME, [sgpGame(625)])
+    view.lcs.gameflow.phase = 'PreEndOfGame'
+    await settle()
+    expect(view.text()).toContain('Nightfall#TEST')
+    expect(view.text()).toContain('footnote.sgp')
+  })
+
   it('drops what it shows when another account signs in, and never shows the old account’s LP', async () => {
     const view = await mount()
     stage.entries = [
@@ -503,8 +651,9 @@ describe('post-game popup: the account changes or is not known yet', () => {
     stage.sgp.set(ME, [sgpGame(612)])
     view.endGame(612)
     await settle()
-    // 还不知道登录的是谁：只有客户端自己的数据，里面找不到「本人」。
-    expect(view.text()).toContain('status.notInGame')
+    // 账号还没到时先等，避免误报“找不到本人”或以旧号查询。
+    expect(view.text()).toContain('status.idle')
+    expect(stage.calls.filter((call) => /^(lcu|sgp):/.test(call))).toEqual([])
 
     view.lcs.summoner.me = { puuid: ME } as never
     await settle()
@@ -547,6 +696,18 @@ describe('post-game popup: the account changes or is not known yet', () => {
 })
 
 describe('post-game popup: a game that ended without its end-of-game phase', () => {
+  it('does not let a delayed missed-game event replace a newer visible settlement', async () => {
+    const view = await mount()
+    stage.sgp.set(ME, [sgpGame(626), sgpGame(625, { win: false })])
+    view.endGame(626)
+    await settle()
+    stage.missed = 625
+    stage.events.get('show-missed-game')!(625)
+    await settle()
+    expect(view.text()).toContain('result.win')
+    expect(stage.calls).not.toContain('lcu:625')
+  })
+
   it('loads the game main brings up, provisional first, with its LP', async () => {
     const view = await mount({ phase: 'None' })
     stage.entries = [
@@ -555,6 +716,7 @@ describe('post-game popup: a game that ended without its end-of-game phase', () 
     ]
     stage.lcu.set(609, lcuGame(609, { win: false }))
 
+    stage.missed = 609
     stage.events.get('show-missed-game')!(609)
     await settle()
     expect(view.text()).toContain('footnote.provisional')
@@ -584,6 +746,8 @@ describe('post-game popup: a game that ended without its end-of-game phase', () 
   it.each([
     ['during champion select', 'ChampSelect', 611],
     ['during a game', 'InProgress', 611],
+    ['during spectating', 'WatchInProgress', 611],
+    ['while waiting for stats', 'WaitingForStats', 611],
     ['without a game id', 'None', 'not-a-game']
   ])('ignores a request %s', async (_, phase, gameId) => {
     const view = await mount({ phase })

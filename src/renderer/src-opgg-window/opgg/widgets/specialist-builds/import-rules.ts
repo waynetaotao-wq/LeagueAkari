@@ -1,4 +1,4 @@
-import { SUMMONER_SPELL_FLASH_ID, SUMMONER_SPELL_SMITE_ID } from '@shared/constants/summoner-spells'
+import { SUMMONER_SPELL_FLASH_ID } from '@shared/constants/summoner-spells'
 import {
   type SpecialistGame,
   type SpecialistLane,
@@ -14,6 +14,7 @@ import {
   matchupSessionIdentityKey,
   resolveMatchupSessionIdentity
 } from '../../matchup-lifecycle'
+import { spellsFitPositions } from '../../utils/position-spells'
 import { type Opponent, type ZedDraft, resolvePrediction } from './draft'
 
 export type Slot = 'runes' | 'spells'
@@ -388,30 +389,6 @@ export function runePage(game: SpecialistGame, styles: Record<number, Style>) {
   }
 }
 
-// How the client's map data may name each position, lower-cased.
-const POSITION_KEYS: Record<SpecialistLane, readonly string[]> = {
-  top: ['top'],
-  jungle: ['jungle'],
-  middle: ['middle', 'mid'],
-  bottom: ['bottom', 'bot'],
-  utility: ['utility', 'support']
-}
-
-function positionSpells(
-  map: object | undefined,
-  lanes: readonly SpecialistLane[]
-): number[] | null {
-  if (!map) return []
-  const keys = lanes.flatMap((lane) => POSITION_KEYS[lane])
-  const result: number[] = []
-  for (const [key, value] of Object.entries(map)) {
-    if (!keys.includes(key.toLowerCase())) continue
-    if (!Array.isArray(value?.spells) || !value.spells.every(Number.isInteger)) return null
-    result.push(...value.spells)
-  }
-  return result
-}
-
 /**
  * The recorded pair, or null when it is not valid for the player's position. `position` is the
  * lane the opponent was found for plus the client's own seat: when the two differ (a manual
@@ -429,26 +406,17 @@ export function spellPair(
   const ids = game.spells
   const seat = specialistLane(position.seat)
   const lanes = seat && seat !== position.lane ? [position.lane, seat] : [position.lane]
-  const banned = positionSpells(map?.perPositionDisallowedSummonerSpells, lanes)
-  const required = positionSpells(map?.perPositionRequiredSummonerSpells, lanes)
   if (
-    !banned ||
-    !required ||
     ids.length !== 2 ||
     ids[0] === ids[1] ||
     !Number.isFinite(level) ||
+    !spellsFitPositions(ids, lanes, map) ||
     ids.some(
       (id) =>
         spells[id]?.id !== id ||
         !spells[id].gameModes.includes('CLASSIC') ||
-        !(spells[id].summonerLevel <= level) ||
-        banned.includes(id)
-    ) ||
-    required.some((id) => !ids.includes(id)) ||
-    // Whatever the map data lists: Smite goes to a jungle seat only, and a jungle seat needs it.
-    (ids.includes(SUMMONER_SPELL_SMITE_ID)
-      ? lanes.some((lane) => lane !== 'jungle')
-      : lanes.includes('jungle'))
+        !(spells[id].summonerLevel <= level)
+    )
   )
     return null
   const flash = SUMMONER_SPELL_FLASH_ID

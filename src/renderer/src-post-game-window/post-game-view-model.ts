@@ -14,6 +14,7 @@ import { buildAkariScoreInputs } from '@renderer-shared/components/match-card/ut
 import { toBasicInfo } from '@shared/data-adapter/match-history/match-basic'
 import { toParticipants } from '@shared/data-adapter/match-history/participants'
 import type { LcuOrSgpGameSummary } from '@shared/data-adapter/wrapper'
+import { isRankLogRemake } from '@shared/shards/rank-log'
 
 // [lolps] 赛后小结弹窗：把一局的摘要整理成界面要显示的内容。纯计算，不碰任何状态。
 
@@ -150,7 +151,7 @@ export function buildPostGameView(
       weights
     )
     const achievements = computeAkariAchievements(inputs, basicInfo.gameDuration)
-    const remake = me.winResult === 'remake' || me.winResult === 'abort'
+    const remake = isRankLogRemake(basicInfo.endOfGameResult, earlySurrender)
 
     const rowOf = (participant: (typeof participants)[number]): PostGameRow => {
       const score = scores.byPuuid.get(participant.puuid)

@@ -94,13 +94,20 @@ const ownGame = (gameId: number, values: Record<string, unknown> = {}) => ({
 })
 
 /** 客户端战绩里读得到这一局。 */
-const inHistory = (gameId: number) => ({ data: { gameId, participants: [{}, {}] } })
+const inHistory = (gameId: number) => ({
+  data: {
+    gameId,
+    participants: [{ participantId: 1 }, { participantId: 2 }],
+    participantIdentities: [{ participantId: 1, player: { puuid: 'self' } }]
+  }
+})
 
 async function launch() {
   const client = observable({
     phase: 'InProgress' as string | null,
     session: null as unknown,
     puuid: 'self' as string | null,
+    region: 'NA',
     connectionState: 'connected'
   })
   // 默认：战绩里还没有这一局
@@ -110,8 +117,11 @@ async function launch() {
   const sendEvent = vi.fn()
   const onCall = vi.fn()
   /** 渲染层问「补弹的是哪一局」时得到的回答。 */
-  const missedGameId = () =>
-    (onCall.mock.calls.find(([, name]) => name === 'getMissedGame')![2] as () => number | null)()
+  const missedGameId = (owner?: string) =>
+    onCall.mock.calls.find(([, name]) => name === 'getMissedGame')![2](undefined, owner) as
+      number | null
+  const closePopup = () =>
+    onCall.mock.calls.find(([, name]) => name === 'winop')![2](undefined, { action: 'hide' })
   const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
   const settingService = {
     applyToState: vi.fn(),
@@ -155,6 +165,14 @@ async function launch() {
         }
       },
       state: {
+        get auth() {
+          return client.connectionState === 'connected'
+            ? {
+                region: client.region,
+                rsoPlatformId: client.region === 'NA' ? 'NA1' : client.region
+              }
+            : null
+        },
         get connectionState() {
           return client.connectionState
         }
@@ -211,6 +229,7 @@ async function launch() {
     reconnect,
     getGame,
     sendEvent,
+    closePopup,
     missedGameId
   }
 }
@@ -259,6 +278,236 @@ describe('post-game popup: when it is on screen', () => {
 // 真实日志里，两局排位以 InProgress → Reconnect → TerminatedInError → None 和
 // InProgress → Reconnect →（断开）→ None 收尾，三局训练 / 自定义以 WaitingForStats → TerminatedInError 收尾。
 describe('post-game popup: a game that never reached its end-of-game phase', () => {
+  it('does not claim the next select when its session arrives before the phase leaves settlement', async () => {
+    const { setPhase, nativeWindow, closePopup, missedGameId } = await launch()
+    setPhase('InProgress', ownGame(201))
+    setPhase('EndOfGame')
+    closePopup()
+    setPhase('EndOfGame', { ...ownGame(202), phase: 'ChampSelect' })
+    expect(nativeWindow.isVisible()).toBe(false)
+    expect(missedGameId()).toBeNull()
+    setPhase('ChampSelect')
+    setPhase('InProgress', { ...ownGame(202), phase: 'InProgress' })
+    setPhase('EndOfGame', { ...ownGame(202), phase: 'EndOfGame' })
+    expect(nativeWindow.isVisible()).toBe(true)
+    expect(missedGameId()).toBe(202)
+  })
+
+  it('does not replace the last played game with a late session of an already dismissed game', async () => {
+    const { setPhase, closePopup, missedGameId, getGame } = await launch()
+    setPhase('InProgress', ownGame(203))
+    setPhase('EndOfGame')
+    closePopup()
+    setPhase('InProgress', ownGame(204))
+    setPhase('EndOfGame', ownGame(203))
+    getGame.mockResolvedValue(inHistory(204))
+    setPhase('Lobby', null)
+    await settle()
+    expect(missedGameId()).toBe(204)
+  })
+
+  it('does not bring up a blank popup when spectating ends with no roster or session', async () => {
+    const { nativeWindow, setPhase, getGame, missedGameId } = await launch()
+    const watched = ownGame(205, { teamOne: [{ puuid: 'stranger' }] })
+    setPhase('WatchInProgress', watched)
+    setPhase('PreEndOfGame', null)
+    expect(nativeWindow.isVisible()).toBe(false)
+    setPhase('EndOfGame', watched)
+    setPhase('Lobby', null)
+    await settle()
+    expect(getGame).not.toHaveBeenCalled()
+    expect(nativeWindow.isVisible()).toBe(false)
+    setPhase('InProgress', ownGame(206))
+    setPhase('EndOfGame')
+    expect(missedGameId()).toBe(206)
+  })
+
+  it('withdraws the popup itself if a later roster proves the user did not play', async () => {
+    const { nativeWindow, setPhase, missedGameId } = await launch()
+    setPhase('InProgress', ownGame(207, { teamOne: [], teamTwo: [] }))
+    setPhase('PreEndOfGame')
+    expect(missedGameId()).toBe(207)
+    setPhase('EndOfGame', ownGame(207, { teamOne: [{ puuid: 'stranger' }] }))
+    expect(nativeWindow.isVisible()).toBe(false)
+    setPhase('EndOfGame', null)
+    expect(nativeWindow.isVisible()).toBe(false)
+  })
+
+  it('allows confirmed personal results after a partial roster during settlement', async () => {
+    const { setPhase, nativeWindow, missedGameId } = await launch()
+    setPhase('InProgress', ownGame(208, { teamOne: [{ puuid: 'other' }] }))
+    setPhase('PreEndOfGame', null)
+    expect(nativeWindow.isVisible()).toBe(false)
+    setPhase('EndOfGame', ownGame(208))
+    expect(missedGameId()).toBe(208)
+  })
+
+  it('never reads the preceding account’s empty-roster game during sign-in', async () => {
+    const { setPhase, disconnect, connect, signIn, nativeWindow, missedGameId } = await launch()
+    setPhase('InProgress', ownGame(210))
+    disconnect()
+    connect('PreEndOfGame', ownGame(210, { teamOne: [], teamTwo: [] }))
+    signIn('other-account')
+    setPhase('EndOfGame')
+    expect(nativeWindow.isVisible()).toBe(false)
+    expect(missedGameId()).toBeNull()
+  })
+
+  it('can still name the finished game when the client already dropped its session', async () => {
+    const { nativeWindow, setPhase, missedGameId, getGame } = await launch()
+    setPhase('InProgress', ownGame(101))
+    setPhase('WaitingForStats', null)
+    setPhase('PreEndOfGame')
+    expect(nativeWindow.isVisible()).toBe(true)
+    expect(missedGameId()).toBe(101)
+    expect(missedGameId('NA1:self')).toBe(101)
+    expect(missedGameId('KR:self')).toBeNull()
+    expect(missedGameId('NA1:enemy')).toBeNull()
+
+    nativeWindow.hide()
+    setPhase('Lobby')
+    setPhase('EndOfGame', ownGame(101))
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(false)
+    expect(missedGameId()).toBeNull()
+    expect(getGame).not.toHaveBeenCalled()
+  })
+
+  it('recovers when the end phase passed before the browser window was ready', async () => {
+    const { postGameWindow, nativeWindow, setPhase, getGame, missedGameId } = await launch()
+    postGameWindow.state.setReady(false)
+    setPhase('InProgress', ownGame(102))
+    setPhase('EndOfGame')
+    setPhase('None', null)
+    getGame.mockResolvedValue(inHistory(102))
+    postGameWindow.state.setReady(true)
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(true)
+    expect(missedGameId()).toBe(102)
+  })
+
+  it('never asks another region for a disconnected game, even with the same account', async () => {
+    const { client, setPhase, disconnect, reconnect, getGame, nativeWindow } = await launch()
+    setPhase('InProgress', ownGame(103))
+    disconnect()
+    runInAction(() => (client.region = 'KR'))
+    getGame.mockResolvedValue(inHistory(103))
+    reconnect('Lobby')
+    await settle()
+    expect(getGame).not.toHaveBeenCalled()
+    expect(nativeWindow.isVisible()).toBe(false)
+  })
+
+  it('recognises independent games with the same number in different regions', async () => {
+    const { client, setPhase, disconnect, reconnect, getGame, missedGameId, nativeWindow } =
+      await launch()
+    setPhase('InProgress', ownGame(104))
+    setPhase('EndOfGame')
+    expect(nativeWindow.isVisible()).toBe(true)
+    disconnect()
+    runInAction(() => (client.region = 'KR'))
+    reconnect('Lobby')
+    setPhase('InProgress', ownGame(104))
+    getGame.mockResolvedValue(inHistory(104))
+    setPhase('None')
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(true)
+    expect(missedGameId()).toBe(104)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(missedGameId()).toBeNull()
+  })
+
+  it('waits for a readable game that actually lists the signed-in player', async () => {
+    const { setPhase, getGame, nativeWindow, missedGameId } = await launch()
+    setPhase('InProgress', ownGame(105, { queue: { id: 0 } }))
+    setPhase('InProgress', ownGame(105))
+    const history = (puuid: string) => ({
+      data: {
+        ...inHistory(105).data,
+        participantIdentities: [{ participantId: 1, player: { puuid } }]
+      }
+    })
+    getGame.mockResolvedValueOnce(history('stranger')).mockResolvedValue(history('self'))
+    setPhase('None')
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(false)
+    await vi.advanceTimersByTimeAsync(POST_GAME_MISSED_GAME_POLL_MS)
+    expect(missedGameId()).toBe(105)
+    expect(nativeWindow.isVisible()).toBe(true)
+  })
+
+  it('waits for the signed-in player’s identity to match one unambiguous participant', async () => {
+    const { getGame, setPhase, nativeWindow } = await launch()
+    const game = inHistory(209)
+    getGame
+      .mockResolvedValueOnce({ data: { ...game.data, participants: [{ participantId: 2 }] } })
+      .mockResolvedValueOnce({
+        data: {
+          ...game.data,
+          participantIdentities: [
+            ...game.data.participantIdentities,
+            { participantId: 1, player: { puuid: 'stranger' } }
+          ]
+        }
+      })
+      .mockResolvedValue(game)
+    setPhase('InProgress', ownGame(209))
+    setPhase('Lobby', null)
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(false)
+    await vi.advanceTimersByTimeAsync(POST_GAME_MISSED_GAME_POLL_MS)
+    expect(nativeWindow.isVisible()).toBe(false)
+    await vi.advanceTimersByTimeAsync(POST_GAME_MISSED_GAME_POLL_MS)
+    expect(nativeWindow.isVisible()).toBe(true)
+  })
+
+  it('withdraws a tentative game if its roster later reveals a spectator', async () => {
+    const { setPhase, getGame, nativeWindow } = await launch()
+    setPhase('InProgress', ownGame(106, { teamOne: [], teamTwo: [] }))
+    setPhase('InProgress', ownGame(106, { teamOne: [{ puuid: 'stranger' }] }))
+    getGame.mockResolvedValue(inHistory(106))
+    setPhase('None', null)
+    await settle()
+    expect(getGame).not.toHaveBeenCalled()
+    expect(nativeWindow.isVisible()).toBe(false)
+  })
+
+  it('waits for identities when both the playing roster and history are incomplete', async () => {
+    const { setPhase, getGame, nativeWindow } = await launch()
+    setPhase('InProgress', ownGame(108, { teamOne: [], teamTwo: [] }))
+    getGame
+      .mockResolvedValueOnce({ data: { gameId: 108, participants: [{}] } })
+      .mockResolvedValue(inHistory(108))
+    setPhase('Lobby', null)
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(false)
+    await vi.advanceTimersByTimeAsync(POST_GAME_MISSED_GAME_POLL_MS)
+    expect(nativeWindow.isVisible()).toBe(true)
+  })
+
+  it('does not show a stale settlement when reconnecting to another account', async () => {
+    const { setPhase, disconnect, connect, signIn, nativeWindow } = await launch()
+    setPhase('InProgress', ownGame(109))
+    disconnect()
+    connect('PreEndOfGame', ownGame(109))
+    signIn('other')
+    setPhase('EndOfGame')
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(false)
+  })
+
+  it('closes the old popup on a direct account change while idle', async () => {
+    const { setPhase, signIn, getGame, nativeWindow, missedGameId } = await launch()
+    setPhase('InProgress', ownGame(107))
+    getGame.mockResolvedValue(inHistory(107))
+    setPhase('Lobby')
+    await settle()
+    expect(nativeWindow.isVisible()).toBe(true)
+    signIn('other')
+    expect(nativeWindow.isVisible()).toBe(false)
+    expect(missedGameId()).toBeNull()
+  })
+
   it('shows the summary once match history has the game and the client is out of game', async () => {
     const { nativeWindow, setPhase, getGame, sendEvent } = await launch()
     setPhase('InProgress', ownGame(71))

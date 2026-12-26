@@ -1,12 +1,14 @@
 import { i18next } from '@main/i18n'
+import {
+  canConfigureSeat,
+  personalPresetKeys,
+  personalPresets
+} from '@shared/shards/auto-champ-config'
+import { writeRunePage } from '@shared/shards/auto-champ-config/rune-page'
 import { formatError } from '@shared/utils/errors'
 import { compareShallow } from 'mobx'
 
-import {
-  type AutoChampionConfigMainContext,
-  type ChampionConfigMeta,
-  GAME_MODE_TYPE_MAP
-} from './context'
+import type { AutoChampionConfigMainContext, ChampionConfigMeta } from './context'
 import type { ChampionRunesConfig, SummonerSpellsConfig } from './state'
 
 export class AutoChampConfigController {
@@ -19,64 +21,69 @@ export class AutoChampConfigController {
 
   private _watchCurrentChampion() {
     const { leagueClient, mobxUtils, settings } = this.context
+    const { champSelect, gameflow, summoner } = leagueClient.data
+    let revision = 0
 
     mobxUtils.reaction(
-      () => [leagueClient.data.champSelect.currentChampion, settings.enabled] as const,
-      ([championId, enabled]) => {
-        if (!enabled || !championId) {
-          return
-        }
-
-        if (!leagueClient.data.gameflow.session || !leagueClient.data.champSelect.session) {
-          return
-        }
-
-        const localPlayerCellId = leagueClient.data.champSelect.session.localPlayerCellId
-        const self = leagueClient.data.champSelect.session.myTeam.find(
-          (player) => player.cellId === localPlayerCellId
+      () => {
+        // The champion, the seat and the account arrive through independent events. Wait for
+        // them to agree, and ignore the client's once-a-second timer updates afterwards.
+        const session = champSelect.session
+        const queue = gameflow.session?.gameData.queue
+        const championId = champSelect.currentChampion
+        const player = summoner.me?.puuid
+        if (
+          !settings.enabled ||
+          !leagueClient.state.isConnected ||
+          gameflow.phase !== 'ChampSelect' ||
+          !session ||
+          !queue?.type ||
+          !championId ||
+          !player ||
+          champSelect.disabledChampionIds.has(championId) ||
+          !canConfigureSeat(session, gameflow.session, player, championId)
         )
-
-        if (!self) {
-          return
-        }
-
-        const gameMode = leagueClient.data.gameflow.session.gameData.queue.gameMode
-        const queueType = leagueClient.data.gameflow.session.gameData.queue.type
-        const selfPosition = self.assignedPosition
-
-        let configKey: string | null
-        // CLASSIC 模式下, 特别区分是否是 RANKED
-        if (gameMode === 'CLASSIC') {
-          // 目前有 RANKED_FLEX_SR, RANKED_SOLO_5x5
-          if (queueType.startsWith('RANKED_')) {
-            const rankedConfigKey = `ranked-${selfPosition}`
-            if (settings.runesV2[championId] && settings.runesV2[championId][rankedConfigKey]) {
-              configKey = rankedConfigKey
-            } else {
-              configKey = 'ranked-default'
-            }
-          } else {
-            configKey = 'normal'
-          }
-        } else {
-          configKey = GAME_MODE_TYPE_MAP[gameMode] || null
-        }
-
-        if (!configKey) {
-          return
-        }
-
-        const runes = settings.runesV2[championId]?.[configKey]
-        const spells = settings.summonerSpells[championId]?.[configKey]
+          return null
+        const seat = session.myTeam.find((p) => p.cellId === session.localPlayerCellId)!
+        return [
+          championId,
+          seat.assignedPosition,
+          queue.gameMode,
+          queue.type,
+          player,
+          session.id || session.gameId,
+          seat.cellId
+        ] as const
+      },
+      (draft) => {
+        const version = ++revision
+        if (!draft) return
+        const [championId, position, gameMode, queueType] = draft
+        const target = { championId, assignedPosition: position, gameMode, queueType }
+        const { runes, spells } = personalPresets(settings, target)
+        const meta = { championId, position }
+        const gameId = champSelect.session?.gameId
+        const current = () =>
+          version === revision &&
+          (!gameId || !champSelect.session?.gameId || champSelect.session.gameId === gameId)
 
         if (runes) {
-          void this._createOrReplaceRunesPage(runes, { championId, position: selfPosition })
+          void this._createOrReplaceRunesPage(
+            runes,
+            meta,
+            () => current() && personalPresets(settings, target).runes === runes
+          )
         }
 
         if (spells) {
-          void this._applySummonerSpells(spells, { championId, position: selfPosition })
+          void this._applySummonerSpells(
+            spells,
+            meta,
+            () => current() && personalPresets(settings, target).spells === spells
+          )
         }
-      }
+      },
+      { equals: compareShallow }
     )
   }
 
@@ -112,20 +119,8 @@ export class AutoChampConfigController {
           const queueType = gSession.gameData.queue.type
           const selfPosition = self.assignedPosition
 
-          const isRankedMode = queueType.startsWith('RANKED_')
-
-          let configKey: string | null
-          if (gameMode === 'CLASSIC') {
-            if (isRankedMode) {
-              configKey = `ranked-${selfPosition}`
-            } else {
-              configKey = 'normal'
-            }
-          } else {
-            configKey = GAME_MODE_TYPE_MAP[gameMode] || null
-          }
-
-          if (!configKey) {
+          const keys = personalPresetKeys({ gameMode, queueType, assignedPosition: selfPosition })
+          if (!keys.length) {
             return
           }
 
@@ -134,22 +129,14 @@ export class AutoChampConfigController {
           const spellsChampionIds: number[] = []
 
           Object.entries(settings.runesV2).forEach(([championId, runesConfig]) => {
-            if (runesConfig[configKey!]) {
+            if (keys.some((key) => runesConfig[key])) {
               runesChampionIds.push(Number(championId))
-            } else {
-              if (isRankedMode && runesConfig['ranked-default']) {
-                runesChampionIds.push(Number(championId))
-              }
             }
           })
 
           Object.entries(settings.summonerSpells).forEach(([championId, spellsConfig]) => {
-            if (spellsConfig[configKey!]) {
+            if (keys.some((key) => spellsConfig[key])) {
               spellsChampionIds.push(Number(championId))
-            } else {
-              if (isRankedMode && spellsConfig['ranked-default']) {
-                spellsChampionIds.push(Number(championId))
-              }
             }
           })
 
@@ -266,57 +253,45 @@ export class AutoChampConfigController {
     }
   }
 
-  private async _createOrReplaceRunesPage(config: ChampionRunesConfig, meta: ChampionConfigMeta) {
+  private async _createOrReplaceRunesPage(
+    config: ChampionRunesConfig,
+    meta: ChampionConfigMeta,
+    current: () => boolean
+  ) {
     const { ipc, leagueClient, logger, namespace } = this.context
     const { message, pageName, errorMessage } = this._getRunesName(config, meta)
-
     try {
-      const inventory = (await leagueClient.api.perks.getPerkInventory()).data
-      if (inventory.canAddCustomPage) {
-        const { data: added } = await leagueClient.api.perks.postPerkPage({
-          name: pageName,
-          isEditable: true,
-          primaryStyleId: config.primaryStyleId.toString()
-        })
-        await leagueClient.api.perks.putPage({
-          id: added.id,
-          isRecommendationOverride: false,
-          isTemporary: false,
-          name: pageName,
-          primaryStyleId: config.primaryStyleId,
-          selectedPerkIds: config.selectedPerkIds,
-          subStyleId: config.subStyleId
-        })
-        await leagueClient.api.perks.putCurrentPage(added.id)
-      } else {
-        const pages = (await leagueClient.api.perks.getPerkPages()).data
-        if (!pages.length) {
-          return
-        }
-
-        const page1 = pages[0]
-        await leagueClient.api.perks.putPage({
-          id: page1.id,
-          isRecommendationOverride: false,
-          isTemporary: false,
-          name: pageName,
-          primaryStyleId: config.primaryStyleId,
-          selectedPerkIds: config.selectedPerkIds,
-          subStyleId: config.subStyleId
-        })
-        await leagueClient.api.perks.putCurrentPage(page1.id)
+      const result = await writeRunePage(leagueClient.api.perks, {
+        name: pageName,
+        label: '[Akari]',
+        positions: ['top', 'jungle', 'middle', 'bottom', 'utility'].map((lane) =>
+          i18next.t(`positions.${lane}`, { ns: 'common' })
+        ),
+        champions: leagueClient.data.gameData.champions,
+        runes: config,
+        current
+      })
+      if (!current() || result.status === 'changed' || result.status === 'edited') return
+      if (result.status === 'unavailable') {
+        logger.warn('No safe rune page available for the personal preset')
+        await this._sendInChat(errorMessage)
+        return
       }
-
       await this._sendInChat(message)
-      logger.info(`Runes page updated`, config, meta)
+      logger.info('Runes page updated', config, meta)
     } catch (error) {
+      if (!current()) return
       ipc.sendEvent(namespace, 'error-runes-update', formatError(error))
-      logger.warn(`Unable to update runes page`, error)
+      logger.warn('Unable to update runes page', error)
       await this._sendInChat(errorMessage)
     }
   }
 
-  private async _applySummonerSpells(config: SummonerSpellsConfig, meta: ChampionConfigMeta) {
+  private async _applySummonerSpells(
+    config: SummonerSpellsConfig,
+    meta: ChampionConfigMeta,
+    current: () => boolean
+  ) {
     const { ipc, leagueClient, logger, namespace } = this.context
     const { message, errorMessage } = this._getSummonerSpellsName(config, meta)
 
@@ -326,8 +301,10 @@ export class AutoChampConfigController {
         spell2Id: config.spell2Id
       })
 
+      if (!current()) return
       await this._sendInChat(message)
     } catch (error) {
+      if (!current()) return
       ipc.sendEvent(namespace, 'error-spells-update', formatError(error))
       logger.warn(`Unable to update summoner spells`, error)
       await this._sendInChat(errorMessage)

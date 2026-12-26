@@ -201,4 +201,11 @@ describe('compareRankLpNotification', () => {
     expect(compareRankLpNotification(notification(), bare)).toEqual([])
     expect(rankLpNotificationConfirms(notification(), bare)).toBe(false)
   })
+
+  it('never uses an unknown placement flag to waive verification of the win and loss counters', () => {
+    const legacy = reading({ provisional: null, wins: 12 })
+    expect(compareRankLpNotification(notification(), legacy)).toContain('counters')
+    expect(rankLpNotificationConfirms(notification(), legacy)).toBe(false)
+    expect(rankLpNotificationConfirms(notification(), reading({ provisional: null }))).toBe(false)
+  })
 })

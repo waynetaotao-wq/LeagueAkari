@@ -25,7 +25,9 @@ const PENDING_TICK_MS = 5_000
  *
  * @param game 弹窗正在显示的本人对局；没有可显示的对局时为 null
  */
-export function usePostGameLp(game: MaybeRefOrGetter<{ gameId: number; queueId: number } | null>) {
+export function usePostGameLp(
+  game: MaybeRefOrGetter<{ gameId: number; queueId: number; win: boolean } | null>
+) {
   const rankLog = useInstance(RankLogRenderer)
   const rankLogStore = useRankLogStore()
   const leagueClient = useLeagueClientStore()
@@ -45,7 +47,7 @@ export function usePostGameLp(game: MaybeRefOrGetter<{ gameId: number; queueId: 
       !rankLogStore.state.available
     )
       return null
-    return { gameId: value.gameId, queueType, puuid, sgpServerId }
+    return { gameId: value.gameId, win: value.win, queueType, puuid, sgpServerId }
   })
 
   const entries = shallowRef<RankLogEntryDto[]>([])
@@ -97,6 +99,7 @@ export function usePostGameLp(game: MaybeRefOrGetter<{ gameId: number; queueId: 
     target.value
       ? buildPostGameLp(entries.value, {
           gameId: target.value.gameId,
+          win: target.value.win,
           queueType: target.value.queueType,
           now: now.value,
           shownSince: shownSince.value
