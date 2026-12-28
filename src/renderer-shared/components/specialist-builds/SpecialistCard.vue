@@ -3,10 +3,10 @@
     class="specialist mx-2 mb-1 shrink-0 rounded-md px-2 py-1.5 text-xs"
     :class="{ live: inGame }"
     :lang="resources.runtime.locale"
-    :aria-label="t('opgg.specialist.title')"
+    :aria-label="t('opgg.specialist.title', { label: specialist.label, champion: own })"
   >
     <div class="card-heading flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
-      <span class="shrink-0 text-[13px] font-bold tracking-wide">Zed99</span>
+      <span class="shrink-0 text-[13px] font-bold tracking-wide">{{ specialist.label }}</span>
       <span v-if="!inGame" class="muted shrink-0">{{ t('opgg.specialist.queue') }}</span>
       <span v-else-if="target" class="versus muted">{{ t('opgg.specialist.live.versus') }}</span>
       <NDropdown
@@ -81,7 +81,11 @@
             size="tiny"
             quaternary
             circle
-            :aria-label="t(collapsed ? 'opgg.specialist.expand' : 'opgg.specialist.collapse')"
+            :aria-label="
+              t(collapsed ? 'opgg.specialist.expand' : 'opgg.specialist.collapse', {
+                label: specialist.label
+              })
+            "
             :aria-expanded="!collapsed"
             @click="collapsed = !collapsed"
           >
@@ -240,6 +244,8 @@
       :opponent="opponent"
       :reason="target.reason"
       :reason-label="reasonLabel"
+      :specialist="specialist"
+      :own="own"
       :lane="knownLane"
       :catalogue="catalogue"
       :status="status"
@@ -259,8 +265,10 @@ import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
 import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resource'
 import {
   SPECIALIST_FALLBACK_LANE,
+  type Specialist,
   type SpecialistHistory,
-  type SpecialistLane
+  type SpecialistLane,
+  historyPending
 } from '@shared/shards/specialist-builds'
 import { ChevronDown, ChevronUp } from '@vicons/ionicons5'
 import { useTranslation } from 'i18next-vue'
@@ -281,6 +289,8 @@ import {
 } from './build-view'
 
 const props = defineProps<{
+  /** The fixed public account the games belong to: its label is the title of the card. */
+  specialist: Specialist
   history: SpecialistHistory | null
   failed: boolean
   target: SpecialistOpponent | null
@@ -308,6 +318,8 @@ const name = (kind: IconKind | 'champion', id: number) =>
     t('opgg.specialist.shards.' + key, { defaultValue: `#${key}` })
   )
 const opponent = computed(() => (props.target ? name('champion', props.target.id) : ''))
+// The player's own champion, as the texts name it.
+const own = computed(() => name('champion', props.specialist.championId))
 const rows = computed(() => props.matchup.rows)
 const featured = computed(() => props.matchup.featured)
 const laneName = (lane: SpecialistLane) => t('opgg.specialist.lanes.' + lane)
@@ -326,6 +338,7 @@ const laneNote = computed(() => {
   const game = featured.value
   if (!game || !knownLane.value || game.lane === knownLane.value) return ''
   return t('opgg.specialist.otherLane', {
+    label: props.specialist.label,
     lane: laneName(game.lane),
     mine: laneName(knownLane.value)
   })
@@ -342,7 +355,9 @@ const options = computed(() => [
     label: name('champion', id) + (id === props.manual ? ' ✓' : '')
   }))
 ])
-const loading = computed(() => !props.failed && (!props.history || props.history.refreshing))
+// Also while older pages of an on-demand history are on their way: until then the card says
+// that it is reading, not that there is no game against the opponent.
+const loading = computed(() => !props.failed && historyPending(props.history))
 const healthy = computed(
   () => !!props.history?.opgg && props.history.deeplol && !props.history.partial && !props.failed
 )
@@ -382,6 +397,7 @@ const emptyMessage = computed(() => {
   if (props.failed || (!props.history?.opgg && !props.history?.deeplol))
     return t('opgg.specialist.unavailable')
   return t('opgg.specialist.noMatch', {
+    own: own.value,
     champion: opponent.value,
     count: props.history.games.length
   })

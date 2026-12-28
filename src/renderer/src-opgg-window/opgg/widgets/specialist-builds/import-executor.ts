@@ -3,7 +3,11 @@ import {
   editableRunePage as editable,
   runeContentKey as pageKey
 } from '@shared/shards/auto-champ-config/rune-page'
-import type { SpecialistGame } from '@shared/shards/specialist-builds'
+import {
+  type SpecialistGame,
+  isSpecialistRunePage as ours,
+  SPECIALIST_RUNE_PAGE as pageName
+} from '@shared/shards/specialist-builds'
 import type { ChampSelectSession, MySelection } from '@shared/types/league-client/champ-select'
 import type { Style, SummonerSpell } from '@shared/types/league-client/game-data'
 import type { GameflowSession } from '@shared/types/league-client/gameflow'
@@ -18,7 +22,6 @@ import {
   allowedPatch,
   canWriteDraft,
   clientPatch,
-  pageName,
   runePage,
   runesFromGame,
   spellPair,
@@ -70,8 +73,10 @@ function currentKey(page: PerkPage) {
   return JSON.stringify([page.id, page.name, pageKey(page)])
 }
 
+// The one page every specialist's import shares: under its current name (`pageName`), or still
+// under an earlier one. It takes the current name whenever its runes are written.
 function dedicated(page: PerkPage) {
-  return page.name === pageName && editable(page)
+  return ours(page.name) && editable(page)
 }
 
 function pageChoice(page: PerkPage): PageChoice {
@@ -153,7 +158,7 @@ export async function importLoadout(
     const read = async () => {
       const { data } = await http.get<MySelection>(selectionPath, options)
       return data.cellId === target.cell &&
-        data.championId === 238 &&
+        data.championId === target.championId &&
         (!data.puuid || data.puuid === target.player) &&
         Number.isInteger(data.spell1Id) &&
         Number.isInteger(data.spell2Id)
@@ -203,7 +208,7 @@ export async function importLoadout(
     const selected = pages.filter((p) => p.current)
     if (selected.length > 1) return { outcome: 'pageConflict' }
     const active = selected[0]
-    const named = pages.filter((p) => p.name === pageName)
+    const named = pages.filter((p) => ours(p.name))
     let page = named[0]
     const replacement = request.replacement
     if (replacement) {
@@ -267,7 +272,7 @@ export async function importLoadout(
       if (
         same.length !== 1 ||
         !editable(same[0]) ||
-        fresh.some((p) => p.name === pageName && p.id !== page.id) ||
+        fresh.some((p) => ours(p.name) && p.id !== page.id) ||
         pageChoice(same[0]).fingerprint !== (replacement ?? pageChoice(page)).fingerprint
       )
         return { outcome: 'pageConflict' }
@@ -293,7 +298,7 @@ export async function importLoadout(
       const saved = updated.find((p) => p.id === page.id)
       if (!saved || !dedicated(saved) || !matches(saved)) return { outcome: 'unconfirmed' }
       if (
-        updated.filter((p) => p.name === pageName).length !== 1 ||
+        updated.filter((p) => ours(p.name)).length !== 1 ||
         updated.filter((p) => p.current).length > 1
       )
         return { outcome: 'pageConflict' }
@@ -302,7 +307,8 @@ export async function importLoadout(
         if (now?.id !== active?.id || (now && active && currentKey(now) !== currentKey(active)))
           return { outcome: 'edited' }
         writing()
-        request.onSubmit?.('runes', JSON.stringify([page.id, pageName, desired]))
+        // Only activated, not written: the page keeps the name it has.
+        request.onSubmit?.('runes', JSON.stringify([page.id, saved.name, desired]))
         await http.put('/lol-perks/v1/currentpage', page.id, writeOptions)
       }
     }

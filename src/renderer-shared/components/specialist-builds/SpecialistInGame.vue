@@ -1,7 +1,8 @@
 <template>
   <SpecialistCard
-    v-if="visible && current && !history?.unavailable"
+    v-if="visible && current && specialist && !history?.unavailable"
     :key="current.gameId"
+    :specialist="specialist"
     :history="history"
     :failed="failed"
     :enemy-ids="current.enemies"
@@ -24,6 +25,7 @@ import { useLeagueClientStore } from '@renderer-shared/shards/league-client/stor
 import { SpecialistBuildsRenderer } from '@renderer-shared/shards/specialist-builds'
 import { useSpecialistMatchStore } from '@renderer-shared/shards/specialist-builds/store'
 import { useOpggWindowStore } from '@renderer-shared/shards/window-manager/store'
+import { specialistFor } from '@shared/shards/specialist-builds'
 import { useTranslation } from 'i18next-vue'
 import { useMessage } from 'naive-ui'
 import { computed, onActivated, onDeactivated, ref } from 'vue'
@@ -49,10 +51,13 @@ onDeactivated(() => {
 })
 
 const current = computed(() => store.current)
+// The fixed public account of the champion the player is in game with.
+const specialist = computed(() => specialistFor(current.value?.championId) ?? null)
 const visible = computed(() => {
   const match = current.value
   if (
     !match ||
+    !specialist.value ||
     !active.value ||
     !props.shown ||
     !client.isConnected ||
@@ -69,7 +74,11 @@ const visible = computed(() => {
       client.gameflow.phase === 'Reconnect')
   )
 })
-const { history, failed } = useSpecialistHistory(visible)
+// Read only while this card is shown, for the champion of this game.
+const { history, failed } = useSpecialistHistory(
+  visible,
+  computed(() => current.value?.championId ?? 0)
+)
 const target = computed(() =>
   current.value?.opponent ? { id: current.value.opponent, reason: current.value.reason } : null
 )

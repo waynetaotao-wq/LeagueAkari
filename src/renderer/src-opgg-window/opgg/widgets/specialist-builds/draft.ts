@@ -1,7 +1,9 @@
 import {
   SPECIALIST_FALLBACK_LANE,
   type SpecialistLane,
-  specialistLane
+  specialistFor,
+  specialistLane,
+  specialistLogTag
 } from '@shared/shards/specialist-builds'
 import type { RolePriors } from '@shared/types/counter-intel'
 import type { ChampSelectSession } from '@shared/types/league-client/champ-select'
@@ -73,12 +75,13 @@ type DraftSession = Pick<
 }
 
 /**
- * Zed on Summoner's Rift, in any lane. The opponent is the enemy of the player's own lane:
- * the lane the matchup panel uses (it follows a manual lane switch there), else the lane the
- * client assigned. When neither names one, the guess falls back to SPECIALIST_FALLBACK_LANE
- * and `assumedLane` marks every opponent found that way as a guess.
+ * A champion that has a specialist (registry), on Summoner's Rift, in any lane: shown, hovered
+ * or held by the player. Null for every other champion. The opponent is the enemy of the
+ * player's own lane: the lane the matchup panel uses (it follows a manual lane switch there),
+ * else the lane the client assigned. When neither names one, the guess falls back to
+ * SPECIALIST_FALLBACK_LANE and `assumedLane` marks every opponent found that way as a guess.
  */
-export function zedDraft(
+export function specialistDraft(
   phase: string | null,
   session: DraftSession | null,
   queue: Pick<Queue, 'gameMode' | 'mapId'> | undefined,
@@ -112,16 +115,21 @@ export function zedDraft(
     me.championId ||
     mine.find((a) => a.isInProgress && !a.completed)?.championId ||
     (mine.some((a) => a.completed) ? 0 : me.championPickIntent)
-  if (champion !== 238) return null
+  const specialist = specialistFor(champion)
+  if (!specialist) return null
+  const championId = specialist.championId
   const enemies = new Set(session.theirTeam.map((p) => p.cellId))
   const theirPicks = picks.filter((a) => enemies.has(a.actorCellId))
   const locked = new Set(theirPicks.filter((a) => a.completed).map((a) => a.actorCellId))
   const seats = session.theirTeam.map((p) =>
     theirPicks.length && !locked.has(p.cellId) ? { ...p, championId: 0 } : p
   )
+  // An enemy on my own champion (blind pick) is no matchup the specialist has a record of.
   const ids = [
     ...new Set(
-      seats.map((p) => p.championId).filter((id) => Number.isInteger(id) && id > 0 && id !== 238)
+      seats
+        .map((p) => p.championId)
+        .filter((id) => Number.isInteger(id) && id > 0 && id !== championId)
     )
   ]
   const assigned = resolveAssignedLaneOpponent(seats, lane)
@@ -144,6 +152,9 @@ export function zedDraft(
   return {
     key,
     identity,
+    /** The player's champion, and the fixed public account its games come from. */
+    championId,
+    specialist,
     ids,
     eligible,
     lane,
@@ -157,18 +168,29 @@ export function zedDraft(
   }
 }
 
-export type ZedDraft = NonNullable<ReturnType<typeof zedDraft>>
+export type SpecialistDraft = NonNullable<ReturnType<typeof specialistDraft>>
 export type Opponent = { id: number; reason: 'manual' | 'assigned' | 'predicted' | 'preview' }
 
 /**
  * What the user set by hand in the matchup panel between two readings of one champion select:
  * the opponent, the lane, or neither. A new automatic guess, the panel merely starting to show
- * the client's own seat, and a seat the client names later are none of that.
+ * the client's own seat, and a seat the client names later are none of that. Neither is a
+ * reading taken for another champion: what was settled then was settled for that champion.
  */
-export function chosenByHand(previous: ZedDraft | null | undefined, next: ZedDraft | null) {
+export function chosenByHand(
+  previous: SpecialistDraft | null | undefined,
+  next: SpecialistDraft | null
+) {
   const chosen = { opponent: false, lane: false }
-  if (!previous || !next || !areSameMatchupSession(previous.identity, next.identity)) return chosen
-  const named = (draft: ZedDraft) => (draft.known?.source === 'manual' ? draft.known.championId : 0)
+  if (
+    !previous ||
+    !next ||
+    previous.championId !== next.championId ||
+    !areSameMatchupSession(previous.identity, next.identity)
+  )
+    return chosen
+  const named = (draft: SpecialistDraft) =>
+    draft.known?.source === 'manual' ? draft.known.championId : 0
   chosen.opponent = named(next) > 0 && named(next) !== named(previous)
   // The panel shows the client's seat until the user picks a lane there. So its lane is the
   // user's own choice wherever the seat does not explain it, and when it returns to the seat.
@@ -182,7 +204,7 @@ export function chosenByHand(previous: ZedDraft | null | undefined, next: ZedDra
   return chosen
 }
 
-export function resolvePrediction(draft: ZedDraft, priors: RolePriors | null) {
+export function resolvePrediction(draft: SpecialistDraft, priors: RolePriors | null) {
   const rates = draft.shared ? draft.shared.priors : priors
   if (!rates || !draft.eligible.length) return null
   const inputs = draft.eligible
@@ -197,7 +219,7 @@ export function resolvePrediction(draft: ZedDraft, priors: RolePriors | null) {
 }
 
 export function selectOpponent(
-  draft: ZedDraft,
+  draft: SpecialistDraft,
   manual: number,
   priors: RolePriors | null
 ): Opponent | null {
@@ -211,9 +233,21 @@ export function selectOpponent(
   return target ? { id: target.championId, reason: 'predicted' } : null
 }
 
-/** One line for the log. Game and champion numbers only. */
+/**
+ * How a log line names the champion select it is about: the game, the player's champion and the
+ * label of that champion's fixed public account (quoted, it may hold spaces). Numbers and that
+ * label only.
+ */
+export function describeDraft(draft: SpecialistDraft) {
+  return (
+    `game=${draft.identity.gameId ?? 'unknown'} ${specialistLogTag(draft.specialist)} ` +
+    `lane=${draft.lane}${draft.assumedLane ? '(assumed)' : ''}`
+  )
+}
+
+/** One line for the log. */
 export function describeCard(
-  draft: ZedDraft | null,
+  draft: SpecialistDraft | null,
   target: Opponent | null,
   records: { lane: SpecialistLane }[]
 ) {
@@ -221,7 +255,7 @@ export function describeCard(
   const reason = target?.reason ?? (draft.pendingLane ? 'pending' : 'none')
   const sameLane = records.filter((game) => game.lane === draft.lane).length
   return (
-    `Card: game=${draft.identity.gameId ?? 'unknown'} lane=${draft.lane}${draft.assumedLane ? '(assumed)' : ''} ` +
+    `Card: ${describeDraft(draft)} ` +
     `opponent=${target?.id ?? 'none'} reason=${reason} records=${records.length} sameLane=${sameLane}`
   )
 }

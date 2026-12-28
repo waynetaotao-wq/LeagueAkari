@@ -1,7 +1,8 @@
 <template>
   <SpecialistCard
-    v-if="visible && !history?.unavailable"
-    :key="key"
+    v-if="visible && specialist && !history?.unavailable"
+    :key="key + ':' + specialist.championId"
+    :specialist="specialist"
     :history="history"
     :failed="failed"
     :enemy-ids="ids"
@@ -24,7 +25,7 @@
           <div class="max-w-72">{{ t('opgg.specialist.auto.description') }}</div>
         </NTooltip>
         <ImportControls />
-        <InGameAccess />
+        <InGameAccess :label="specialist.label" />
         <span
           v-if="featured && !featured.spells.includes(SUMMONER_SPELL_FLASH_ID)"
           class="caution font-semibold"
@@ -57,7 +58,8 @@
           t('opgg.specialist.auto.replaceMessage', {
             name: choice.name,
             id: choice.id,
-            champion: opponent
+            champion: opponent,
+            page: SPECIALIST_RUNE_PAGE
           })
         "
         :positive-text="t('opgg.specialist.auto.confirm')"
@@ -73,6 +75,7 @@
 <script setup lang="ts">
 import { SpecialistCard } from '@renderer-shared/components/specialist-builds'
 import { SUMMONER_SPELL_FLASH_ID } from '@shared/constants/summoner-spells'
+import { SPECIALIST_RUNE_PAGE } from '@shared/shards/specialist-builds'
 import { useTranslation } from 'i18next-vue'
 import { NButton, NDropdown, NModal, NTooltip } from 'naive-ui'
 import { computed, shallowRef, watch } from 'vue'
@@ -91,6 +94,7 @@ const {
   ids,
   target,
   manual,
+  specialist,
   lane,
   assumedLane,
   pendingLane,

@@ -1,8 +1,8 @@
-import type { SpecialistGame, SpecialistLane } from '@shared/shards/specialist-builds'
+import type { Specialist, SpecialistGame, SpecialistLane } from '@shared/shards/specialist-builds'
 import { z } from 'zod'
 
 import {
-  gameSchema,
+  gameSchemaFor,
   id,
   isSpecialist,
   purchasesSchema,
@@ -12,6 +12,7 @@ import {
 } from './records'
 import { SourceError, type SpecialistFetch, request } from './transport'
 
+// Every specialist is a KR account (registry): the platform is fixed in the requests and schemas.
 const host = 'https://b2c-api-cdn.deeplol.gg'
 // This provider's names for the five positions.
 const positions = new Map<string, SpecialistLane>([
@@ -22,13 +23,15 @@ const positions = new Map<string, SpecialistLane>([
   ['Supporter', 'utility']
 ])
 const gameId = z.string().regex(/^KR_\d{6,16}$/)
-const profile = z.object({
-  summoner_basic_info_dict: z.object({
-    puu_id: z.string().min(1).max(160),
-    riot_id_name: z.literal('Zed'),
-    riot_id_tag_line: z.literal('99KR1')
+// The profile has to repeat the Riot ID exactly as the registry spells it.
+const profile = (specialist: Specialist) =>
+  z.object({
+    summoner_basic_info_dict: z.object({
+      puu_id: z.string().min(1).max(160),
+      riot_id_name: z.literal(specialist.gameName),
+      riot_id_tag_line: z.literal(specialist.tagLine)
+    })
   })
-})
 const reference = z.object({ match_id: gameId, match_creation_time: z.int().positive() })
 type GameReference = z.infer<typeof reference>
 const index = z.object({ match_id_list: z.array(reference).max(20) })
@@ -94,7 +97,8 @@ const skills = z
 export function readDeepGame(
   raw: unknown,
   ref: GameReference,
-  puuid: string
+  puuid: string,
+  specialist: Specialist
 ): SpecialistGame | null {
   const { match_basic_dict: b, participants_list: roster } = match.parse(raw)
   const startedAt = Math.floor(b.creation_timestamp)
@@ -109,12 +113,12 @@ export function readDeepGame(
     return null
   const seats = roster.map((p) => participant.parse(p))
   const ownIndex = seats.findIndex((p) => p.puu_id === puuid)
-  if (ownIndex < 0 || !isSpecialist('deeplol', puuid)) throw new SourceError()
+  if (ownIndex < 0 || !isSpecialist(specialist, 'deeplol', puuid)) throw new SourceError()
   const own = seats[ownIndex]
   // His lane in that game. Both position fields have to agree on who held it.
   const held = own.position
   const lane = positions.get(held)
-  if (own.champion_id !== 238 || !lane) return null
+  if (own.champion_id !== specialist.championId || !lane) return null
   // Older pages omit stats_position for every participant. In that format require
   // a complete, unambiguous 1:1 lane assignment for both teams.
   if (seats.every((p) => p.stats_position == null)) {
@@ -139,7 +143,12 @@ export function readDeepGame(
   const enemy = laners.find((p) => p.side !== own.side)
   if (laners.length !== 2 || !enemy || enemy.position !== held) return null
   const p = player.parse(roster[ownIndex])
-  if (p.is_runaway || p.riot_id_name !== 'Zed' || p.riot_id_tag_line !== '99KR1') return null
+  if (
+    p.is_runaway ||
+    p.riot_id_name !== specialist.gameName ||
+    p.riot_id_tag_line !== specialist.tagLine
+  )
+    return null
   const r = p.rune_detail_dict
   // This provider serializes stat slots from defense to offense. LoL's UI uses the opposite order.
   const runes = runesSchema.safeParse({
@@ -150,7 +159,7 @@ export function readDeepGame(
   const timeline = purchases.safeParse(p.item_seq_list)
   const levels = skills.safeParse(p.skill_seq_list)
   const items = Array.from({ length: 6 }, (_, i) => p.final_item_dict[`item_${i}`])
-  const result = gameSchema.safeParse({
+  const result = gameSchemaFor(specialist.championId).safeParse({
     startedAt,
     duration: b.game_duration,
     patch: b.game_version,
@@ -187,18 +196,22 @@ export interface DeepPage {
 
 export class DeeplolLoader {
   private _puuid: string
+  /** How many whole pages (about 2.6 MB each) this loader has asked for. */
+  pages = 0
   constructor(
     private readonly _fetch: SpecialistFetch,
-    private readonly _signal: AbortSignal
+    private readonly _signal: AbortSignal,
+    private readonly _specialist: Specialist
   ) {}
 
   async page(offset: number, checked: number[] = []): Promise<DeepPage> {
     if (!this._puuid) {
+      const { gameName, tagLine } = this._specialist
       const data = await this._get(
-        '/summoner/summoner?riot_id_name=Zed&riot_id_tag_line=99KR1&platform_id=KR'
+        `/summoner/summoner?riot_id_name=${encodeURIComponent(gameName)}&riot_id_tag_line=${encodeURIComponent(tagLine)}&platform_id=KR`
       )
-      const { puu_id } = profile.parse(data).summoner_basic_info_dict
-      if (!isSpecialist('deeplol', puu_id)) throw new SourceError()
+      const { puu_id } = profile(this._specialist).parse(data).summoner_basic_info_dict
+      if (!isSpecialist(this._specialist, 'deeplol', puu_id)) throw new SourceError()
       this._puuid = puu_id
     }
     const path = `/match/matches?puu_id=${encodeURIComponent(this._puuid)}&platform_id=KR&offset=${offset}&count=20&queue_type=ALL&champion_id=0`
@@ -218,6 +231,7 @@ export class DeeplolLoader {
         return this._project(list, records, checked)
       }
     }
+    this.pages++
     const result = index
       .extend({ match_json_list: z.array(z.unknown()).max(20) })
       .parse(await this._get(`${path}&only_list=0&last_updated_at=0`, 8 * 1024 * 1024))
@@ -239,7 +253,7 @@ export class DeeplolLoader {
       const ref = refs.get(basic.data.match_basic_dict.match_id)
       if (!ref || page.checked.includes(ref.match_creation_time)) continue
       try {
-        const game = readDeepGame(raw, ref, this._puuid)
+        const game = readDeepGame(raw, ref, this._puuid, this._specialist)
         if (game) page.games.push(game)
         if (!game || (game.purchases && game.runes && game.skills))
           page.checked.push(ref.match_creation_time)

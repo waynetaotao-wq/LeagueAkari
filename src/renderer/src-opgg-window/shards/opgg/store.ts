@@ -7,6 +7,9 @@ export const useOpggStore = defineStore('shard:opgg-renderer', () => {
     autoApplyRunes: false,
     autoApplyItems: false,
     autoApplySpells: false,
+    // [lolps] The two import switches and the D/F option of the specialist import (绝活实战),
+    // for every champion that has a specialist. The keys keep the names they were saved under
+    // while Zed99 was the only one, so a choice made then carries over.
     autoZed99Runes: false,
     autoZed99Spells: false,
     zed99UseFlashPreference: false

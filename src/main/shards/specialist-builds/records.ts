@@ -1,17 +1,17 @@
-import type { SpecialistGame } from '@shared/shards/specialist-builds'
+import type { Specialist, SpecialistGame } from '@shared/shards/specialist-builds'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 
 export const HISTORY_DAYS = 90
 export const MAX_GAMES = 300
 
-// Public, provider-specific identity pins. A renamed or recycled Riot ID must fail closed.
-const identity = {
-  opgg: '41e50796f0c0f8dda39fcfc11f80fee130101ab32f3ebde2c5727fc34da8c697',
-  deeplol: '9f2a4a5ae7c1e3f1b63bd42a5f9488123f4bcb906abbe92f3bb8c20e6ab90381'
-}
-export function isSpecialist(source: keyof typeof identity, puuid: string) {
-  return createHash('sha256').update(puuid).digest('hex') === identity[source]
+// Public, provider-specific identity pins (registry). A renamed or recycled Riot ID must fail closed.
+export function isSpecialist(
+  specialist: Specialist,
+  source: keyof Specialist['identity'],
+  puuid: string
+) {
+  return createHash('sha256').update(puuid).digest('hex') === specialist.identity[source]
 }
 
 export const id = z.int().positive().max(999999)
@@ -64,40 +64,52 @@ export const skillsSchema = z
     )
   })
 
-export const gameSchema = z
-  .object({
-    startedAt: z.int().positive(),
-    duration: z.int().min(300).max(10800),
-    patch: z
-      .string()
-      .regex(/^\d{1,2}\.\d{1,2}$/)
-      .nullable(),
-    source: z.enum(['opgg', 'deeplol', 'both']),
-    lane,
-    opponentId: id.refine((champion) => champion !== 238),
-    side,
-    won: z.boolean(),
-    kills: z.int().min(0).max(999),
-    deaths: z.int().min(0).max(999),
-    assists: z.int().min(0).max(999),
-    spells: z.array(id).length(2).refine(distinct),
-    primaryStyle: style,
-    secondaryStyle: style,
-    keystone: id.min(8000).max(9999),
-    runes: runesSchema.nullable(),
-    purchases: purchasesSchema.nullable(),
-    skills: skillsSchema.nullable(),
-    finalItems: z.array(id).max(6)
-  })
-  .refine(
-    (g) =>
-      g.primaryStyle !== g.secondaryStyle &&
-      (!g.runes || g.runes.primary[0] === g.keystone) &&
-      (!g.purchases ||
-        (g.purchases.length > 0 &&
-          g.purchases[g.purchases.length - 1].minute <= Math.ceil(g.duration / 60))) &&
-      (g.source !== 'opgg' || (!g.purchases && !g.runes && !g.skills && !g.patch))
-  )
+function createGameSchema(championId: number) {
+  return z
+    .object({
+      startedAt: z.int().positive(),
+      duration: z.int().min(300).max(10800),
+      patch: z
+        .string()
+        .regex(/^\d{1,2}\.\d{1,2}$/)
+        .nullable(),
+      source: z.enum(['opgg', 'deeplol', 'both']),
+      lane,
+      // The lane opponent is never the specialist's own champion.
+      opponentId: id.refine((champion) => champion !== championId),
+      side,
+      won: z.boolean(),
+      kills: z.int().min(0).max(999),
+      deaths: z.int().min(0).max(999),
+      assists: z.int().min(0).max(999),
+      spells: z.array(id).length(2).refine(distinct),
+      primaryStyle: style,
+      secondaryStyle: style,
+      keystone: id.min(8000).max(9999),
+      runes: runesSchema.nullable(),
+      purchases: purchasesSchema.nullable(),
+      skills: skillsSchema.nullable(),
+      finalItems: z.array(id).max(6)
+    })
+    .refine(
+      (g) =>
+        g.primaryStyle !== g.secondaryStyle &&
+        (!g.runes || g.runes.primary[0] === g.keystone) &&
+        (!g.purchases ||
+          (g.purchases.length > 0 &&
+            g.purchases[g.purchases.length - 1].minute <= Math.ceil(g.duration / 60))) &&
+        (g.source !== 'opgg' || (!g.purchases && !g.runes && !g.skills && !g.patch))
+    )
+}
+
+const gameSchemas = new Map<number, ReturnType<typeof createGameSchema>>()
+
+/** One stored game of the specialist of `championId`. */
+export function gameSchemaFor(championId: number) {
+  let schema = gameSchemas.get(championId)
+  if (!schema) gameSchemas.set(championId, (schema = createGameSchema(championId)))
+  return schema
+}
 
 export type GameSummary = Omit<
   SpecialistGame,

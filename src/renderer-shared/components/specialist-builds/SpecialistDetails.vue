@@ -15,9 +15,9 @@
   >
     <template #header>
       <div class="detail-colors flex min-w-0 items-center gap-2 text-sm">
-        <ChampionIcon :champion-id="238" class="size-6 rounded-full" />
+        <ChampionIcon :champion-id="specialist.championId" class="size-6 rounded-full" />
         <span class="truncate font-semibold">{{
-          t('opgg.specialist.versus', { champion: opponent })
+          t('opgg.specialist.versus', { account, own, champion: opponent })
         }}</span>
         <span class="muted shrink-0 text-xs">{{ reasonLabel }}</span>
       </div>
@@ -257,7 +257,7 @@
           tag="a"
           target="_blank"
           rel="noopener noreferrer"
-          href="https://op.gg/lol/summoners/kr/Zed-99KR1"
+          :href="links.opgg"
           size="tiny"
           >OP.GG ↗</NButton
         >
@@ -266,7 +266,7 @@
           tag="a"
           target="_blank"
           rel="noopener noreferrer"
-          href="https://www.deeplol.gg/summoner/kr/Zed-99KR1"
+          :href="links.deeplol"
           size="tiny"
           >DEEPLOL ↗</NButton
         >
@@ -278,10 +278,13 @@
 <script setup lang="ts">
 import ChampionIcon from '@renderer-shared/components/widgets/ChampionIcon.vue'
 import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resource'
-import type {
-  SpecialistCatalogue,
-  SpecialistGame,
-  SpecialistLane
+import {
+  type Specialist,
+  type SpecialistCatalogue,
+  type SpecialistGame,
+  type SpecialistLane,
+  specialistLinks,
+  specialistRiotId
 } from '@shared/shards/specialist-builds'
 import { useTranslation } from 'i18next-vue'
 import { NButton, NModal, NScrollbar, NSelect, NTab, NTabs } from 'naive-ui'
@@ -298,6 +301,10 @@ import {
 } from './build-view'
 
 const props = defineProps<{
+  /** The fixed public account the games belong to. */
+  specialist: Specialist
+  /** The display name of that account's champion. */
+  own: string
   games: SpecialistGame[]
   featured: SpecialistGame
   opponent: string
@@ -317,6 +324,8 @@ const emit = defineEmits<{ close: []; select: [startedAt: number | null] }>()
 const { t } = useTranslation()
 const resources = useAkariResourceProvider()
 const tab = ref('shop')
+const account = computed(() => specialistRiotId(props.specialist))
+const links = computed(() => specialistLinks(props.specialist))
 const selected = ref(props.draftReference ?? props.featured.startedAt)
 function choose(startedAt: number) {
   const row = props.games.find((g) => Math.abs(g.startedAt - startedAt) <= 2)
@@ -338,6 +347,7 @@ const laneName = (lane: SpecialistLane) => t('opgg.specialist.lanes.' + lane)
 const otherLane = computed(() =>
   props.lane && game.value.lane !== props.lane
     ? t('opgg.specialist.otherLane', {
+        label: props.specialist.label,
         lane: laneName(game.value.lane),
         mine: laneName(props.lane)
       })

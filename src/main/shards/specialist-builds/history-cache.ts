@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 
 import { catalogueSchema } from './catalogue-loader'
-import { MAX_GAMES, gameSchema, recentGames } from './records'
+import { MAX_GAMES, gameSchemaFor, recentGames } from './records'
 
 /**
  * 1: mid games only, no lane field. 2 (2026-12-24): each game names its lane.
@@ -13,28 +13,40 @@ import { MAX_GAMES, gameSchema, recentGames } from './records'
  */
 export const HISTORY_CACHE_VERSION = 2
 
-const schema = z.object({
-  version: z.literal([1, HISTORY_CACHE_VERSION]),
-  catalogue: catalogueSchema.nullable().catch(null),
-  games: z.array(gameSchema).max(MAX_GAMES),
-  checked: z.array(z.int().positive()).max(20),
-  conflicts: z.array(z.int().positive()).max(MAX_GAMES).optional(),
-  checkedAt: z.int().positive(),
-  nextPage: z.int().min(1).max(10)
-})
-export type HistoryCache = Omit<z.infer<typeof schema>, 'games' | 'version'> & {
+const createSchema = (championId: number) =>
+  z.object({
+    version: z.literal([1, HISTORY_CACHE_VERSION]),
+    catalogue: catalogueSchema.nullable().catch(null),
+    games: z.array(gameSchemaFor(championId)).max(MAX_GAMES),
+    checked: z.array(z.int().positive()).max(20),
+    conflicts: z.array(z.int().positive()).max(MAX_GAMES).optional(),
+    checkedAt: z.int().positive(),
+    nextPage: z.int().min(1).max(10)
+  })
+export type HistoryCache = Omit<z.infer<ReturnType<typeof createSchema>>, 'games' | 'version'> & {
   version: typeof HISTORY_CACHE_VERSION
   games: SpecialistGame[]
 }
 
-/** All data is replaceable. Never block application startup on disk I/O or a broken cache. */
+/**
+ * One specialist's games, in a file of its own. All data is replaceable. Never block
+ * application startup on disk I/O or a broken cache.
+ */
 export class HistoryCacheLoader {
-  constructor(private readonly _file: string) {}
+  private readonly _schema: ReturnType<typeof createSchema>
+
+  /** `championId`: the specialist's champion, which no stored game may name as the opponent. */
+  constructor(
+    private readonly _file: string,
+    championId: number
+  ) {
+    this._schema = createSchema(championId)
+  }
 
   async load(now: number): Promise<HistoryCache | null> {
     try {
       if ((await stat(this._file)).size > 5 * 1024 * 1024) return null
-      const parsed = schema.parse(JSON.parse(await readFile(this._file, 'utf8')))
+      const parsed = this._schema.parse(JSON.parse(await readFile(this._file, 'utf8')))
       if (parsed.checkedAt > now + 60000) return null
       // A version 1 file skipped every game outside mid. Its games stay (as mid games),
       // but the source has to be read again from the first page to find the others.
@@ -56,7 +68,7 @@ export class HistoryCacheLoader {
     await mkdir(dirname(this._file), { recursive: true })
     const tmp = this._file + '.tmp'
     try {
-      await writeFile(tmp, JSON.stringify(schema.parse(data)), 'utf8')
+      await writeFile(tmp, JSON.stringify(this._schema.parse(data)), 'utf8')
       await rename(tmp, this._file)
     } finally {
       await unlink(tmp).catch(() => {})

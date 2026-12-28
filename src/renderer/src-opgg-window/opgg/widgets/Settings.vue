@@ -54,10 +54,10 @@
           </div>
         </NRadioGroup>
       </SettingsRow>
-      <!-- [lolps] 同一组选项也放在劫的实战卡上。 -->
+      <!-- [lolps] 绝活实战：对每个有绝活账号的英雄都生效，同一组选项也放在实战卡上。 -->
       <SettingsRow
         :label="t('opgg.specialist.auto.title')"
-        :label-description="t('opgg.specialist.auto.description')"
+        :label-description="specialistDescription"
         control-full-line
       >
         <div class="flex flex-wrap gap-x-3 gap-y-1">
@@ -95,8 +95,10 @@ import SettingsRow from '@renderer-shared/components/SettingsRow.vue'
 import SettingsSection from '@renderer-shared/components/SettingsSection.vue'
 import { useInstance } from '@renderer-shared/shards'
 import { useChampionDataStore } from '@renderer-shared/shards/champion-data/store'
+import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { WindowManagerRenderer } from '@renderer-shared/shards/window-manager'
 import { useOpggWindowStore } from '@renderer-shared/shards/window-manager/store'
+import { SPECIALISTS } from '@shared/shards/specialist-builds'
 import { Close } from '@vicons/ionicons5'
 import { useTranslation } from 'i18next-vue'
 import { NCheckbox, NIcon, NRadio, NRadioGroup, NSelect, NSwitch } from 'naive-ui'
@@ -114,6 +116,22 @@ const championDataStore = useChampionDataStore()
 const wm = useInstance(WindowManagerRenderer)
 
 const { flashPosition, preferredSource, changeSource, setFlashPosition } = useOpgg()
+
+// The import's description, followed by the champions that have a specialist, in the names the
+// client uses (once it has told them).
+const lcs = useLeagueClientStore()
+const specialistDescription = computed(() => {
+  const champions = SPECIALISTS.map(
+    (specialist) => lcs.gameData.champions[specialist.championId]?.name
+  ).filter(Boolean)
+  const description = t('opgg.specialist.auto.description')
+  return champions.length
+    ? description +
+        t('opgg.specialist.auto.champions', {
+          champions: champions.join(t('opgg.specialist.auto.separator'))
+        })
+    : description
+})
 
 const sourceOptions = computed(() =>
   (['opgg', 'qq101', 'lolps'] as const).map((source) => ({

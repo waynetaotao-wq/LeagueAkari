@@ -15,8 +15,8 @@ export function createLatestWinsAsyncQueue(): LatestWinsAsyncQueue {
   let generation = 0
   let tail: Promise<void> = Promise.resolve()
 
-  // Zed99 and the statistics panel own independent requests but share the same LCU.
-  // An unrelated stats refresh may invalidate pending stats work, never a Zed99 import.
+  // The specialist import and the statistics panel own independent requests but share the same
+  // LCU. An unrelated stats refresh may invalidate pending stats work, never a specialist import.
   const runExclusive = <T>(task: () => Promise<T>) => {
     const result = tail.then(task)
 

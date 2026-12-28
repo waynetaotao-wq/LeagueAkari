@@ -1,10 +1,21 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite'
 
 import SpecialistCard from './SpecialistCard.vue'
-import { AHRI, DARIUS, GAREN, LEE_SIN, type StoryScene, storyCard } from './story-fixtures'
+import {
+  AHRI,
+  DARIUS,
+  GAREN,
+  LEE_SIN,
+  STRONGER,
+  SYNDRA,
+  type StoryScene,
+  storyCard
+} from './story-fixtures'
 
+// The card of the specialist games ("绝活实战"): one fixed public account per champion. The
+// first stories are Zed99's; the last ones show the same card for another champion's specialist.
 const meta = {
-  title: 'OP.GG/Zed99 Card',
+  title: 'OP.GG/Specialist Card',
   parameters: { akariStoryPanelMaxWidth: 520 }
 } satisfies Meta
 export default meta
@@ -60,5 +71,32 @@ export const InGameTopLaneWithMidGame = story(
 /** During the game with no lane known: the opponent stays unconfirmed. */
 export const InGameUnknownLane = story(
   { lane: null, target: { id: AHRI, reason: 'pending' }, inGame: true },
+  640
+)
+
+/** Another champion's specialist: Orianna mid against Ahri. Its own label, account and games. */
+export const AnotherSpecialistMidLane = story({
+  specialist: STRONGER,
+  lane: 'middle',
+  target: { id: AHRI, reason: 'assigned' }
+})
+
+/** That specialist played the top-lane opponent in mid only: the remark names this account. */
+export const AnotherSpecialistTopLaneWithMidGame = story({
+  specialist: STRONGER,
+  lane: 'top',
+  target: { id: SYNDRA, reason: 'predicted' }
+})
+
+/** That specialist has not met the opponent: its own champion is named, nobody else's games. */
+export const AnotherSpecialistWithoutRecord = story({
+  specialist: STRONGER,
+  lane: 'middle',
+  target: { id: LEE_SIN, reason: 'manual' }
+})
+
+/** During the game as that champion: its specialist's shop path. */
+export const AnotherSpecialistInGame = story(
+  { specialist: STRONGER, lane: 'middle', target: { id: AHRI, reason: 'assigned' }, inGame: true },
   640
 )

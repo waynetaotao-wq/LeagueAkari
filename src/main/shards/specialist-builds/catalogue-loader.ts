@@ -1,4 +1,8 @@
-import type { SpecialistCatalogue, SpecialistGame } from '@shared/shards/specialist-builds'
+import {
+  SPECIALISTS,
+  type SpecialistCatalogue,
+  type SpecialistGame
+} from '@shared/shards/specialist-builds'
 import { z } from 'zod'
 
 import { id } from './records'
@@ -109,9 +113,45 @@ export async function loadCatalogue(
     const row = spell.safeParse(raw)
     if (row.success) result.spells[Number(row.data.key)] = row.data.name
   }
-  if (!result.champions[238] || !result.items[1036] || !result.spells[4])
+  if (
+    !SPECIALISTS.every((specialist) => result.champions[specialist.championId]) ||
+    !result.items[1036] ||
+    !result.spells[4]
+  )
     throw new Error('Incomplete Data Dragon catalogue')
   return catalogueSchema.parse(result)
+}
+
+/**
+ * One catalogue serves every specialist: it does not depend on the account. Each history hands
+ * in the one it has and gets the newest any of them has read, so the labels are downloaded once
+ * and not once per champion. Concurrent readers share a request.
+ */
+export class CatalogueLoader {
+  private _latest: SpecialistCatalogue | null = null
+  private _running: Promise<SpecialistCatalogue> | null = null
+
+  /** The newer of `own` and what another history has read. */
+  latest(own: SpecialistCatalogue | null) {
+    return this._latest && (!own || this._latest.updatedAt > own.updatedAt) ? this._latest : own
+  }
+
+  load(
+    fetch: SpecialistFetch,
+    signal: AbortSignal,
+    own: SpecialistCatalogue | null
+  ): Promise<SpecialistCatalogue> {
+    const begin = () =>
+      (this._running ??= loadCatalogue(fetch, signal, this.latest(own))
+        .then((catalogue) => (this._latest = catalogue))
+        .finally(() => {
+          this._running = null
+        }))
+    // A request that another history began can end with that history's own reading (an on-demand
+    // reading stops when its champion is no longer shown). That must not cost this one its labels.
+    const joined = this._running
+    return joined ? joined.catch(begin) : begin()
+  }
 }
 
 export function verifyRuneRows(game: SpecialistGame, catalogue: SpecialistCatalogue | null) {

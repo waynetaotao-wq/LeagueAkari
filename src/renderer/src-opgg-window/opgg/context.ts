@@ -27,6 +27,7 @@ import {
   canConfigureSeat,
   personalPresets
 } from '@shared/shards/auto-champ-config'
+import { specialistFor } from '@shared/shards/specialist-builds'
 import {
   ModeType,
   OpggAramMayhemChampionAugmentsResponse,
@@ -175,23 +176,31 @@ export type OpggContext = {
   /** 窗口是否正展示给用户（未隐藏、未最小化）；定时刷新只在展示时进行。 */
   windowShown: Readonly<Ref<boolean>>
   /**
-   * [lolps] Zed99 卡片报告它在当前选人里已交回的项目（null 表示卡片不在了）。交回的项目
-   * 立即按通用自动配置处理；没有报告时勾选的项目仍为 Zed99 保留。
+   * [lolps] 绝活实战卡片报告它在当前选人里、为当前英雄已交回的项目（null 表示卡片不在了）。
+   * 交回的项目立即按通用自动配置处理；没有报告时勾选的项目仍为绝活实战保留。
    */
-  handBackZed99: (state: Zed99HandBack | null, held?: HeldSlots) => void
+  handBackSpecialist: (state: SpecialistHandBack | null, held?: HeldSlots) => void
 
   cancel: () => void
 }
 
-/** Zed99 自己不会再写入、交还给通用自动配置的项目，按选人会话记。 */
-export type Zed99HandBack = {
+/** 绝活实战自己不会再写入、交还给通用自动配置的项目，按选人会话和本人英雄记。 */
+export type SpecialistHandBack = {
   sessionId: string
   gameId: number
+  /** 这份报告是为哪个英雄做的判断。换了英雄，上一个英雄的报告就不算数。 */
+  championId: number
   runes: boolean
   spells: boolean
 }
 
 type HeldSlots = Partial<Record<'runes' | 'spells', true>>
+
+/**
+ * [lolps] 绝活实战的两个导入开关（符文、召唤师技能），对每个有绝活账号的英雄都生效。
+ * 设置键沿用只有 Zed99 时的名字，用户已保存的选择原样继续生效。
+ */
+type SpecialistSwitch = 'autoZed99Runes' | 'autoZed99Spells'
 
 type AutoChampConfigCheckResult = {
   hasRunesConfig: boolean
@@ -919,45 +928,45 @@ export function provideOpgg() {
     }
   }
 
-  // [lolps] A slot is Zed99's only while Zed99 can still deliver it. The Zed99 card reports the
-  // slots it has handed back for the champion select it is watching: no game against the lane
-  // opponent, a game it may not use, no firm opponent once the enemy picks are in. Those follow
-  // the general rules below exactly like any other champion. A slot Zed99 has written is never
-  // reported, so it is never overwritten here.
-  const zed99HandBack = shallowRef<(Zed99HandBack & { held: HeldSlots }) | null>(null)
-  const handedBackByZed99 = (kind: 'autoZed99Runes' | 'autoZed99Spells') => {
-    const state = zed99HandBack.value
+  // [lolps] A slot belongs to the specialist's import ("绝活实战") only while that import can
+  // still deliver it, and only for a champion that has a specialist (registry): any other
+  // champion is never reserved, whatever the two switches say. The card reports the slots it has
+  // handed back, for the champion select it is watching and the champion it decided for: no game
+  // against the lane opponent, a game it may not use, no firm opponent once the enemy picks are
+  // in. Those follow the general rules below exactly like any other champion. A slot the import
+  // has written is never reported, so it is never overwritten here.
+  const specialistHandBack = shallowRef<(SpecialistHandBack & { held: HeldSlots }) | null>(null)
+  // The card's report, if it is about this champion select and the champion I hold now.
+  const reportedBySpecialist = () => {
+    const state = specialistHandBack.value
     const active = activeSession.value
-    if (!state || !active) return false
-    return (
-      areSameMatchupSession(state, active) &&
-      (kind === 'autoZed99Runes' ? state.runes : state.spells)
-    )
+    return state &&
+      active &&
+      state.championId === active.championId &&
+      areSameMatchupSession(state, active)
+      ? state
+      : null
+  }
+  const handedBackBySpecialist = (kind: SpecialistSwitch) => {
+    const state = reportedBySpecialist()
+    return !!state && (kind === 'autoZed99Runes' ? state.runes : state.spells)
   }
 
   // The card decides when a missing lane is settled. A provisional map ID or a late
   // assignment must not let the general writer slip in just before that decision.
-  const reservedByZed99 = (kind: 'autoZed99Runes' | 'autoZed99Spells') => {
+  const reservedBySpecialist = (kind: SpecialistSwitch) => {
     const active = activeSession.value
-    const state = zed99HandBack.value
+    if (!active || !specialistFor(active.championId) || active.gameMode !== 'CLASSIC') return false
     // A switch stops future imports. It does not undo an import, a manual edit or an
     // unconfirmed submission that may already have reached the client.
-    if (
-      active?.championId === 238 &&
-      active.gameMode === 'CLASSIC' &&
-      state?.held[kind === 'autoZed99Runes' ? 'runes' : 'spells'] &&
-      areSameMatchupSession(state, active)
-    )
-      return true
+    if (reportedBySpecialist()?.held[kind === 'autoZed99Runes' ? 'runes' : 'spells']) return true
     const mapId = lcs.gameflow.session?.gameData.queue.mapId
     return (
       ogs.frontendSettings[kind] === true &&
       championDataStore.availability.sources.opgg.enabled &&
-      active?.championId === 238 &&
-      active.gameMode === 'CLASSIC' &&
       !!(active.sessionId || active.gameId) &&
       (!mapId || mapId === 11) &&
-      !handedBackByZed99(kind)
+      !handedBackBySpecialist(kind)
     )
   }
 
@@ -1047,7 +1056,7 @@ export function provideOpgg() {
       const canWrite = (slot: 'runes' | 'spells') =>
         current() &&
         !manualSlots.has(slot) &&
-        !reservedByZed99(slot === 'runes' ? 'autoZed99Runes' : 'autoZed99Spells') &&
+        !reservedBySpecialist(slot === 'runes' ? 'autoZed99Runes' : 'autoZed99Spells') &&
         (slot === 'runes'
           ? ogs.frontendSettings.autoApplyRunes
           : ogs.frontendSettings.autoApplySpells) === true
@@ -1198,19 +1207,19 @@ export function provideOpgg() {
 
   // [lolps] A slot that has just been handed back is written now, from the build in effect, not
   // at the next change of that build. The queue still writes only what differs from its last write.
-  const handBackZed99 = (state: Zed99HandBack | null, held: HeldSlots = {}) => {
-    const wasRunes = handedBackByZed99('autoZed99Runes')
-    const wasSpells = handedBackByZed99('autoZed99Spells')
-    zed99HandBack.value = state ? { ...state, held } : null
+  const handBackSpecialist = (state: SpecialistHandBack | null, held: HeldSlots = {}) => {
+    const wasRunes = handedBackBySpecialist('autoZed99Runes')
+    const wasSpells = handedBackBySpecialist('autoZed99Spells')
+    specialistHandBack.value = state ? { ...state, held } : null
     if (
-      (!wasRunes && handedBackByZed99('autoZed99Runes')) ||
-      (!wasSpells && handedBackByZed99('autoZed99Spells'))
+      (!wasRunes && handedBackBySpecialist('autoZed99Runes')) ||
+      (!wasSpells && handedBackBySpecialist('autoZed99Spells'))
     )
       syncAutomaticLoadout()
   }
 
   // Once the matchup has settled there may be no further draft event. Apply a newly
-  // enabled slot, or one that is no longer waiting for Zed99, from the current build.
+  // enabled slot, or one that is no longer waiting for the specialist import, from the current build.
   watch(
     [
       () => ogs.frontendSettings.autoApplyRunes,
@@ -1423,7 +1432,7 @@ export function provideOpgg() {
     setMatchupLoadoutPending,
     setAutomaticLoadoutLane,
     windowShown,
-    handBackZed99,
+    handBackSpecialist,
 
     cancel
   })

@@ -1,10 +1,16 @@
-import type { SpecialistGame, SpecialistLane } from '@shared/shards/specialist-builds'
+import {
+  type Specialist,
+  type SpecialistGame,
+  type SpecialistLane,
+  specialistRiotId
+} from '@shared/shards/specialist-builds'
 import { z } from 'zod'
 
 import { readRpcResult, readToolResult } from './opgg-protocol'
-import { type GameSummary, gameSchema, id, isSpecialist, sameSlot, side } from './records'
+import { type GameSummary, gameSchemaFor, id, isSpecialist, sameSlot, side } from './records'
 import { SourceError, type SpecialistFetch, request } from './transport'
 
+// Every specialist is a KR account (registry): the region is fixed in the requests.
 const endpoint = 'https://mcp-api.op.gg/mcp'
 const protocolVersion = '2025-06-18'
 // This provider's names for the five positions.
@@ -32,24 +38,26 @@ const basic = z.object({
   game_type: z.literal('SOLORANKED'),
   game_length_second: z.int().min(300).max(10800)
 })
-const summary = basic.extend({
-  participants: z.tuple([
-    z.object({
-      summoner: z.object({
-        puuid: z.string().max(160),
-        game_name: z.literal('Zed'),
-        tagline: z.literal('99KR1')
-      }),
-      champion_id: id,
-      position: z.string(),
-      team_key: side,
-      items: z.array(id).max(6),
-      spells: z.array(id).length(2),
-      rune: z.object({ primary_page_id: id, secondary_page_id: id, primary_rune_id: id }),
-      stats
-    })
-  ])
-})
+// Each listed game has to repeat the Riot ID exactly as the registry spells it.
+const summary = (specialist: Specialist) =>
+  basic.extend({
+    participants: z.tuple([
+      z.object({
+        summoner: z.object({
+          puuid: z.string().max(160),
+          game_name: z.literal(specialist.gameName),
+          tagline: z.literal(specialist.tagLine)
+        }),
+        champion_id: id,
+        position: z.string(),
+        team_key: side,
+        items: z.array(id).max(6),
+        spells: z.array(id).length(2),
+        rune: z.object({ primary_page_id: id, secondary_page_id: id, primary_rune_id: id }),
+        stats
+      })
+    ])
+  })
 const detail = basic.extend({
   teams: z
     .array(
@@ -77,21 +85,22 @@ export interface OpggEntry {
   summary: GameSummary
 }
 
-export function readOpggHistory(data: unknown): OpggEntry[] {
+export function readOpggHistory(data: unknown, specialist: Specialist): OpggEntry[] {
   const rows = z
     .object({ data: z.object({ game_history: z.array(z.unknown()).min(1).max(20) }) })
     .parse(data).data.game_history
+  const listed = summary(specialist)
   let verified = false
   const entries: OpggEntry[] = []
   for (const row of rows) {
-    const parsed = summary.safeParse(row)
+    const parsed = listed.safeParse(row)
     if (!parsed.success) continue
     const game = parsed.data
     const [p] = game.participants
-    if (!isSpecialist('opgg', p.summoner.puuid)) throw new SourceError()
+    if (!isSpecialist(specialist, 'opgg', p.summoner.puuid)) throw new SourceError()
     verified = true
     const lane = positions.get(p.position)
-    if (!lane || p.champion_id !== 238) continue
+    if (!lane || p.champion_id !== specialist.championId) continue
     entries.push({
       gameId: game.id,
       endedAt: game.created_at,
@@ -122,7 +131,11 @@ export function readOpggHistory(data: unknown): OpggEntry[] {
   return entries
 }
 
-export function readOpggGame(data: unknown, entry: OpggEntry): SpecialistGame | null {
+export function readOpggGame(
+  data: unknown,
+  entry: OpggEntry,
+  specialist: Specialist
+): SpecialistGame | null {
   const game = z.object({ data: z.object({ game_detail: detail }) }).parse(data).data.game_detail
   const me = entry.summary
   if (
@@ -143,7 +156,7 @@ export function readOpggGame(data: unknown, entry: OpggEntry): SpecialistGame | 
     targets.length !== 1 ||
     !self ||
     self.team_key !== me.side ||
-    self.champion_id !== 238 ||
+    self.champion_id !== specialist.championId ||
     !laners.includes(self) ||
     laners.length !== 2 ||
     !enemy ||
@@ -158,7 +171,7 @@ export function readOpggGame(data: unknown, entry: OpggEntry): SpecialistGame | 
       (self.stats.result === 'WIN') !== me.won)
   )
     return null
-  return gameSchema.parse({
+  return gameSchemaFor(specialist.championId).parse({
     ...me,
     source: 'opgg',
     patch: null,
@@ -179,7 +192,8 @@ export class OpggLoader {
   constructor(
     private readonly _fetch: SpecialistFetch,
     private readonly _signal: AbortSignal,
-    private readonly _version: string
+    private readonly _version: string,
+    private readonly _specialist: Specialist
   ) {}
 
   async history() {
@@ -195,8 +209,8 @@ export class OpggLoader {
     await this._rpc('notifications/initialized', {}, true)
     return readOpggHistory(
       await this._call('lol_list_summoner_matches', {
-        game_name: 'Zed',
-        tag_line: '99KR1',
+        game_name: this._specialist.gameName,
+        tag_line: this._specialist.tagLine,
         limit: 20,
         desired_output_fields: [
           'data.game_history[].{id,created_at,game_length_second,game_type,game_map}',
@@ -205,7 +219,8 @@ export class OpggLoader {
           'data.game_history[].participants[].rune.{primary_page_id,primary_rune_id,secondary_page_id}',
           'data.game_history[].participants[].stats.{kill,death,assist,result}'
         ]
-      })
+      }),
+      this._specialist
     )
   }
 
@@ -213,14 +228,14 @@ export class OpggLoader {
     const data = await this._call('lol_get_summoner_game_detail', {
       game_id: entry.gameId,
       created_at: entry.endedAt,
-      focus_riot_id: 'Zed#99KR1',
+      focus_riot_id: specialistRiotId(this._specialist),
       desired_output_fields: [
         'data.game_detail.{id,created_at,game_length_second,game_map,game_type}',
         'data.game_detail.teams[].{key}',
         'data.game_detail.teams[].participants[].{champion_id,position,team_key,is_target}'
       ]
     })
-    return readOpggGame(data, entry)
+    return readOpggGame(data, entry, this._specialist)
   }
 
   private async _call(name: string, args: Record<string, unknown>) {

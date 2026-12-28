@@ -1,4 +1,5 @@
 import type { PerksHttpApi } from '@shared/http-api-axios-helper/league-client/perks'
+import { isSpecialistRunePageTitle } from '@shared/shards/specialist-builds/registry'
 import type { PerkPage } from '@shared/types/league-client/perks'
 
 import type { ChampionRunesConfig } from './index'
@@ -34,7 +35,7 @@ function selectedKey(page: ChampionRunesConfig & { id: number; name: string }) {
 interface RunePageWrite {
   name: string
   runes: ChampionRunesConfig
-  /** The two generators use different labels. Neither may borrow the Zed99 page. */
+  /** The two generators use different labels. Neither may borrow the specialists' page. */
   label: string
   positions: string[]
   champions: Record<number, { name: string }>
@@ -49,7 +50,7 @@ function reusable(page: PerkPage, request: RunePageWrite) {
   const prefix = request.label + ' '
   if (!page.name?.startsWith(prefix)) return false
   const [champion, position, matchup, ...extra] = page.name.slice(prefix.length).split(' - ')
-  if (!champion || champion.trim().toLowerCase() === 'zed99') return false
+  if (!champion || isSpecialistRunePageTitle(champion)) return false
   if (page.name === request.name) return true
   if (extra.length || (position !== undefined && !request.positions.includes(position)))
     return false
@@ -66,7 +67,8 @@ type RuneWriteResult =
   | { status: 'unavailable' | 'changed' | 'edited' }
 
 // Both the recommendation window and the personal presets used to fall back to pages[0].
-// A full account never grants permission to replace a personal, protected or Zed99 page.
+// A full account never grants permission to replace a personal or protected page, or the page
+// of the specialists' import (under its current name or the earlier "Zed99").
 export async function writeRunePage(
   api: PerksHttpApi,
   request: RunePageWrite

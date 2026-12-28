@@ -1,8 +1,12 @@
-import type { SpecialistGame } from '@shared/shards/specialist-builds'
+import {
+  type Specialist,
+  type SpecialistGame,
+  ZED_CHAMPION_ID
+} from '@shared/shards/specialist-builds'
 
 import { catalogueSchema } from './catalogue-loader'
 import { HISTORY_CACHE_VERSION, type HistoryCache } from './history-cache'
-import { gameSchema, recentGames } from './records'
+import { gameSchemaFor, recentGames } from './records'
 import snapshot from './verified-games.json'
 import labels from './verified-labels.json'
 
@@ -21,6 +25,7 @@ export const offlineLabels = catalogueSchema.safeParse(labels).data ?? null
  */
 export function verifiedHistory(now: number): HistoryCache | null {
   if (snapshot.checkedAt > now + 60000) return null
+  const schema = gameSchemaFor(ZED_CHAMPION_ID)
   const games: SpecialistGame[] = []
   for (const { shop, ...row } of snapshot.games) {
     const purchases = shop.flatMap(([minute, ...ids]) =>
@@ -30,7 +35,7 @@ export function verifiedHistory(now: number): HistoryCache | null {
         action: id < 0 ? 'sell' : 'buy'
       }))
     )
-    const parsed = gameSchema.safeParse({ ...row, purchases })
+    const parsed = schema.safeParse({ ...row, purchases })
     if (parsed.success) games.push(parsed.data)
   }
   const recent = recentGames(games, now)
@@ -43,4 +48,12 @@ export function verifiedHistory(now: number): HistoryCache | null {
     checked: [],
     nextPage: 1
   }
+}
+
+/**
+ * The games shipped with the application for a specialist. Only Zed99 has any: every other
+ * history starts empty and is read from the two sources the first time its card is shown.
+ */
+export function bundledHistory(specialist: Specialist, now: number): HistoryCache | null {
+  return specialist.championId === ZED_CHAMPION_ID ? verifiedHistory(now) : null
 }

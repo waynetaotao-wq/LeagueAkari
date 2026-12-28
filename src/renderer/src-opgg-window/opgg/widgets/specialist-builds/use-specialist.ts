@@ -14,11 +14,16 @@ import { computed, ref, shallowRef, watch } from 'vue'
 
 import { useOpgg } from '../../context'
 import { areSameMatchupSession } from '../../matchup-lifecycle'
-import { describeCard, selectOpponent, useDraftObservation, zedDraft } from './draft'
+import { describeCard, selectOpponent, specialistDraft, useDraftObservation } from './draft'
 import { suppliesRoleStatistics } from './import-rules'
 import { useSpecialistImport } from './use-import'
 import { useSpecialistLog } from './use-log'
 
+/**
+ * [lolps] The whole logic of the champion select card. Everything follows the specialist of
+ * the champion the player shows, hovers or holds (`draft.specialist`): its games, its label,
+ * its import. For a champion without a specialist there is no draft and nothing happens.
+ */
 export function useSpecialist() {
   const league = useLeagueClientStore()
   const { t } = useTranslation()
@@ -31,7 +36,7 @@ export function useSpecialist() {
   const observation = useDraftObservation()
   const draft = computed(() =>
     dataStore.availability.sources.opgg.enabled
-      ? zedDraft(
+      ? specialistDraft(
           league.gameflow.phase,
           league.champSelect.session,
           league.gameflow.session?.gameData.queue,
@@ -42,6 +47,9 @@ export function useSpecialist() {
   const manual = ref(0)
   const key = computed(() => draft.value?.key ?? '')
   const ids = computed(() => draft.value?.ids ?? [])
+  // The champion the card is for, and the fixed public account behind it.
+  const championId = computed(() => draft.value?.championId ?? 0)
+  const specialist = computed(() => draft.value?.specialist ?? null)
   const pendingLane = computed(() => draft.value?.pendingLane ?? false)
   // The lane the opponent is looked up for, and whether it is only assumed.
   const lane = computed(() => draft.value?.lane ?? null)
@@ -75,6 +83,18 @@ export function useSpecialist() {
     [() => draft.value?.identity, () => league.summoner.me?.puuid],
     ([next, player], [previous, oldPlayer]) => {
       if (oldPlayer !== player || !areSameMatchupSession(previous, next)) {
+        manual.value = 0
+        reference.value = null
+      }
+    },
+    { flush: 'sync' }
+  )
+  // Another champion means another specialist: a preview or a pinned game of the first one's
+  // record says nothing about the second.
+  watch(
+    championId,
+    (next, previous) => {
+      if (next && previous && next !== previous) {
         manual.value = 0
         reference.value = null
       }
@@ -186,7 +206,9 @@ export function useSpecialist() {
         opponent,
         opponent === sample?.opponent ? sample.startedAt : null,
         // The lane this card followed, so that the in-game card follows the same one.
-        current.assumedLane ? null : current.lane
+        current.assumedLane ? null : current.lane,
+        // The champion this card is for: the main process drops what belongs to another.
+        current.championId
       ] as const
     },
     (next, previous) => {
@@ -201,7 +223,8 @@ export function useSpecialist() {
     { immediate: true }
   )
 
-  const { history, failed } = useSpecialistHistory(visible)
+  // Read only while the card is shown, and only for the champion it is shown for.
+  const { history, failed } = useSpecialistHistory(visible, championId)
   const matchup = computed(() =>
     matchupGames(history.value?.games ?? [], target.value?.id ?? 0, lane.value)
   )
@@ -238,6 +261,7 @@ export function useSpecialist() {
     target,
     visible,
     key,
+    specialist,
     lane,
     assumedLane,
     pendingLane,

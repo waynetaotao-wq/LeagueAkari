@@ -15,7 +15,7 @@ import {
   resolveMatchupSessionIdentity
 } from '../../matchup-lifecycle'
 import { spellsFitPositions } from '../../utils/position-spells'
-import { type Opponent, type ZedDraft, resolvePrediction } from './draft'
+import { type Opponent, type SpecialistDraft, resolvePrediction } from './draft'
 
 export type Slot = 'runes' | 'spells'
 export type FlashPosition = 'recorded' | 'auto' | 'd' | 'f'
@@ -38,7 +38,6 @@ export type ImportOutcome =
   | 'conflict'
   | 'otherLane'
 export type ImportReport = Partial<Record<Slot, ImportOutcome>>
-export const pageName = '[League Akari] Zed99'
 export const slots: Slot[] = ['runes', 'spells']
 
 /**
@@ -56,7 +55,7 @@ export function runesFromGame(game: Pick<SpecialistGame, 'lane'>, lane: Speciali
 }
 
 /**
- * Between lanes the spells may be copied too. Measured on the public records of 2026-12-24:
+ * Between lanes the spells may be copied too. Measured on Zed99's public records of 2026-12-24:
  * his lane games use the same pairs in every lane (Flash with Teleport or Ignite in 92 of 101
  * mid and 24 of 29 top games), his jungle games Flash with Smite in 7 of 7. Set to false to
  * take spells from same-lane games only.
@@ -75,7 +74,7 @@ export const HAND_BACK_SETTLE_MS = 600
 /** How long one import may take from the start of its requests before it is ended. */
 export const IMPORT_LIMIT_MS = 4500
 
-/** Why Zed99 gave a slot back to the general auto-config. */
+/** Why the specialist's import gave a slot back to the general auto-config. */
 export type HandBack =
   | 'lane'
   | 'noSample'
@@ -96,7 +95,7 @@ export type HandBack =
  * The two hand-backs the card itself tells the user how to undo, and the choice made by hand in
  * the matchup panel that undoes each: an unknown lane is settled by choosing the lane, an unsure
  * opponent by naming the opponent or by choosing another lane (whose opponent may be certain).
- * Zed99 then looks at the slot once more. Every other hand-back stays until 重新导入.
+ * The import then looks at the slot once more. Every other hand-back stays until 重新导入.
  */
 const REVOKED_BY: Partial<Record<HandBack, readonly ('lane' | 'opponent')[]>> = {
   lane: ['lane'],
@@ -115,7 +114,7 @@ export function suppliesRoleStatistics(source: string | null | undefined) {
   return !source || source === 'opgg' || source === 'lolps'
 }
 
-// Results after which Zed99 does not write the slot again by itself. `newer`: the slot was not
+// Results after which the import does not write the slot again by itself. `newer`: the slot was not
 // written yet and another slot holds an older game, so the newer one waits for 重新导入.
 const FINAL_OUTCOMES: readonly ImportOutcome[] = [
   'wrongPatch',
@@ -141,6 +140,11 @@ export interface HandBackFacts {
   conflict: boolean
   /** The history is being read again: a missing or disputed game may still be settled. */
   refreshing: boolean
+  /**
+   * Older pages of an on-demand history are still on their way: a game that is missing may be
+   * on one of them. Never so for Zed99, whose history is read ahead.
+   */
+  filling?: boolean
   /** All five enemy picks are locked. A prediction cannot get firmer after that. */
   enemiesLocked: boolean
   /** The picks are over. What cannot be written now will not be written in time. */
@@ -156,11 +160,12 @@ export interface HandBackFacts {
 }
 
 /**
- * [lolps] A slot is reserved for Zed99 only while Zed99 can still deliver it. This names the
- * reason it certainly will not, or null while it still may. A slot handed back stays with the
- * general auto-config for the rest of the champion select unless the user takes it back
- * (重新导入, or the choice `revokedByHand` names), so every reason here is a settled fact, not
- * a state that is merely pending. A slot Zed99 has written is never handed back.
+ * [lolps] A slot is reserved for the specialist's import ("绝活实战") only while that import can
+ * still deliver it. This names the reason it certainly will not, or null while it still may. A
+ * slot handed back stays with the general auto-config for the rest of the champion select
+ * unless the user takes it back (重新导入, or the choice `revokedByHand` names), so every reason
+ * here is a settled fact, not a state that is merely pending. A slot the import has written is
+ * never handed back.
  */
 export function handBack(facts: HandBackFacts): HandBack | null {
   // A preview only pauses the import. Still on when the picks end, it has cost the slot.
@@ -177,6 +182,8 @@ function settled(facts: HandBackFacts): HandBack | null {
   }
   if (!facts.record || facts.conflict) {
     if (facts.refreshing && !facts.finalization) return null
+    // "No game against this opponent" is not a settled fact while pages are still coming in.
+    if (!facts.record && facts.filling && !facts.finalization) return null
     return facts.record ? 'conflict' : 'noSample'
   }
   if (!facts.writable) return facts.finalization ? 'unavailable' : null
@@ -189,6 +196,8 @@ function settled(facts: HandBackFacts): HandBack | null {
 
 export interface ImportTarget {
   key: string
+  /** The player's champion: the one whose specialist's game is imported. */
+  championId: number
   cell: number
   /** The lane the opponent was found for: the matchup panel's lane, else the client's. */
   lane: SpecialistLane
@@ -202,7 +211,7 @@ export interface ImportTarget {
 }
 
 export function importTarget(
-  draft: ZedDraft,
+  draft: SpecialistDraft,
   opponent: Opponent,
   session: ChampSelectSession,
   player: string
@@ -219,6 +228,7 @@ export function importTarget(
     return null
   return {
     key: draft.key,
+    championId: draft.championId,
     cell: me.cellId,
     lane: draft.lane,
     seat: me.assignedPosition,
@@ -239,7 +249,11 @@ export function importTarget(
 // Low-confidence guesses are useful for reading. Wait for the complete enemy team to import
 // a prediction, and require the actual position data to support that particular champion.
 // Nothing is imported for a lane the player is only assumed to hold.
-export function reliableOpponent(draft: ZedDraft, opponent: Opponent, priors: RolePriors | null) {
+export function reliableOpponent(
+  draft: SpecialistDraft,
+  opponent: Opponent,
+  priors: RolePriors | null
+) {
   if (opponent.reason === 'preview' || draft.assumedLane) return false
   if (opponent.reason === 'assigned') return draft.assigned === opponent.id
   if (opponent.reason === 'manual')
@@ -297,7 +311,7 @@ export function canWriteDraft(
   const me = session.myTeam.find((p) => p.cellId === expected.cell)
   const enemy = session.theirTeam.find((p) => p.cellId === expected.enemyCell)
   if (
-    me?.championId !== 238 ||
+    me?.championId !== expected.championId ||
     (me.puuid && me.puuid !== expected.player) ||
     me.assignedPosition !== expected.seat ||
     enemy?.championId !== expected.opponent.id

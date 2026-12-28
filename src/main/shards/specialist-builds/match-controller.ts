@@ -3,7 +3,9 @@ import {
   type SpecialistLane,
   type SpecialistMatch,
   type SpecialistReference,
-  specialistLane
+  specialistFor,
+  specialistLane,
+  specialistLogTag
 } from '@shared/shards/specialist-builds'
 import type { ChampSelectSession } from '@shared/types/league-client/champ-select'
 import type {
@@ -26,6 +28,8 @@ type MatchInput = {
 }
 type Roster = {
   gameId: number
+  /** The local player's champion. Always one that has a specialist. */
+  championId: number
   enemies: number[]
   /** The lane the client names for the local seat. */
   seat: SpecialistLane | null
@@ -66,18 +70,19 @@ function seatLane(seat: Seat) {
   )
 }
 
-function opponentIds(ids: number[]) {
-  return [...new Set(ids.filter((id) => validId(id) && id !== 238))]
+// An enemy on the player's own champion (blind pick) has no record to be compared with.
+function opponentIds(ids: number[], own: number) {
+  return [...new Set(ids.filter((id) => validId(id) && id !== own))]
 }
 
-// A hover, trade away from Zed or unfinished enemy pick must not survive champ select.
+// A hover, trade away from the champion or unfinished enemy pick must not survive champ select.
 function lockedRoster(
   draft: ChampSelectSession,
   player: string,
   chosen: Chosen | null = null
 ): Roster | null {
   const me = draft.myTeam.find((seat) => seat.cellId === draft.localPlayerCellId)
-  if (!me || me.championId !== 238 || (me.puuid && me.puuid !== player)) return null
+  if (!me || !specialistFor(me.championId) || (me.puuid && me.puuid !== player)) return null
   const picks = draft.actions.flat().filter((action) => action.type === 'pick')
   const locked = (cell: number) =>
     picks.some((action) => action.actorCellId === cell && action.completed && !action.isInProgress)
@@ -88,7 +93,10 @@ function lockedRoster(
     draft.theirTeam.some((seat) => seat.cellId === action.actorCellId)
   )
   const seats = draft.theirTeam.filter((seat) => locked(seat.cellId) || (final && noEnemyActions))
-  const enemies = opponentIds(seats.map((seat) => seat.championId))
+  const enemies = opponentIds(
+    seats.map((seat) => seat.championId),
+    me.championId
+  )
   const own = specialistLane(me.assignedPosition)
   const lane = ownLane(own, chosen) ?? own
   const laners = lane
@@ -107,7 +115,15 @@ function lockedRoster(
             return lane !== null && other !== null && other !== lane
           })
           .map((seat) => seat.championId)
-  return { gameId: draft.gameId, enemies, seat: own, lane, opponent, excluded }
+  return {
+    gameId: draft.gameId,
+    championId: me.championId,
+    enemies,
+    seat: own,
+    lane,
+    opponent,
+    excluded
+  }
 }
 
 // Only the local PUUID identifies our team. Champion ids alone are ambiguous in blind pick.
@@ -133,7 +149,8 @@ function liveRoster(
   const champion = (seat: Seat) =>
     validId(seat.championId) ? seat.championId : (choices.get(seat.puuid) ?? 0)
   const mine = me ? champion(me) : choices.get(player)
-  if (mine && mine !== 238) return null
+  // The champion of the draft that was carried over, else one the roster itself names.
+  if (mine && (previous ? mine !== previous.championId : !specialistFor(mine))) return null
   // GameStart and Reconnect can briefly omit one or both rosters.
   if (!me) {
     const full = teamOne.length >= teamSize && teamTwo.length >= teamSize
@@ -151,15 +168,17 @@ function liveRoster(
   const lane =
     picked ??
     (claimed && allies.some((seat) => seat !== me && seatLane(seat) === claimed) ? null : claimed)
-  // Without this game's draft, the roster alone has to prove Zed in a known lane.
-  if (!previous && (!mine || !lane)) return null
+  // Without this game's draft, the roster alone has to prove the champion in a known lane.
+  const championId = previous?.championId ?? mine
+  if (!championId || (!previous && !lane)) return null
 
-  const enemies = opponentIds(opponents.map(champion))
+  const enemies = opponentIds(opponents.map(champion), championId)
   const laners = lane ? opponents.filter((seat) => seatLane(seat) === lane) : []
   const opponent =
     laners.length === 1 && enemies.includes(champion(laners[0])) ? champion(laners[0]) : null
   const incomplete = opponents.length < teamSize || opponents.some((seat) => !champion(seat))
-  const merged = incomplete && previous ? opponentIds([...enemies, ...previous.enemies]) : enemies
+  const merged =
+    incomplete && previous ? opponentIds([...enemies, ...previous.enemies], championId) : enemies
   const candidates = merged.length > teamSize ? enemies : merged
   // A single seat in my lane with its champion still loading is not evidence of a swap.
   const excluded =
@@ -171,7 +190,7 @@ function liveRoster(
             return lane !== null && other !== null && other !== lane
           })
           .map(champion)
-  return { gameId, enemies: candidates, seat, lane, opponent, excluded }
+  return { gameId, championId, enemies: candidates, seat, lane, opponent, excluded }
 }
 
 /** [lolps] Ephemeral, read-only game companion shared by the three windows. */
@@ -190,7 +209,10 @@ export class SpecialistMatchController {
   private _logged = ''
   private _dispose?: () => void
 
-  /** `log` receives one line per change of the in-game card. Numbers only, never a player. */
+  /**
+   * `log` receives one line per change of the in-game card: game and champion numbers and the
+   * label of the fixed public account, never a player.
+   */
   constructor(private readonly _log: (message: string) => void = () => {}) {}
 
   watch(client: LeagueClientMain, mobx: MobxUtilsMain, enabled: () => boolean) {
@@ -229,9 +251,11 @@ export class SpecialistMatchController {
   }
 
   private _report(match: SpecialistMatch | null) {
-    const line = match
-      ? `In-game card: game=${match.gameId} lane=${match.lane ?? 'unknown'} opponent=${match.opponent ?? 'none'} reason=${match.reason}`
-      : ''
+    const specialist = match && specialistFor(match.championId)
+    const line =
+      match && specialist
+        ? `In-game card: game=${match.gameId} ${specialistLogTag(specialist)} lane=${match.lane ?? 'unknown'} opponent=${match.opponent ?? 'none'} reason=${match.reason}`
+        : ''
     if (line === this._logged) return
     if (line || this._logged) this._log(line || 'In-game card hidden')
     this._logged = line
@@ -249,7 +273,11 @@ export class SpecialistMatchController {
     this._player = player
     if (!flow) {
       if (phase === 'ChampSelect' && this.state.current) return this._clear()
-      if (draft && (draft.gameId !== this._roster?.gameId || !lockedRoster(draft, player)))
+      if (
+        draft &&
+        (draft.gameId !== this._roster?.gameId ||
+          lockedRoster(draft, player)?.championId !== this._roster.championId)
+      )
         return this._clear()
       if (playing(phase) && this._roster) this._show({ ...this._roster, opponent: null })
       return
@@ -272,9 +300,16 @@ export class SpecialistMatchController {
     if (phase === 'ChampSelect' && this.state.current) this._clear()
     this._player = player
     if (draft && validId(draft.gameId)) {
-      const finalDraft = lockedRoster(draft, player, this._chosen)
+      let finalDraft = lockedRoster(draft, player, this._chosen)
       if (phase === 'ChampSelect' || flow.phase === 'ChampSelect' || flow.phase === 'GameStart') {
         if (!finalDraft) return this._clear()
+        if (this._roster && this._roster.championId !== finalDraft.championId) {
+          // Traded to another champion that has a specialist: the opponent, the lane and the
+          // game remembered so far belonged to the first one's card.
+          this._clear()
+          this._player = player
+          finalDraft = lockedRoster(draft, player)!
+        }
         this._roster = finalDraft
         this._draft = draft
         if (finalDraft.opponent) this._hint = finalDraft.opponent
@@ -291,13 +326,20 @@ export class SpecialistMatchController {
       if (this._roster) this._show({ ...this._roster, opponent: null })
       return
     }
-    const next = liveRoster(flow, player, this._roster, this._chosen)
+    let next = liveRoster(flow, player, this._roster, this._chosen)
+    if (!next && this._roster) {
+      // The game's own roster does not continue what was carried over from the draft (another
+      // champion, for one). Nothing remembered applies: the roster alone has to prove the card.
+      this._clear()
+      this._player = player
+      next = liveRoster(flow, player, null)
+    }
     if (!next) return this._clear()
     this._show(next)
   }
 
   private _show(roster: Roster) {
-    const { gameId, enemies, lane, opponent: assigned } = roster
+    const { gameId, championId, enemies, lane, opponent: assigned } = roster
     this._hint = assigned ?? this._hint ?? this._roster?.opponent ?? null
     if (this._hint && (!enemies.includes(this._hint) || roster.excluded?.includes(this._hint)))
       this._hint = null
@@ -311,6 +353,7 @@ export class SpecialistMatchController {
       this._selection = null
     const match: SpecialistMatch = {
       gameId,
+      championId,
       enemies,
       lane,
       opponent,
@@ -326,14 +369,18 @@ export class SpecialistMatchController {
   /**
    * What the champion select card settled on. `lane` is the lane it followed (null when it was
    * only guessing): when the player had switched it by hand, the game keeps following it.
+   * `championId` is the champion that card was for: a card of another champion than the one
+   * the player has locked says nothing about this game.
    */
   rememberDraft(
     gameId: number,
     opponent: number,
-    startedAt: number | null = null,
-    lane: unknown = null
+    startedAt: number | null,
+    lane: unknown,
+    championId: unknown
   ) {
     if (this.state.current || !this._roster || this._roster.gameId !== gameId) return
+    if (championId !== this._roster.championId) return
     if (opponent !== 0 && !this._roster.enemies.includes(opponent)) return
     this._hint = opponent || null
     this._selection =
@@ -342,7 +389,8 @@ export class SpecialistMatchController {
     this._chosen = followed ? { gameId, lane: followed, seat: this._roster.seat } : null
     // Read the same draft again for that lane: no further session push may come before the game.
     const roster = this._draft && lockedRoster(this._draft, this._player, this._chosen)
-    if (roster?.gameId === gameId) this._roster = roster
+    if (roster?.gameId === gameId && roster.championId === this._roster.championId)
+      this._roster = roster
   }
 
   preview(gameId: number, opponent: number) {

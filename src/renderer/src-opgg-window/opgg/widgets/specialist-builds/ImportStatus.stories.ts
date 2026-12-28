@@ -4,6 +4,7 @@ import {
   DARIUS,
   GAREN,
   LEE_SIN,
+  STRONGER,
   type StoryScene,
   storyCard
 } from '@renderer-shared/components/specialist-builds/story-fixtures'
@@ -12,10 +13,12 @@ import type { Meta, StoryObj } from '@storybook/vue3-vite'
 import ImportStatus from './ImportStatus.vue'
 import type { ImportDisplay } from './use-import'
 
-// The status line of the Zed99 import, inside the card it belongs to (where its colours come
-// from). Each story is one state of the two slots; nothing is read from or written to a client.
+// The status line of the specialist import, inside the card it belongs to (where its colours
+// come from). Each story is one state of the two slots; nothing is read from or written to a
+// client. The wording is the same for every specialist: the last stories show it in the card of
+// another champion's account.
 const meta = {
-  title: 'OP.GG/Zed99 Import Status',
+  title: 'OP.GG/Specialist Import Status',
   parameters: { akariStoryPanelMaxWidth: 520 }
 } satisfies Meta
 export default meta
@@ -45,7 +48,7 @@ const top = (id: number, reason: 'assigned' | 'predicted' = 'assigned'): StorySc
   target: { id, reason }
 })
 
-/** Zed99 still holds both slots: the opponent is only a guess so far. */
+/** The import still holds both slots: the opponent is only a guess so far. */
 export const WaitingForTheOpponent = story(top(DARIUS, 'predicted'), { reason: 'prediction' })
 
 /** Both slots imported and read back. */
@@ -104,4 +107,27 @@ export const SpellsHandedBackForANewerGame = story(top(DARIUS), {
   report: { runes: 'newer', spells: 'newer' },
   handedBack: { spells: 'newer' },
   retry: true
+})
+
+/** The rune book is full and no page is dedicated yet: the phrase names the shared page. */
+export const RuneBookFull = story(top(DARIUS), {
+  report: { runes: 'noRoom', spells: 'applied' },
+  retry: true
+})
+
+const mid = (id: number): StoryScene => ({
+  specialist: STRONGER,
+  lane: 'middle',
+  target: { id, reason: 'assigned' }
+})
+
+/** Another champion's specialist: both slots imported from that account's game. */
+export const AnotherSpecialistImported = story(mid(AHRI), {
+  report: { runes: 'applied', spells: 'applied' }
+})
+
+/** That specialist never met the lane opponent: both slots go back to the general auto-config. */
+export const AnotherSpecialistHandedBackWithoutAGame = story(mid(LEE_SIN), {
+  reason: 'noSample',
+  handedBack: { runes: 'noSample', spells: 'noSample' }
 })

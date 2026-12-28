@@ -7,7 +7,7 @@
     class="max-w-[92vw]"
     :style="{ width: '414px' }"
     size="small"
-    :title="t('opgg.specialist.live.access')"
+    :title="t('opgg.specialist.live.access', { label })"
   >
     <div class="flex flex-col gap-3 text-xs">
       <span>{{ t('opgg.specialist.live.find') }}</span>
@@ -51,6 +51,8 @@ import { NButton, NModal, useMessage } from 'naive-ui'
 import { ref } from 'vue'
 
 // [lolps] This edits the existing window shortcut, never a separate game binding.
+/** `label`: the specialist whose builds the card shows. */
+defineProps<{ label: string }>()
 const { t } = useTranslation()
 const app = useAppCommonStore()
 const hero = useOpggWindowStore()

@@ -1,18 +1,24 @@
-import type {
-  SpecialistGame,
-  SpecialistHistory,
-  SpecialistLane
+import {
+  type Specialist,
+  type SpecialistGame,
+  type SpecialistHistory,
+  type SpecialistLane,
+  specialistFor
 } from '@shared/shards/specialist-builds'
 
 import { type SpecialistOpponent, inGameBuild, matchupGames } from './build-view'
 
-// Made-up games in the shape of the public records, for the stories of the Zed99 card. Only the
-// champion, item, rune and spell numbers are real, so that a preview shows their names and icons.
+// Made-up games in the shape of the public records, for the stories of the specialist card. Only
+// the champion, item, rune and spell numbers are real, so that a preview shows their names and
+// icons. The two specialists are entries of the registry: Zed99, and one added with it.
 export const STORY_NOW = 1798200000
+export const ZED99 = specialistFor(238)!
+export const STRONGER = specialistFor(61)!
 export const DARIUS = 122
 export const AHRI = 103
 export const GAREN = 86
 export const LEE_SIN = 64
+export const SYNDRA = 134
 
 function game(
   lane: SpecialistLane,
@@ -69,7 +75,42 @@ export const storyGames: SpecialistGame[] = [
   game('jungle', LEE_SIN, 4, { spells: [11, 4] })
 ]
 
+// A mage's page and shop path, for the specialist of another champion.
+const mage: Partial<SpecialistGame> = {
+  kills: 5,
+  deaths: 2,
+  assists: 11,
+  primaryStyle: 8200,
+  secondaryStyle: 8300,
+  keystone: 8229,
+  runes: {
+    primary: [8229, 8226, 8210, 8237],
+    secondary: [8345, 8347],
+    shards: [5008, 5008, 5011]
+  },
+  purchases: [
+    { minute: 1, itemId: 1056, action: 'buy' },
+    { minute: 1, itemId: 2003, action: 'buy' },
+    { minute: 5, itemId: 3802, action: 'buy' },
+    { minute: 9, itemId: 6655, action: 'buy' },
+    { minute: 12, itemId: 3020, action: 'buy' },
+    { minute: 19, itemId: 4645, action: 'buy' },
+    { minute: 26, itemId: 3089, action: 'buy' }
+  ],
+  skills: [1, 2, 3, 1, 1, 4, 1, 2, 1, 2, 4, 2, 2],
+  finalItems: [1056, 6655, 3020, 4645, 3089]
+}
+
+/** The record of the second specialist: mid games only, as that account plays. */
+export const strongerGames: SpecialistGame[] = [
+  game('middle', AHRI, 1, mage),
+  game('middle', AHRI, 5, { ...mage, patch: '16.23', won: false, kills: 2, deaths: 5 }),
+  game('middle', SYNDRA, 2, { ...mage, keystone: 8230, runes: null })
+]
+
 export interface StoryScene {
+  /** Whose games the card shows. Zed99 when left out. */
+  specialist?: Specialist
   /** The player's lane, or the fallback lane together with `assumedLane`. */
   lane: SpecialistLane | null
   assumedLane?: boolean
@@ -81,9 +122,11 @@ export interface StoryScene {
 
 /** The props of SpecialistCard for one scene. */
 export function storyCard(scene: StoryScene) {
+  const specialist = scene.specialist ?? ZED99
+  const games = specialist === STRONGER ? strongerGames : storyGames
   const history: SpecialistHistory = {
     catalogue: null,
-    games: storyGames,
+    games,
     refreshing: false,
     checkedAt: STORY_NOW * 1000,
     opgg: true,
@@ -93,17 +136,20 @@ export function storyCard(scene: StoryScene) {
   }
   const opponent = scene.target?.id ?? 0
   return {
+    specialist,
     history,
     failed: false,
     target: scene.target,
-    enemyIds: scene.enemyIds ?? [DARIUS, LEE_SIN, AHRI],
+    enemyIds:
+      scene.enemyIds ??
+      (specialist === STRONGER ? [AHRI, LEE_SIN, SYNDRA] : [DARIUS, LEE_SIN, AHRI]),
     manual: 0,
     lane: scene.lane,
     assumedLane: scene.assumedLane ?? false,
     pendingLane: scene.pendingLane ?? false,
     inGame: scene.inGame ?? false,
     matchup: scene.inGame
-      ? inGameBuild(storyGames, opponent, null, [], scene.lane)
-      : matchupGames(storyGames, opponent, scene.lane)
+      ? inGameBuild(games, opponent, null, [], scene.lane)
+      : matchupGames(games, opponent, scene.lane)
   }
 }

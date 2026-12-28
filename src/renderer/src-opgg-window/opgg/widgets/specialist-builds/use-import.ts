@@ -10,7 +10,7 @@ import { type Ref, computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import { useHasAutoChampConfig, useOpgg } from '../../context'
 import { type MatchupSessionIdentity, areSameMatchupSession } from '../../matchup-lifecycle'
-import { type Opponent, type ZedDraft, chosenByHand } from './draft'
+import { type Opponent, type SpecialistDraft, chosenByHand, describeDraft } from './draft'
 import { type PageChoice, type SlotResult, importLoadout } from './import-executor'
 import {
   HAND_BACK_SETTLE_MS,
@@ -31,7 +31,7 @@ import {
 import { useSpecialistLog } from './use-log'
 
 interface ImportInputs {
-  draft: Ref<ZedDraft | null>
+  draft: Ref<SpecialistDraft | null>
   /** What the card shows, and the game shown for it. May be a temporary preview. */
   opponent: Ref<Opponent | null>
   featured: Ref<SpecialistGame | null>
@@ -70,6 +70,8 @@ interface Attempt extends SlotResult {
 
 // [lolps] Only an actual matchup change can replace a verified import automatically.
 // Revisiting a preview, a rewritten session timer, or new public history must not undo edits.
+// Everything is decided for the champion of the draft (`draft.championId`): the game of that
+// champion's specialist is written for that champion and for no other.
 export function useSpecialistImport(input: ImportInputs) {
   const league = useLeagueClientStore()
   const client = useInstance(LeagueClientRenderer)
@@ -77,7 +79,7 @@ export function useSpecialistImport(input: ImportInputs) {
   const personal = useAutoChampConfigStore()
   const hasPreset = useHasAutoChampConfig()
   const windowStore = useOpggWindowStore()
-  const { flashPosition, runLoadoutTask, handBackZed99 } = useOpgg()
+  const { flashPosition, runLoadoutTask, handBackSpecialist } = useOpgg()
   const flash = computed(() =>
     settings.zed99UseFlashPreference === true ? flashPosition.value : ('recorded' as const)
   )
@@ -93,11 +95,28 @@ export function useSpecialistImport(input: ImportInputs) {
   const attempts = shallowRef<Partial<Record<Slot, Attempt>>>({})
   const confirmed: Partial<Record<Slot, string>> = {}
   const submitted: Partial<Record<Slot, string>> = {}
-  // Per champion select. A slot Zed99 has put its own content into is held to the end; a slot
-  // it has handed back stays with the general auto-config unless the user imports by hand or
-  // answers the hand-back in the matchup panel (see the watcher on the draft below).
+  // Per champion select. A slot the import has put its own content into is held to the end; a
+  // slot it has handed back stays with the general auto-config unless the user imports by hand
+  // or answers the hand-back in the matchup panel (see the watcher on the draft below).
   const held = shallowRef<Partial<Record<Slot, true>>>({})
   const released = shallowRef<Partial<Record<Slot, HandBack>>>({})
+  // The champion whose slots `released` accounts for. Hand-backs are kept per champion for the
+  // length of the champion select: trading away and back finds them as they were, and another
+  // champion that has a specialist starts with none of the first one's.
+  const subject = ref(0)
+  const setAside = new Map<number, Partial<Record<Slot, HandBack>>>()
+  watch(
+    () => input.draft.value?.championId ?? 0,
+    (champion) => {
+      if (!champion || champion === subject.value) return
+      if (subject.value) setAside.set(subject.value, released.value)
+      released.value = setAside.get(champion) ?? {}
+      subject.value = champion
+    },
+    { flush: 'sync', immediate: true }
+  )
+  // The champion the stored results (`attempts`, `held`) were obtained for.
+  let loadoutChampion = 0
   const retry = ref(0)
   function forgetLoadout() {
     attempts.value = {}
@@ -107,9 +126,9 @@ export function useSpecialistImport(input: ImportInputs) {
       delete submitted[slot]
     }
   }
-  // Trading away Zed can replace both slots with the new champion's loadout. Returning
-  // to Zed must recheck the client. Missing seats and disconnects are not trades. Keep
-  // prior hand-backs for the draft: only the user can reclaim a released slot.
+  // Trading the champion away can replace both slots with the new champion's loadout.
+  // Returning to it must recheck the client. Missing seats and disconnects are not trades.
+  // Keep prior hand-backs for the draft: only the user can reclaim a released slot.
   watch(
     () => {
       const session = league.champSelect.session
@@ -118,9 +137,12 @@ export function useSpecialistImport(input: ImportInputs) {
       return seat.championId
     },
     (champion) => {
-      if (champion && champion > 0 && champion !== 238) forgetLoadout()
+      if (!champion || champion <= 0) return
+      // Results obtained for one champion say nothing about what the client holds for another.
+      if (champion !== loadoutChampion) forgetLoadout()
+      loadoutChampion = champion
     },
-    { flush: 'sync' }
+    { flush: 'sync', immediate: true }
   )
   watch(
     [player, () => input.draft.value?.identity],
@@ -136,6 +158,7 @@ export function useSpecialistImport(input: ImportInputs) {
       owner = { player: id, identity }
       forgetLoadout()
       released.value = {}
+      setAside.clear()
     },
     { flush: 'sync', immediate: true }
   )
@@ -148,7 +171,7 @@ export function useSpecialistImport(input: ImportInputs) {
     },
     { flush: 'sync' }
   )
-  // Zed99's own content is in the slot (or may be): the general auto-config keeps out of it.
+  // The import's own content is in the slot (or may be): the general auto-config keeps out of it.
   function hold(slot: Slot) {
     if (!held.value[slot]) held.value = { ...held.value, [slot]: true }
     if (released.value[slot]) {
@@ -169,7 +192,12 @@ export function useSpecialistImport(input: ImportInputs) {
     if (!enabled.value.length) return null
     if (opponent?.reason === 'preview') return 'preview'
     if (!opponent) return 'lock'
-    if (!game || game.opponentId !== opponent.id) return 'noSample'
+    if (!game || game.opponentId !== opponent.id) {
+      // [lolps] Older pages of an on-demand history are still on their way and the game may be
+      // on one of them: nothing is said about this opponent yet. The end of the picks settles it.
+      const picking = league.champSelect.session?.timer?.phase !== 'FINALIZATION'
+      return history.filling && picking ? null : 'noSample'
+    }
     // A lane the player is only assumed to hold never writes to the client.
     if (draft.assumedLane) return 'lane'
     if (!reliableOpponent(draft, opponent, input.priors.value)) return 'prediction'
@@ -180,16 +208,17 @@ export function useSpecialistImport(input: ImportInputs) {
       !session ||
       !player.value ||
       !flow.gameData.queue.type ||
-      league.champSelect.disabledChampionIds.has(238)
+      league.champSelect.disabledChampionIds.has(draft.championId)
     )
       return 'client'
     const target = importTarget(draft, opponent, session, player.value)
     const hero = league.champSelect.currentChampion
-    if (!target || (hero && hero !== 238) || !canWriteDraft(session, flow, target)) return 'lock'
+    if (!target || (hero && hero !== draft.championId) || !canWriteDraft(session, flow, target))
+      return 'lock'
     const queue = flow.gameData.queue
     const presets = personal.settings.enabled
       ? hasPreset({
-          championId: 238,
+          championId: draft.championId,
           gameMode: queue.gameMode,
           queueType: queue.type,
           assignedPosition: target.seat
@@ -400,13 +429,13 @@ export function useSpecialistImport(input: ImportInputs) {
     { immediate: true }
   )
 
-  // [lolps] A slot stays reserved for Zed99 only while Zed99 can still deliver it. The reasons
-  // are decided for the lane opponent, so that browsing another matchup changes nothing.
+  // [lolps] A slot stays reserved for the import only while the import can still deliver it. The
+  // reasons are decided for the lane opponent, so that browsing another matchup changes nothing.
   const due = computed(() => {
     const draft = input.draft.value
     const result: Partial<Record<Slot, HandBack>> = {}
     if (!draft || !enabled.value.length) return result
-    // Slots still Zed99's to decide: not written by it, not handed back.
+    // Slots still the import's to decide: not written by it, not handed back.
     const open = enabled.value.filter((slot) => !held.value[slot] && !released.value[slot])
     const previewing = input.opponent.value?.reason === 'preview'
     const finalization = league.champSelect.session?.timer?.phase === 'FINALIZATION'
@@ -445,6 +474,7 @@ export function useSpecialistImport(input: ImportInputs) {
         record,
         conflict: record && !!history?.conflicts?.includes(game!.startedAt),
         refreshing: !!history?.refreshing,
+        filling: !!history?.filling,
         enemiesLocked: draft.ids.length === 5,
         finalization,
         writable: !!importable,
@@ -476,7 +506,7 @@ export function useSpecialistImport(input: ImportInputs) {
   )
   // [lolps] The card's own advice has to keep working. A slot handed back for an unknown lane or
   // an unsure opponent tells the user to choose one in the matchup panel. When they then do so
-  // by hand, Zed99 looks at that slot once more: it is reserved again at once, imported if that
+  // by hand, the import looks at that slot once more: it is reserved again at once, imported if that
   // is now possible, and otherwise handed back again for whatever is in the way now. A new
   // automatic guess never does this, and every other hand-back stays until 重新导入.
   watch(
@@ -484,15 +514,27 @@ export function useSpecialistImport(input: ImportInputs) {
     (next, previous) => {
       const chosen = chosenByHand(previous, next)
       if (!chosen.lane && !chosen.opponent) return
-      const kept = { ...released.value }
-      let revoked = false
-      for (const slot of slots) {
-        const reason = kept[slot]
-        if (!reason || !revokedByHand(reason, chosen)) continue
-        delete kept[slot]
-        revoked = true
+      // A set of hand-backs without the reasons this choice answers, or null if it has none.
+      const answered = (set: Partial<Record<Slot, HandBack>>) => {
+        const kept = { ...set }
+        let revoked = false
+        for (const slot of slots) {
+          const reason = kept[slot]
+          if (!reason || !revokedByHand(reason, chosen)) continue
+          delete kept[slot]
+          revoked = true
+        }
+        return revoked ? kept : null
       }
-      if (revoked) released.value = kept
+      const current = answered(released.value)
+      if (current) released.value = current
+      // What was unknown was the lane or the opponent, not the champion: the same choice answers
+      // the same hand-back of every other champion looked at in this champion select. Going back
+      // to one of them then finds those slots open, and the usual evaluation runs.
+      for (const [champion, set] of setAside) {
+        const kept = answered(set)
+        if (kept) setAside.set(champion, kept)
+      }
     },
     { flush: 'sync' }
   )
@@ -502,15 +544,17 @@ export function useSpecialistImport(input: ImportInputs) {
       [
         league.champSelect.session?.id ?? '',
         league.champSelect.session?.gameId ?? 0,
+        // The report is about this champion's slots and nobody else's.
+        subject.value,
         !!released.value.runes,
         !!released.value.spells,
         held.value
       ] as const,
-    ([sessionId, gameId, runes, spells, kept]) =>
-      handBackZed99({ sessionId, gameId, runes, spells }, kept),
+    ([sessionId, gameId, championId, runes, spells, kept]) =>
+      handBackSpecialist({ sessionId, gameId, championId, runes, spells }, kept),
     { immediate: true, flush: 'sync' }
   )
-  onScopeDispose(() => handBackZed99(null))
+  onScopeDispose(() => handBackSpecialist(null))
 
   const display = computed<ImportDisplay>(() => {
     const state = ready.value
@@ -554,8 +598,7 @@ export function useSpecialistImport(input: ImportInputs) {
     if (!draft || (!reason && !outcomes.length && !given.length)) return ''
     const game = input.featured.value
     const parts = [
-      `Import: game=${draft.identity.gameId ?? 'unknown'}`,
-      `lane=${draft.lane}${draft.assumedLane ? '(assumed)' : ''}`,
+      `Import: ${describeDraft(draft)}`,
       `opponent=${input.opponent.value?.id ?? 'none'}`
     ]
     if (reason) parts.push(`blocked=${reason}`)

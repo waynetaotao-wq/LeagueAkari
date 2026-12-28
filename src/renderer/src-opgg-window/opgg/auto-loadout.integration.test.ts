@@ -1,7 +1,12 @@
-import type { SpecialistGame, SpecialistHistory } from '@shared/shards/specialist-builds'
+import {
+  SPECIALIST_RUNE_PAGE,
+  type SpecialistGame,
+  type SpecialistHistory,
+  specialistFor
+} from '@shared/shards/specialist-builds'
 import type { MatchupPopulation } from '@shared/types/counter-intel'
 import axios from 'axios'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   KeepAlive,
   type Ref,
@@ -109,7 +114,8 @@ const renderer = createRenderer<any, any>({
   patchProp() {}
 })
 
-const MY_CHAMPION = 238
+/** The champion I hold: Zed, unless a test of the specialist card names another one. */
+let MY_CHAMPION = 238
 const OTHER_CHAMPION = 103
 /** How long a stand-in request to the main process or to the client takes. */
 const LATENCY_MS = 15
@@ -194,7 +200,7 @@ function createWorld(options: WorldOptions = {}) {
     /** The patches the data source has, newest first; the window follows the newest. */
     patches: ['16.18'],
     /** The champions the data source lists (for every mode and lane alike). */
-    listed: [MY_CHAMPION, OTHER_CHAMPION],
+    listed: [238, 61, OTHER_CHAMPION],
     /** The general build of the champion page; a refresh can bring other items. */
     coreItems: [6692, 3142],
     /** Opponents whose matchup sample the main process could not verify. */
@@ -438,7 +444,7 @@ function createWorld(options: WorldOptions = {}) {
     chat: { conversations: { championSelect: null as any } },
     gameData: {
       championName: (id: number) => `英雄 ${id}`,
-      champions: { 103: { name: '英雄 103' }, 238: { name: '英雄 238' } },
+      champions: { 61: { name: '英雄 61' }, 103: { name: '英雄 103' }, 238: { name: '英雄 238' } },
       summonerSpellName: (id: number) => `技能 ${id}`,
       // The client's current runes, items and spells: a build of the previous patch is checked
       // against them before it may be written automatically.
@@ -500,6 +506,16 @@ function createWorld(options: WorldOptions = {}) {
   // the length of a champion select as App.vue mounts it. Stand-ins: the public record the main
   // process would hand out (`zed99Games`) and, per test, the client's local interface.
   const zed99Games: SpecialistGame[] = []
+  // The record of a specialist a test names by its champion, and every champion whose
+  // history the card asked the main process for.
+  const specialistGames: Record<number, SpecialistGame[]> = {}
+  const historyRequests: number[] = []
+  // Every champion the card told the main process it no longer shows.
+  const leftChampions: number[] = []
+  // What the main process says about the state of a history besides its games, and the cards
+  // it tells that a history changed.
+  const specialistStatus: Partial<SpecialistHistory> = {}
+  const historyListeners: ((championId: number) => void)[] = []
   let zed99Card: ReturnType<typeof useSpecialist> | null = null
   const Zed99Card = defineComponent({
     setup() {
@@ -511,21 +527,31 @@ function createWorld(options: WorldOptions = {}) {
     setup() {
       // SpecialistBuildsRenderer, as far as the card calls it.
       Object.assign(shards, {
-        getHistory: async (): Promise<SpecialistHistory> => {
+        getHistory: async (championId: number): Promise<SpecialistHistory> => {
+          historyRequests.push(championId)
           await wait(LATENCY_MS)
           return {
             catalogue: null,
-            games: [...zed99Games],
+            // Every specialist has a record of its own. `zed99Games` is the record of the
+            // champion a test runs with, unless the test names records by champion.
+            games: [
+              ...(specialistGames[championId] ?? (championId === MY_CHAMPION ? zed99Games : []))
+            ],
             conflicts: [],
             refreshing: false,
             checkedAt: Date.now(),
             opgg: true,
             deeplol: true,
             unavailable: false,
-            partial: false
+            partial: false,
+            ...specialistStatus
           }
         },
-        onHistoryUpdated: () => () => {},
+        onHistoryUpdated: (fn: (championId: number) => void) => {
+          historyListeners.push(fn)
+          return () => {}
+        },
+        stopShowing: async (championId: number) => void leftChampions.push(championId),
         rememberDraft: async () => {}
       })
       return () =>
@@ -609,6 +635,13 @@ function createWorld(options: WorldOptions = {}) {
     /** With `zed99`: the games on the public record, and the Zed99 card while it is mounted. */
     zed99: {
       games: zed99Games,
+      records: specialistGames,
+      asked: historyRequests,
+      left: leftChampions,
+      /** Status the main process reports with every history, for example `filling`. */
+      status: specialistStatus,
+      /** The main process says that this champion's history changed. */
+      updated: (championId: number) => historyListeners.forEach((fn) => fn(championId)),
       get card() {
         return zed99Card!
       }
@@ -682,6 +715,7 @@ async function pressRefresh(game: World) {
 afterEach(() => {
   world?.unmount()
   world = null
+  MY_CHAMPION = 238
   vi.clearAllMocks()
   vi.useRealTimers()
 })
@@ -701,6 +735,9 @@ vi.mock('@renderer-shared/components/specialist-builds', async () => ({
 }))
 
 const ZED_GAME_ID = 101
+// Zed99, the first specialist, and one of those added with the registry: the card and its
+// hand-over to the general auto-config follow the same rules for both.
+const SUBJECTS = [specialistFor(238)!, specialistFor(61)!]
 const runeRow = (...perks: number[]) => ({ perks, type: 'kMixedRegularSplashable' })
 const shardRow = (...perks: number[]) => ({ perks, type: 'kStatMod' })
 /** The two rune trees of the draft catalogue, complete enough to check a page against. */
@@ -787,7 +824,11 @@ function zedClient(game: World) {
         if (url === '/lol-patch/v1/game-version') return response('16.24.1')
         if (url === '/lol-champ-select/v1/session') return response(game.lcs.champSelect.session)
         if (url === '/lol-champ-select/v1/session/my-selection')
-          return response({ cellId: 0, championId: 238, ...game.client.spells })
+          return response({
+            cellId: 0,
+            championId: game.lcs.champSelect.session.myTeam[0].championId,
+            ...game.client.spells
+          })
         if (url === '/lol-perks/v1/pages') return response(pages)
         if (url === '/lol-perks/v1/inventory')
           return response({ canAddCustomPage: true, isCustomPageCreationUnlocked: true })
@@ -807,14 +848,20 @@ function zedClient(game: World) {
           for (const page of pages) page.current = page.id === data
           return response(null)
         }
+        const written = pages.find((page) => url === `/lol-perks/v1/pages/${page.id}`)
+        if (method === 'put' && written) {
+          Object.assign(written, data, { isValid: true })
+          return response(written)
+        }
       }
-      throw Error(`Unexpected request of the Zed99 import: ${method} ${url}`)
+      throw Error(`Unexpected request of the specialist import: ${method} ${url}`)
     }
   })
   Object.assign(game.shards, { httpClient: http })
   return {
     http,
     writes,
+    pages,
     /** The name of the rune page that is active in the client. */
     currentPage: () => pages.find((page) => page.current)?.name
   }
@@ -832,7 +879,7 @@ function pushDraft(
   phase: 'BAN_PICK' | 'FINALIZATION' = 'BAN_PICK'
 ) {
   const next: any = draftSession(enemies, ZED_GAME_ID)
-  Object.assign(next.myTeam[0], { assignedPosition: lane, puuid: 'self' })
+  Object.assign(next.myTeam[0], { championId: MY_CHAMPION, assignedPosition: lane, puuid: 'self' })
   next.queueId = 420
   next.timer = { phase, adjustedTimeLeftInPhase: 20000, isInfinite: false }
   const picked = [next.myTeam[0], ...next.theirTeam.filter((seat: any) => seat.championId)]
@@ -990,31 +1037,38 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.writes().spells).toBe(1)
   })
 
-  it('uses only enabled personal presets and resolves each slot separately before Zed99 or the general build', async () => {
-    const game = open({ zed99: true })
-    const zed = zedClient(game)
-    game.zed99.games.push(zedGame(41, 'middle'))
-    game.personal.runesV2[238] = { 'ranked-default': {} }
-    game.personal.summonerSpells[238] = { 'ranked-middle': {} }
-    game.personal.enabled = true
-    game.opggStore.frontendSettings.autoZed99Runes = true
-    game.opggStore.frontendSettings.autoZed99Spells = true
-    await settle()
-    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
-    await settle()
-    expect(game.zed99.card.display.value.report).toEqual({ runes: 'personal', spells: 'personal' })
-    expect(zed.writes).toEqual([])
-    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+  it.each(SUBJECTS)(
+    'uses only enabled personal presets and resolves each slot separately before the import of $label or the general build',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push(zedGame(41, 'middle'))
+      game.personal.runesV2[championId] = { 'ranked-default': {} }
+      game.personal.summonerSpells[championId] = { 'ranked-middle': {} }
+      game.personal.enabled = true
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      await settle()
+      pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+      await settle()
+      expect(game.zed99.card.display.value.report).toEqual({
+        runes: 'personal',
+        spells: 'personal'
+      })
+      expect(zed.writes).toEqual([])
+      expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
 
-    game.leaveChampSelect()
-    await settle()
-    game.personal.enabled = false
-    game.opggStore.frontendSettings.autoZed99Runes = false
-    game.opggStore.frontendSettings.autoZed99Spells = false
-    game.enterRanked([], 202)
-    await settle()
-    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 2 })
-  })
+      game.leaveChampSelect()
+      await settle()
+      game.personal.enabled = false
+      game.opggStore.frontendSettings.autoZed99Runes = false
+      game.opggStore.frontendSettings.autoZed99Spells = false
+      game.enterRanked([], 202)
+      await settle()
+      expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 2 })
+    }
+  )
 
   it.each(['switch', 'account', 'spectator', 'disconnect', 'clock'])(
     'drops outstanding rune and spell writes after a change of %s during the client reads',
@@ -1192,9 +1246,14 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.client.spellWrites).toEqual([{ spell1Id: 14, spell2Id: 4 }])
   })
 
-  it.each(['lane', 'map'] as const)(
-    'reserves both Zed99 slots while the client is still supplying the %s',
-    async (late) => {
+  it.each(
+    SUBJECTS.flatMap(({ label, championId }) =>
+      (['lane', 'map'] as const).map((late) => [label, championId, late] as const)
+    )
+  )(
+    'reserves both slots for the import of %s (champion %i) while the client is still supplying the %s',
+    async (_label, championId, late) => {
+      MY_CHAMPION = championId
       const game = open({ zed99: true })
       const zed = zedClient(game)
       game.zed99.games.push({ ...zedGame(41, 'middle'), spells: [1, 12] })
@@ -1211,89 +1270,103 @@ describe('automatic loadout in one ranked champion select', () => {
       await settle()
       expect(game.writes().spells).toBe(0)
       expect(game.writes().runes).toBe(0)
-      expect(zed.currentPage()).toBe('[League Akari] Zed99')
+      expect(zed.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
       expect(game.client.spells).toEqual({ spell1Id: 1, spell2Id: 12 })
     }
   )
 
-  it('keeps the imported Zed99 page when the switch is turned off and Bz refreshes', async () => {
-    const game = open({ zed99: true })
-    const zed = zedClient(game)
-    game.zed99.games.push(zedGame(41, 'middle'))
-    game.opggStore.frontendSettings.autoZed99Runes = true
-    await settle()
-    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
-    await settle()
-    expect(zed.currentPage()).toBe('[League Akari] Zed99')
-    game.opggStore.frontendSettings.autoZed99Runes = false
-    game.emit('bz-guide-updated')
-    await settle()
-    expect(game.writes().runes).toBe(0)
-    expect(zed.writes).toHaveLength(2)
-  })
-
-  it('keeps the rune slot reserved when Zed99 is disabled after submitting its page', async () => {
-    const game = open({ zed99: true })
-    const zed = zedClient(game)
-    game.zed99.games.push(zedGame(41, 'middle'))
-    game.opggStore.frontendSettings.autoZed99Runes = true
-    const { http } = zed
-    const adapter = axios.getAdapter(http.defaults.adapter)
-    let answer!: () => void
-    const waiting = new Promise<void>((resolve) => (answer = resolve))
-    http.defaults.adapter = async (config) => {
-      const result = await adapter(config)
-      if (config.method === 'post') await waiting
-      return result
+  it.each(SUBJECTS)(
+    'keeps the imported page of $label when the switch is turned off and Bz refreshes',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push(zedGame(41, 'middle'))
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      await settle()
+      pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+      await settle()
+      expect(zed.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+      game.opggStore.frontendSettings.autoZed99Runes = false
+      game.emit('bz-guide-updated')
+      await settle()
+      expect(game.writes().runes).toBe(0)
+      expect(zed.writes).toHaveLength(2)
     }
-    await settle()
-    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
-    await settle()
-    expect(zed.writes).toEqual(['post /lol-perks/v1/pages'])
-    game.opggStore.frontendSettings.autoZed99Runes = false
-    await settle()
-    answer()
-    await settle()
-    expect(zed.writes).toEqual(['post /lol-perks/v1/pages'])
-    expect(game.writes().runes).toBe(0)
-  })
+  )
 
-  it('checks refreshed local resources if the Zed99 version check is still in flight', async () => {
-    const game = open({ zed99: true })
-    const zed = zedClient(game)
-    game.zed99.games.push({ ...zedGame(41, 'middle'), spells: [1, 12] })
-    game.opggStore.frontendSettings.autoZed99Runes = true
-    game.opggStore.frontendSettings.autoZed99Spells = true
-    const { http } = zed
-    const adapter = axios.getAdapter(http.defaults.adapter)
-    let answer!: () => void
-    const waiting = new Promise<void>((resolve) => (answer = resolve))
-    const version = vi.fn(() => waiting)
-    http.defaults.adapter = async (config) => {
-      if (config.url === '/lol-patch/v1/game-version') await version()
-      return adapter(config)
+  it.each(SUBJECTS)(
+    'keeps the rune slot reserved when the import of $label is disabled after submitting its page',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push(zedGame(41, 'middle'))
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      const { http } = zed
+      const adapter = axios.getAdapter(http.defaults.adapter)
+      let answer!: () => void
+      const waiting = new Promise<void>((resolve) => (answer = resolve))
+      http.defaults.adapter = async (config) => {
+        const result = await adapter(config)
+        if (config.method === 'post') await waiting
+        return result
+      }
+      await settle()
+      pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+      await settle()
+      expect(zed.writes).toEqual(['post /lol-perks/v1/pages'])
+      game.opggStore.frontendSettings.autoZed99Runes = false
+      await settle()
+      answer()
+      await settle()
+      expect(zed.writes).toEqual(['post /lol-perks/v1/pages'])
+      expect(game.writes().runes).toBe(0)
     }
-    await settle()
-    pushDraft(game, 'middle', [89, 22, 86, 41, 64])
-    await settle(420)
-    expect(version).toHaveBeenCalled()
-    const data = game.lcs.gameData
-    Object.assign(data, {
-      summonerSpells: {
-        ...data.summonerSpells,
-        1: { id: 1, gameModes: ['ARAM'], summonerLevel: 1 }
-      },
-      perkstyles: { styles: { ...ZED_STYLES, 8100: { ...ZED_STYLES[8100], allowedSubStyles: [] } } }
-    })
-    answer()
-    await settle(1000)
-    expect(zed.writes).toEqual([])
-    expect(game.zed99.card.display.value.handedBack).toEqual({
-      runes: 'invalid',
-      spells: 'invalid'
-    })
-    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
-  })
+  )
+
+  it.each(SUBJECTS)(
+    'checks refreshed local resources if the version check of the import of $label is still in flight',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open({ zed99: true })
+      const zed = zedClient(game)
+      game.zed99.games.push({ ...zedGame(41, 'middle'), spells: [1, 12] })
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      const { http } = zed
+      const adapter = axios.getAdapter(http.defaults.adapter)
+      let answer!: () => void
+      const waiting = new Promise<void>((resolve) => (answer = resolve))
+      const version = vi.fn(() => waiting)
+      http.defaults.adapter = async (config) => {
+        if (config.url === '/lol-patch/v1/game-version') await version()
+        return adapter(config)
+      }
+      await settle()
+      pushDraft(game, 'middle', [89, 22, 86, 41, 64])
+      await settle(420)
+      expect(version).toHaveBeenCalled()
+      const data = game.lcs.gameData
+      Object.assign(data, {
+        summonerSpells: {
+          ...data.summonerSpells,
+          1: { id: 1, gameModes: ['ARAM'], summonerLevel: 1 }
+        },
+        perkstyles: {
+          styles: { ...ZED_STYLES, 8100: { ...ZED_STYLES[8100], allowedSubStyles: [] } }
+        }
+      })
+      answer()
+      await settle(1000)
+      expect(zed.writes).toEqual([])
+      expect(game.zed99.card.display.value.handedBack).toEqual({
+        runes: 'invalid',
+        spells: 'invalid'
+      })
+      expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    }
+  )
 
   it('finishes an unchanged page only once when the guide refreshes during creation', async () => {
     const game = open()
@@ -1375,6 +1448,7 @@ describe('automatic loadout in one ranked champion select', () => {
     game.client.pages = [
       { ...editable, id: 2, name: 'Keep' },
       { ...editable, id: 3, name: '[League Akari] Zed99' },
+      { ...editable, id: 7, name: SPECIALIST_RUNE_PAGE },
       { ...editable, id: 4, name: '[League Akari] 英雄 238', quickPlayChampionIds: [238] },
       { ...editable, id: 6, name: '[League Akari] 英雄 103 - Keep this custom build' }
     ]
@@ -1384,7 +1458,13 @@ describe('automatic loadout in one ranked champion select', () => {
     game.opggStore.frontendSettings.autoZed99Runes = true
     game.enterRanked([])
     await settle()
-    game.context.handBackZed99({ sessionId: 'draft-101', gameId: 101, runes: true, spells: false })
+    game.context.handBackSpecialist({
+      sessionId: 'draft-101',
+      gameId: 101,
+      championId: MY_CHAMPION,
+      runes: true,
+      spells: false
+    })
     await settle()
     expect(perks.putPage).not.toHaveBeenCalled()
     expect(perks.putCurrentPage).not.toHaveBeenCalled()
@@ -1454,42 +1534,50 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
   })
 
-  it('leaves only the enabled mid Zed slots to Zed99 and resumes regular writes after a trade', async () => {
-    const game = open()
-    await settle()
-    game.opggStore.frontendSettings.autoZed99Runes = true
-    game.enterRanked([])
-    await settle()
-    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
-    game.opggStore.frontendSettings.autoZed99Spells = true
-    game.enemiesLocked([89, 22, 86, 41, 64])
-    await settle()
-    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 2 })
-    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
-    await settle()
-    expect(game.context.championId.value).toBe(OTHER_CHAMPION)
-    expect(game.writes().runes).toBe(1)
-    expect(game.writes().spells).toBe(2)
-  })
+  it.each(SUBJECTS)(
+    'leaves only the enabled slots to the import of $label in the mid lane and resumes regular writes after a trade',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open()
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      game.enterRanked([])
+      await settle()
+      expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      game.enemiesLocked([89, 22, 86, 41, 64])
+      await settle()
+      expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 2 })
+      game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+      await settle()
+      expect(game.context.championId.value).toBe(OTHER_CHAMPION)
+      expect(game.writes().runes).toBe(1)
+      expect(game.writes().spells).toBe(2)
+    }
+  )
 
-  it('leaves only the enabled top Zed slots to Zed99 and resumes regular writes after a trade', async () => {
-    const game = open()
-    await settle()
-    game.opggStore.frontendSettings.autoZed99Runes = true
-    game.assignLane('top')
-    game.enterRanked([])
-    await settle()
-    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
-    game.opggStore.frontendSettings.autoZed99Spells = true
-    game.enemiesLocked([89, 22, 86, 41, 64])
-    await settle()
-    expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 2 })
-    game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
-    await settle()
-    expect(game.context.championId.value).toBe(OTHER_CHAMPION)
-    expect(game.writes().runes).toBe(1)
-    expect(game.writes().spells).toBe(2)
-  })
+  it.each(SUBJECTS)(
+    'leaves only the enabled slots to the import of $label in the top lane and resumes regular writes after a trade',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open()
+      await settle()
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      game.assignLane('top')
+      game.enterRanked([])
+      await settle()
+      expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      game.enemiesLocked([89, 22, 86, 41, 64])
+      await settle()
+      expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 2 })
+      game.lcs.champSelect.session.myTeam[0].championId = OTHER_CHAMPION
+      await settle()
+      expect(game.context.championId.value).toBe(OTHER_CHAMPION)
+      expect(game.writes().runes).toBe(1)
+      expect(game.writes().spells).toBe(2)
+    }
+  )
 
   it.each([
     ['not running', false],
@@ -1521,247 +1609,448 @@ describe('automatic loadout in one ranked champion select', () => {
     }
   )
 
-  it('writes a slot once when Zed99 hands it back, and never one Zed99 keeps or takes again', async () => {
-    const game = open()
-    await settle()
-    game.opggStore.frontendSettings.autoZed99Runes = true
-    game.opggStore.frontendSettings.autoZed99Spells = true
-    game.assignLane('top')
-    game.enterRanked([])
-    await settle()
-    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
-
-    const draft = { sessionId: 'draft-101', gameId: 101 }
-    // A report about some other champion select is not about this one.
-    game.context.handBackZed99({ sessionId: 'draft-999', gameId: 999, runes: true, spells: true })
-    await settle()
-    expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
-
-    game.context.handBackZed99({ ...draft, runes: true, spells: false })
-    await settle()
-    expect(game.writes()).toEqual({ runes: 1, spells: 0, items: 1 })
-    expect(game.runePages()).toEqual(['general'])
-    // The same report and the same session again: nothing is written twice.
-    game.context.handBackZed99({ ...draft, runes: true, spells: false })
-    game.enterRanked([])
-    await settle()
-    expect(game.writes()).toEqual({ runes: 1, spells: 0, items: 1 })
-
-    // The user imports the runes by hand after all: Zed99 holds them from here on. The spells
-    // are handed back instead. A matchup build that arrives now no longer reaches the runes.
-    game.context.handBackZed99({ ...draft, runes: false, spells: true })
-    await settle()
-    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
-    game.enemiesLocked([89, 22, 86, 41, 64])
-    await settle()
-    expect(game.runePages()).toEqual(['general'])
-    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 2 })
-  })
-
-  describe.each(['middle', 'top'])('with the Zed99 card deciding for a %s Zed', (lane) => {
-    // Stands in for the client's local interface as the Zed99 import uses it: any call is a write
-    // or a read that Zed99 should not be making in these champion selects.
-    const lcu = () => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() })
-    const used = (http: ReturnType<typeof lcu>) =>
-      Object.values(http).reduce((sum, call) => sum + call.mock.calls.length, 0)
-
-    it('gives the runes to the regular writes once Zed99 has no game against the lane opponent', async () => {
-      const game = open({ zed99: true })
-      const http = lcu()
-      Object.assign(game.shards, { httpClient: http })
+  it.each(SUBJECTS)(
+    'writes a slot once when the import of $label hands it back, and never one it keeps or takes again',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open()
       await settle()
       game.opggStore.frontendSettings.autoZed99Runes = true
-      game.assignLane(lane)
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      game.assignLane('top')
       game.enterRanked([])
       await settle()
-      // No opponent yet: Zed99 may still deliver, so the runes wait.
-      expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
+      expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
 
-      // The enemy of my lane locks in and the client names its seat. Zed99 never met it.
-      const push = () => {
-        game.enemiesLocked([89, 22, 86])
-        game.lcs.champSelect.session.theirTeam[2].assignedPosition = lane
-      }
-      push()
+      const draft = { sessionId: 'draft-101', gameId: 101, championId }
+      // A report about some other champion select is not about this one.
+      game.context.handBackSpecialist({
+        ...draft,
+        sessionId: 'draft-999',
+        gameId: 999,
+        runes: true,
+        spells: true
+      })
       await settle()
-      expect(game.writes().runes).toBe(1)
-      for (let again = 0; again < 3; again++) {
+      expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+      // Nor is a report made for another champion in this champion select.
+      game.context.handBackSpecialist({
+        ...draft,
+        championId: OTHER_CHAMPION,
+        runes: true,
+        spells: true
+      })
+      await settle()
+      expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 1 })
+
+      game.context.handBackSpecialist({ ...draft, runes: true, spells: false })
+      await settle()
+      expect(game.writes()).toEqual({ runes: 1, spells: 0, items: 1 })
+      expect(game.runePages()).toEqual(['general'])
+      // The same report and the same session again: nothing is written twice.
+      game.context.handBackSpecialist({ ...draft, runes: true, spells: false })
+      game.enterRanked([])
+      await settle()
+      expect(game.writes()).toEqual({ runes: 1, spells: 0, items: 1 })
+
+      // The user imports the runes by hand after all: Zed99 holds them from here on. The spells
+      // are handed back instead. A matchup build that arrives now no longer reaches the runes.
+      game.context.handBackSpecialist({ ...draft, runes: false, spells: true })
+      await settle()
+      expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+      game.enemiesLocked([89, 22, 86, 41, 64])
+      await settle()
+      expect(game.runePages()).toEqual(['general'])
+      expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 2 })
+    }
+  )
+
+  describe.each(SUBJECTS)('with the card of $label', ({ championId }) => {
+    beforeEach(() => {
+      MY_CHAMPION = championId
+    })
+    describe.each(['middle', 'top'])('deciding for the %s lane', (lane) => {
+      // Stands in for the client's local interface as the Zed99 import uses it: any call is a write
+      // or a read that Zed99 should not be making in these champion selects.
+      const lcu = () => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() })
+      const used = (http: ReturnType<typeof lcu>) =>
+        Object.values(http).reduce((sum, call) => sum + call.mock.calls.length, 0)
+
+      it('gives the runes to the regular writes once Zed99 has no game against the lane opponent', async () => {
+        const game = open({ zed99: true })
+        const http = lcu()
+        Object.assign(game.shards, { httpClient: http })
+        await settle()
+        game.opggStore.frontendSettings.autoZed99Runes = true
+        game.assignLane(lane)
+        game.enterRanked([])
+        await settle()
+        // No opponent yet: Zed99 may still deliver, so the runes wait.
+        expect(game.writes()).toEqual({ runes: 0, spells: 1, items: 1 })
+
+        // The enemy of my lane locks in and the client names its seat. Zed99 never met it.
+        const push = () => {
+          game.enemiesLocked([89, 22, 86])
+          game.lcs.champSelect.session.theirTeam[2].assignedPosition = lane
+        }
         push()
         await settle()
-      }
-      expect(game.writes().runes).toBe(1)
-      expect(used(http)).toBe(0)
-    })
+        expect(game.writes().runes).toBe(1)
+        for (let again = 0; again < 3; again++) {
+          push()
+          await settle()
+        }
+        expect(game.writes().runes).toBe(1)
+        expect(used(http)).toBe(0)
+      })
 
-    it('keeps the runes for Zed99 until the fifth enemy locks without a certain opponent, then writes them once', async () => {
-      const game = open({ zed99: true })
-      const http = lcu()
-      Object.assign(game.shards, { httpClient: http })
-      await settle()
-      game.opggStore.frontendSettings.autoZed99Runes = true
-      game.assignLane(lane)
-      game.enterRanked([])
-      await settle()
-      for (const enemies of [[89], [89, 22], [89, 22, 41], [89, 22, 41, 64]]) {
-        game.enemiesLocked(enemies)
+      it('keeps the runes for Zed99 until the fifth enemy locks without a certain opponent, then writes them once', async () => {
+        const game = open({ zed99: true })
+        const http = lcu()
+        Object.assign(game.shards, { httpClient: http })
         await settle()
-        expect(game.writes().runes).toBe(0)
-      }
-      // Champion 999 is unknown to the role statistics: no prediction may be written for.
-      game.enemiesLocked([89, 22, 41, 64, 999])
-      await settle()
-      expect(game.writes().runes).toBe(1)
-      for (let again = 0; again < 3; again++) {
+        game.opggStore.frontendSettings.autoZed99Runes = true
+        game.assignLane(lane)
+        game.enterRanked([])
+        await settle()
+        for (const enemies of [[89], [89, 22], [89, 22, 41], [89, 22, 41, 64]]) {
+          game.enemiesLocked(enemies)
+          await settle()
+          expect(game.writes().runes).toBe(0)
+        }
+        // Champion 999 is unknown to the role statistics: no prediction may be written for.
         game.enemiesLocked([89, 22, 41, 64, 999])
         await settle()
-      }
-      expect(game.writes().runes).toBe(1)
-      expect(used(http)).toBe(0)
-    })
+        expect(game.writes().runes).toBe(1)
+        for (let again = 0; again < 3; again++) {
+          game.enemiesLocked([89, 22, 41, 64, 999])
+          await settle()
+        }
+        expect(game.writes().runes).toBe(1)
+        expect(used(http)).toBe(0)
+      })
 
-    // From here on Zed99 has met the enemy of my lane, and `zedClient` is the client as its
-    // import sees it. With these five enemies the mid laner is 41 and the top laner 86.
-    const ENEMIES = [89, 22, 86, 41, 64]
-    const opponent = lane === 'middle' ? 41 : 86
-    const ZED_PAGE = ['post /lol-perks/v1/pages', 'put /lol-perks/v1/currentpage']
+      // From here on Zed99 has met the enemy of my lane, and `zedClient` is the client as its
+      // import sees it. With these five enemies the mid laner is 41 and the top laner 86.
+      const ENEMIES = [89, 22, 86, 41, 64]
+      const opponent = lane === 'middle' ? 41 : 86
+      const ZED_PAGE = ['post /lol-perks/v1/pages', 'put /lol-perks/v1/currentpage']
 
-    it('gives the runes to the regular writes when a preview in the card is still on as the picks end', async () => {
-      const game = open({ zed99: true })
-      const zed = zedClient(game)
-      game.zed99.games.push(zedGame(opponent, lane))
-      await settle()
-      game.opggStore.frontendSettings.autoZed99Runes = true
-      pushDraft(game, lane, ENEMIES.slice(0, 1))
-      await settle()
-      // The user looks at another enemy in the card's own list and leaves it there.
-      game.zed99.card.manual.value = 89
-      for (let locked = 2; locked <= 5; locked++) {
-        pushDraft(game, lane, ENEMIES.slice(0, locked))
+      it('gives the runes to the regular writes when a preview in the card is still on as the picks end', async () => {
+        const game = open({ zed99: true })
+        const zed = zedClient(game)
+        game.zed99.games.push(zedGame(opponent, lane))
         await settle()
-      }
-      // The lane opponent is certain and on record: the runes are still Zed99's, nobody wrote.
-      expect(game.zed99.card.display.value.reason).toBe('preview')
-      expect(game.zed99.card.display.value.handedBack).toEqual({})
-      expect(game.writes().runes).toBe(0)
+        game.opggStore.frontendSettings.autoZed99Runes = true
+        pushDraft(game, lane, ENEMIES.slice(0, 1))
+        await settle()
+        // The user looks at another enemy in the card's own list and leaves it there.
+        game.zed99.card.manual.value = 89
+        for (let locked = 2; locked <= 5; locked++) {
+          pushDraft(game, lane, ENEMIES.slice(0, locked))
+          await settle()
+        }
+        // The lane opponent is certain and on record: the runes are still Zed99's, nobody wrote.
+        expect(game.zed99.card.display.value.reason).toBe('preview')
+        expect(game.zed99.card.display.value.handedBack).toEqual({})
+        expect(game.writes().runes).toBe(0)
 
-      pushDraft(game, lane, ENEMIES, 'FINALIZATION')
-      await settle()
-      expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'preview' })
-      expect(game.runePages()).toEqual([`vs ${opponent}`])
-      // Ending the preview afterwards changes nothing by itself.
-      game.zed99.card.manual.value = 0
-      for (let again = 0; again < 3; again++) {
         pushDraft(game, lane, ENEMIES, 'FINALIZATION')
         await settle()
-      }
-      expect(game.runePages()).toEqual([`vs ${opponent}`])
-      expect(zed.writes).toEqual([])
-    })
+        expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'preview' })
+        expect(game.runePages()).toEqual([`vs ${opponent}`])
+        // Ending the preview afterwards changes nothing by itself.
+        game.zed99.card.manual.value = 0
+        for (let again = 0; again < 3; again++) {
+          pushDraft(game, lane, ENEMIES, 'FINALIZATION')
+          await settle()
+        }
+        expect(game.runePages()).toEqual([`vs ${opponent}`])
+        expect(zed.writes).toEqual([])
+      })
 
-    it('waits for role statistics that are still on their way instead of giving the runes away', async () => {
-      const game = open({ zed99: true })
-      const zed = zedClient(game)
-      game.zed99.games.push(zedGame(opponent, lane))
-      // This time the main process is slow with the role statistics: its answer is still on its
-      // way when the champion select, with all five enemies locked, is already running.
-      let answer!: () => void
-      const answered = new Promise<void>((resolve) => (answer = resolve))
-      const call = game.shards.call
-      game.shards.call = vi.fn(async (...request: Parameters<typeof call>) => {
-        if (request[1] === 'counterIntel/rolePriors') await answered
-        return call(...request)
-      }) as typeof call
-      await settle()
-      game.opggStore.frontendSettings.autoZed99Runes = true
-      pushDraft(game, lane, ENEMIES)
-      await settle()
-      // Nobody can name the opponent yet. The runes are not given away over that.
-      expect(game.zed99.card.display.value.handedBack).toEqual({})
-      expect(game.writes().runes).toBe(0)
-      expect(zed.writes).toEqual([])
-
-      // The main process answers from now on, and the client goes on pushing the session as it
-      // does every second (the widget asks again on a push when an answer came too late for it).
-      answer()
-      for (let again = 0; again < 2; again++) {
+      it('waits for role statistics that are still on their way instead of giving the runes away', async () => {
+        const game = open({ zed99: true })
+        const zed = zedClient(game)
+        game.zed99.games.push(zedGame(opponent, lane))
+        // This time the main process is slow with the role statistics: its answer is still on its
+        // way when the champion select, with all five enemies locked, is already running.
+        let answer!: () => void
+        const answered = new Promise<void>((resolve) => (answer = resolve))
+        const call = game.shards.call
+        game.shards.call = vi.fn(async (...request: Parameters<typeof call>) => {
+          if (request[1] === 'counterIntel/rolePriors') await answered
+          return call(...request)
+        }) as typeof call
         await settle()
+        game.opggStore.frontendSettings.autoZed99Runes = true
         pushDraft(game, lane, ENEMIES)
-      }
-      await settle()
-      expect(zed.writes).toEqual(ZED_PAGE)
-      expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
-      expect(game.zed99.card.display.value.handedBack).toEqual({})
-      expect(game.writes().runes).toBe(0)
-    })
-
-    it('takes the runes back when the user then names the opponent in the widget, and nothing is written twice', async () => {
-      const game = open({ zed99: true })
-      const zed = zedClient(game)
-      game.zed99.games.push(zedGame(41, lane))
-      await settle()
-      game.opggStore.frontendSettings.autoZed99Runes = true
-      // Champion 999 is unknown to the role statistics: the opponent stays a guess to the end.
-      const unsure = [89, 22, 41, 64, 999]
-      for (let locked = 0; locked <= 5; locked++) {
-        pushDraft(game, lane, unsure.slice(0, locked))
         await settle()
-      }
-      expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'prediction' })
-      expect(game.runePages()).toEqual(['general'])
-      expect(zed.writes).toEqual([])
-      const items = game.writes().items
+        // Nobody can name the opponent yet. The runes are not given away over that.
+        expect(game.zed99.card.display.value.handedBack).toEqual({})
+        expect(game.writes().runes).toBe(0)
+        expect(zed.writes).toEqual([])
 
-      // What the status line advised: the user names the opponent in the widget.
-      game.widget.updateManualTarget(41)
-      await settle()
-      expect(zed.writes).toEqual(ZED_PAGE)
-      expect(zed.currentPage()).toBe('[League Akari] Zed99')
-      expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
-      expect(game.zed99.card.display.value.handedBack).toEqual({})
-      // The widget's matchup build against 41 arrived and its items were written. Its runes
-      // were not: that slot is Zed99's again.
-      expect(game.requested('counterIntel/matchupBuild')).toContain(41)
-      expect(game.writes().items).toBe(items + 1)
-      expect(game.runePages()).toEqual(['general'])
-
-      await pressRefresh(game)
-      pushDraft(game, lane, unsure, 'FINALIZATION')
-      await settle(1200)
-      expect(game.runePages()).toEqual(['general'])
-      expect(zed.writes).toEqual(ZED_PAGE)
-      expect(zed.currentPage()).toBe('[League Akari] Zed99')
-    })
-
-    it('takes the runes back when the user chooses the lane in the widget of a draft without assigned lanes', async () => {
-      const game = open({ zed99: true })
-      const zed = zedClient(game)
-      game.zed99.games.push(zedGame(opponent, lane))
-      await settle()
-      game.opggStore.frontendSettings.autoZed99Runes = true
-      for (let locked = 0; locked <= 5; locked++) {
-        pushDraft(game, '', ENEMIES.slice(0, locked))
+        // The main process answers from now on, and the client goes on pushing the session as it
+        // does every second (the widget asks again on a push when an answer came too late for it).
+        answer()
+        for (let again = 0; again < 2; again++) {
+          await settle()
+          pushDraft(game, lane, ENEMIES)
+        }
         await settle()
-      }
-      // No lane is known: Zed99 imports nothing and the runes follow the general rules.
-      expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'lane' })
-      expect(game.runePages()).toEqual(['general'])
-      expect(zed.writes).toEqual([])
+        expect(zed.writes).toEqual(ZED_PAGE)
+        expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+        expect(game.zed99.card.display.value.handedBack).toEqual({})
+        expect(game.writes().runes).toBe(0)
+      })
 
-      game.widget.updateManualLane(lane)
-      await settle()
-      expect(zed.writes).toEqual(ZED_PAGE)
-      expect(zed.currentPage()).toBe('[League Akari] Zed99')
-      expect(game.zed99.card.display.value.handedBack).toEqual({})
-      // The widget found the opponent of that lane and asked for its build; the runes stay out.
-      expect(game.requested('counterIntel/matchupBuild')).toContain(opponent)
-      expect(game.runePages()).toEqual(['general'])
-      for (let again = 0; again < 3; again++) {
-        pushDraft(game, '', ENEMIES, 'FINALIZATION')
+      it('takes the runes back when the user then names the opponent in the widget, and nothing is written twice', async () => {
+        const game = open({ zed99: true })
+        const zed = zedClient(game)
+        game.zed99.games.push(zedGame(41, lane))
         await settle()
-      }
-      expect(game.runePages()).toEqual(['general'])
-      expect(zed.writes).toEqual(ZED_PAGE)
+        game.opggStore.frontendSettings.autoZed99Runes = true
+        // Champion 999 is unknown to the role statistics: the opponent stays a guess to the end.
+        const unsure = [89, 22, 41, 64, 999]
+        for (let locked = 0; locked <= 5; locked++) {
+          pushDraft(game, lane, unsure.slice(0, locked))
+          await settle()
+        }
+        expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'prediction' })
+        expect(game.runePages()).toEqual(['general'])
+        expect(zed.writes).toEqual([])
+        const items = game.writes().items
+
+        // What the status line advised: the user names the opponent in the widget.
+        game.widget.updateManualTarget(41)
+        await settle()
+        expect(zed.writes).toEqual(ZED_PAGE)
+        expect(zed.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+        expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+        expect(game.zed99.card.display.value.handedBack).toEqual({})
+        // The widget's matchup build against 41 arrived and its items were written. Its runes
+        // were not: that slot is Zed99's again.
+        expect(game.requested('counterIntel/matchupBuild')).toContain(41)
+        expect(game.writes().items).toBe(items + 1)
+        expect(game.runePages()).toEqual(['general'])
+
+        await pressRefresh(game)
+        pushDraft(game, lane, unsure, 'FINALIZATION')
+        await settle(1200)
+        expect(game.runePages()).toEqual(['general'])
+        expect(zed.writes).toEqual(ZED_PAGE)
+        expect(zed.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+      })
+
+      it('takes the runes back when the user chooses the lane in the widget of a draft without assigned lanes', async () => {
+        const game = open({ zed99: true })
+        const zed = zedClient(game)
+        game.zed99.games.push(zedGame(opponent, lane))
+        await settle()
+        game.opggStore.frontendSettings.autoZed99Runes = true
+        for (let locked = 0; locked <= 5; locked++) {
+          pushDraft(game, '', ENEMIES.slice(0, locked))
+          await settle()
+        }
+        // No lane is known: Zed99 imports nothing and the runes follow the general rules.
+        expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'lane' })
+        expect(game.runePages()).toEqual(['general'])
+        expect(zed.writes).toEqual([])
+
+        game.widget.updateManualLane(lane)
+        await settle()
+        expect(zed.writes).toEqual(ZED_PAGE)
+        expect(zed.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+        expect(game.zed99.card.display.value.handedBack).toEqual({})
+        // The widget found the opponent of that lane and asked for its build; the runes stay out.
+        expect(game.requested('counterIntel/matchupBuild')).toContain(opponent)
+        expect(game.runePages()).toEqual(['general'])
+        for (let again = 0; again < 3; again++) {
+          pushDraft(game, '', ENEMIES, 'FINALIZATION')
+          await settle()
+        }
+        expect(game.runePages()).toEqual(['general'])
+        expect(zed.writes).toEqual(ZED_PAGE)
+      })
     })
+  })
+
+  // ---- Which champion the card is for ----
+  const FIVE = [89, 22, 86, 41, 64]
+
+  it('does nothing for a champion without a specialist, whatever the two switches say', async () => {
+    MY_CHAMPION = OTHER_CHAMPION
+    const game = open({ zed99: true })
+    const lcu = zedClient(game)
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    game.opggStore.frontendSettings.autoZed99Spells = true
+    await settle()
+    pushDraft(game, 'middle', [])
+    await settle()
+    // Nothing was held back for the card: the general build is in the client from the start.
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    pushDraft(game, 'middle', FIVE)
+    await settle()
+    pushDraft(game, 'middle', FIVE, 'FINALIZATION')
+    await settle()
+    // No card, nobody's games asked for, nothing written by the import.
+    expect(game.zed99.card.visible.value).toBe(false)
+    expect(game.zed99.card.specialist.value).toBeNull()
+    expect(game.zed99.asked).toEqual([])
+    expect(game.zed99.left).toEqual([])
+    expect(lcu.writes).toEqual([])
+    // The matchup build followed as for any champion.
+    expect(game.runePages()).toEqual(['general', 'vs 41'])
+    expect(game.writes()).toEqual({ runes: 2, spells: 1, items: 2 })
+  })
+
+  it('follows a trade between two champions that have a specialist, and then to one that has none', async () => {
+    const game = open({ zed99: true })
+    const lcu = zedClient(game)
+    const [first, second] = SUBJECTS
+    game.zed99.records[first.championId] = [zedGame(41, 'middle')]
+    // The second specialist met the same opponent with another keystone and other runes.
+    const other = [8128, 8139, 8143, 8106, 8210, 8999, 5008, 5008, 5011]
+    game.zed99.records[second.championId] = [
+      {
+        ...zedGame(41, 'middle'),
+        keystone: 8128,
+        runes: { primary: other.slice(0, 4), secondary: other.slice(4, 6), shards: other.slice(6) }
+      }
+    ]
+    // The choice saved while Zed99 was the only specialist: runes on, spells off.
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    await settle()
+
+    MY_CHAMPION = first.championId
+    pushDraft(game, 'middle', FIVE)
+    await settle()
+    expect(game.zed99.card.specialist.value).toBe(first)
+    expect(lcu.writes).toEqual(['post /lol-perks/v1/pages', 'put /lol-perks/v1/currentpage'])
+    expect(lcu.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+
+    // Traded to the second champion: its own specialist's game goes into the same page.
+    MY_CHAMPION = second.championId
+    pushDraft(game, 'middle', FIVE)
+    await settle(1200)
+    expect(game.zed99.card.specialist.value).toBe(second)
+    expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+    expect(lcu.writes.slice(2)).toEqual(['put /lol-perks/v1/pages/9'])
+    expect(lcu.pages).toHaveLength(2)
+    expect(lcu.pages[1]).toMatchObject({
+      name: SPECIALIST_RUNE_PAGE,
+      current: true,
+      selectedPerkIds: other
+    })
+    // The runes of neither champion were written by the general auto-config.
+    expect(game.writes().runes).toBe(0)
+    // Each account was asked for only while its champion was held.
+    expect([...new Set(game.zed99.asked)]).toEqual([first.championId, second.championId])
+
+    // Traded to a champion without a specialist: the general auto-config takes the runes.
+    MY_CHAMPION = OTHER_CHAMPION
+    pushDraft(game, 'middle', FIVE)
+    await settle(1200)
+    expect(game.zed99.card.visible.value).toBe(false)
+    expect(game.writes().runes).toBe(1)
+    expect(game.runePages()).toEqual(['vs 41'])
+    // The window said that the second champion is no longer shown, so that a reading of its
+    // account can end. Nothing is said for Zed99, which is read ahead.
+    expect(game.zed99.left).toEqual([second.championId])
+    expect(lcu.writes).toHaveLength(3)
+    expect([...new Set(game.zed99.asked)]).toEqual([first.championId, second.championId])
+  })
+
+  it('tells the main process when the card of an on-demand champion is no longer shown, and never for Zed99', async () => {
+    const game = open({ zed99: true })
+    zedClient(game)
+    const [first, second] = SUBJECTS
+    await settle()
+    // Zed99 is read ahead whatever is shown: hiding its card is not reported.
+    MY_CHAMPION = first.championId
+    pushDraft(game, 'middle', FIVE)
+    await settle()
+    expect(game.zed99.card.visible.value).toBe(true)
+    game.windowStore.show = false
+    await settle()
+    expect(game.zed99.card.visible.value).toBe(false)
+    game.windowStore.show = true
+    await settle()
+    expect(game.zed99.left).toEqual([])
+
+    // A champion whose account is read on demand. Trading away from Zed99 reports nothing.
+    MY_CHAMPION = second.championId
+    pushDraft(game, 'middle', FIVE)
+    await settle()
+    expect(game.zed99.card.specialist.value).toBe(second)
+    expect(game.zed99.left).toEqual([])
+    // The window is hidden…
+    game.windowStore.show = false
+    await settle()
+    expect(game.zed99.left).toEqual([second.championId])
+    game.windowStore.show = true
+    await settle()
+    // …or minimised…
+    game.windowStore.status = 'minimized'
+    await settle()
+    expect(game.zed99.left).toEqual([second.championId, second.championId])
+    game.windowStore.status = 'normal'
+    await settle()
+    expect(game.zed99.card.visible.value).toBe(true)
+    // …or champion select is left.
+    game.leaveChampSelect()
+    await settle()
+    expect(game.zed99.left).toEqual([second.championId, second.championId, second.championId])
+  })
+
+  it('keeps the slots while the record of an on-demand champion is still being filled in, and imports the game an older page brings', async () => {
+    const game = open({ zed99: true })
+    const lcu = zedClient(game)
+    const [, second] = SUBJECTS
+    // The newest page holds no game against the lane opponent. Older pages are on their way.
+    game.zed99.records[second.championId] = []
+    game.zed99.status.filling = true
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    await settle()
+    MY_CHAMPION = second.championId
+    pushDraft(game, 'middle', FIVE)
+    await settle(5000)
+    // The runes are still the card's to decide: the general auto-config has not written them,
+    // and the card does not say that there is no such game.
+    expect(game.zed99.card.display.value).toMatchObject({ handedBack: {}, report: {} })
+    expect(game.zed99.card.display.value.reason).toBeUndefined()
+    expect(game.writes().runes).toBe(0)
+    expect(lcu.writes).toEqual([])
+    // The third page brings a game against that opponent.
+    game.zed99.records[second.championId] = [zedGame(41, 'middle')]
+    game.zed99.updated(second.championId)
+    await settle(1200)
+    expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+    expect(lcu.writes).toEqual(['post /lol-perks/v1/pages', 'put /lol-perks/v1/currentpage'])
+    expect(lcu.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+    // Nobody pressed 重新导入, and the general auto-config never wrote the runes.
+    expect(game.writes().runes).toBe(0)
+  })
+
+  it('gives the slots back when the picks end while the record is still being filled in', async () => {
+    const game = open({ zed99: true })
+    const lcu = zedClient(game)
+    const [, second] = SUBJECTS
+    game.zed99.records[second.championId] = []
+    game.zed99.status.filling = true
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    await settle()
+    MY_CHAMPION = second.championId
+    pushDraft(game, 'middle', FIVE)
+    await settle(5000)
+    expect(game.writes().runes).toBe(0)
+    // The picks are over. The general auto-config gets the runes while there is time to write.
+    pushDraft(game, 'middle', FIVE, 'FINALIZATION')
+    await settle(1200)
+    expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'noSample' })
+    expect(game.writes().runes).toBe(1)
+    expect(lcu.writes).toEqual([])
   })
 
   it('writes the general build once and the verified matchup once while enemies lock in', async () => {

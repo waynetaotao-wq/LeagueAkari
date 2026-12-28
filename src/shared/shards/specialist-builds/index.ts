@@ -1,5 +1,7 @@
 import { LANE_ORDER, type LaneName } from '@shared/utils/lane-assignment'
 
+export * from './registry'
+
 export const SPECIALIST_BUILDS_MAIN_NAMESPACE = 'specialist-builds-main'
 
 export type SpecialistLane = LaneName
@@ -16,6 +18,8 @@ export function specialistLane(value: unknown): SpecialistLane | null {
 /** Local, match-scoped viewing state. Never sent to either history provider. */
 export interface SpecialistMatch {
   gameId: number
+  /** The local player's champion: one that has a specialist. */
+  championId: number
   enemies: number[]
   /** The local player's lane in this game. Null while the client names none. */
   lane: SpecialistLane | null
@@ -88,6 +92,21 @@ export interface SpecialistHistory {
   partial: boolean
   /** Provider disagreement for these specific games. Display only until resolved. */
   conflicts?: number[]
+  /**
+   * Set while a history that is read on demand is not yet as deep as it gets while its champion
+   * stays shown: older pages are still on their way, so a game that is not in it may be on one
+   * of them. Never set for a history that is read ahead (Zed99).
+   */
+  filling?: boolean
+}
+
+/**
+ * Whether a history may still bring a game it does not hold: no answer yet, a reading under
+ * way, or older pages on their way. Until this is false the card says that it is reading, not
+ * that there is no game against the opponent.
+ */
+export function historyPending(history: SpecialistHistory | null) {
+  return !history || history.refreshing || !!history.filling
 }
 
 export type SpecialistHistoryUpdate = Omit<SpecialistHistory, 'catalogue' | 'games'> & {

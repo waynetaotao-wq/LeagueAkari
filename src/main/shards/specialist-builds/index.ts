@@ -10,15 +10,14 @@ import { LoggerFactoryMain } from '../logger-factory'
 import { MobxUtilsMain } from '../mobx-utils'
 import { NetworkMain } from '../network'
 import { WindowManagerMain } from '../window-manager'
-import { HistoryCacheLoader } from './history-cache'
-import { SpecialistHistoryController } from './history-controller'
+import { SpecialistHistories } from './history-controller'
 import { registerSpecialistBuildsIpc } from './ipc-handlers'
 import { SpecialistMatchController } from './match-controller'
 
 @Shard(SpecialistBuildsMain.id)
 export class SpecialistBuildsMain implements IAkariShardInitDispose {
   static id = SPECIALIST_BUILDS_MAIN_NAMESPACE
-  private readonly _history: SpecialistHistoryController
+  private readonly _histories: SpecialistHistories
   private readonly _match: SpecialistMatchController
   private readonly _enabled: () => boolean
 
@@ -35,14 +34,14 @@ export class SpecialistBuildsMain implements IAkariShardInitDispose {
     this._match = new SpecialistMatchController((message) => logger.info(message))
     this._enabled = () =>
       windows.opggWindow.settings.enabled && sources.state.availability.sources.opgg.enabled
-    this._history = new SpecialistHistoryController({
+    // One history and one cache file per specialist of the registry, read on demand.
+    this._histories = new SpecialistHistories({
       fetch: (url, init) => network.fetch(url, init),
       enabled: this._enabled,
       version: app.getVersion(),
-      cache: new HistoryCacheLoader(
-        join(app.getPath('userData'), 'specialist-builds', 'zed-kr-v1.json')
-      ),
-      notify: () => this._ipc.sendEvent(SpecialistBuildsMain.id, 'history-updated'),
+      directory: join(app.getPath('userData'), 'specialist-builds'),
+      notify: (championId) =>
+        this._ipc.sendEvent(SpecialistBuildsMain.id, 'history-updated', championId),
       warn: (message) => logger.warn(message)
     })
   }
@@ -50,12 +49,12 @@ export class SpecialistBuildsMain implements IAkariShardInitDispose {
   async onInit() {
     this._mobxUtils.propSync(SpecialistBuildsMain.id, 'match', this._match.state, ['current'])
     this._match.watch(this._leagueClient, this._mobxUtils, this._enabled)
-    registerSpecialistBuildsIpc(this._ipc, this._history, this._match)
-    this._history.start()
+    registerSpecialistBuildsIpc(this._ipc, this._histories, this._match)
+    this._histories.start()
   }
 
   async onDispose() {
     this._match.dispose()
-    this._history.dispose()
+    this._histories.dispose()
   }
 }
