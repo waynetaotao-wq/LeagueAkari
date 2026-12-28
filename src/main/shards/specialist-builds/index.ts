@@ -42,7 +42,8 @@ export class SpecialistBuildsMain implements IAkariShardInitDispose {
       directory: join(app.getPath('userData'), 'specialist-builds'),
       notify: (championId) =>
         this._ipc.sendEvent(SpecialistBuildsMain.id, 'history-updated', championId),
-      warn: (message) => logger.warn(message)
+      warn: (message) => logger.warn(message),
+      info: (message) => logger.info(message)
     })
   }
 

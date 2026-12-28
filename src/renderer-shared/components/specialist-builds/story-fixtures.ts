@@ -3,6 +3,7 @@ import {
   type SpecialistGame,
   type SpecialistHistory,
   type SpecialistLane,
+  type SpecialistRiotId,
   specialistFor
 } from '@shared/shards/specialist-builds'
 
@@ -118,21 +119,31 @@ export interface StoryScene {
   target: SpecialistOpponent | null
   enemyIds?: number[]
   inGame?: boolean
+  /** The account changed its Riot ID and is followed: the (made-up) one it goes by now. */
+  renamedTo?: SpecialistRiotId
+  /** The account left the registered Riot ID and has not played since: no name is known. */
+  unnamed?: boolean
+  /** The account changed its Riot ID before it was ever read here: nothing can be read. */
+  lost?: boolean
 }
 
 /** The props of SpecialistCard for one scene. */
 export function storyCard(scene: StoryScene) {
   const specialist = scene.specialist ?? ZED99
-  const games = specialist === STRONGER ? strongerGames : storyGames
+  const games = scene.lost ? [] : specialist === STRONGER ? strongerGames : storyGames
   const history: SpecialistHistory = {
     catalogue: null,
     games,
     refreshing: false,
-    checkedAt: STORY_NOW * 1000,
-    opgg: true,
-    deeplol: true,
+    checkedAt: scene.lost ? null : STORY_NOW * 1000,
+    // Followed by its identifier without a name: the source that needs a name cannot be asked.
+    opgg: !scene.lost && !scene.unnamed,
+    deeplol: !scene.lost,
     unavailable: false,
-    partial: false
+    partial: !!scene.lost || !!scene.unnamed,
+    ...(scene.renamedTo ? { account: scene.renamedTo } : {}),
+    ...(scene.unnamed ? { unnamed: true } : {}),
+    ...(scene.lost ? { lost: true } : {})
   }
   const opponent = scene.target?.id ?? 0
   return {

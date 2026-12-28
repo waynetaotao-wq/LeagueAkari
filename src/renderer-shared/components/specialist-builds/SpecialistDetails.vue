@@ -250,26 +250,34 @@
           </template>
         </div>
       </NScrollbar>
+      <div v-if="unnamed" class="muted" role="note">{{ t('opgg.specialist.unnamed') }}</div>
+      <div v-else-if="renamedFrom" class="muted" role="note">
+        {{ t('opgg.specialist.renamed', { was: renamedFrom, now: account }) }}
+      </div>
       <div class="muted flex flex-wrap items-center gap-x-3 gap-y-1">
         <span class="grow">{{ status }}</span>
-        <NButton
-          text
-          tag="a"
-          target="_blank"
-          rel="noopener noreferrer"
-          :href="links.opgg"
-          size="tiny"
-          >OP.GG ↗</NButton
-        >
-        <NButton
-          text
-          tag="a"
-          target="_blank"
-          rel="noopener noreferrer"
-          :href="links.deeplol"
-          size="tiny"
-          >DEEPLOL ↗</NButton
-        >
+        <!-- Both sites address a profile by Riot ID: with none that is known to be the account's
+             there is nowhere to link to. -->
+        <template v-if="links">
+          <NButton
+            text
+            tag="a"
+            target="_blank"
+            rel="noopener noreferrer"
+            :href="links.opgg"
+            size="tiny"
+            >OP.GG ↗</NButton
+          >
+          <NButton
+            text
+            tag="a"
+            target="_blank"
+            rel="noopener noreferrer"
+            :href="links.deeplol"
+            size="tiny"
+            >DEEPLOL ↗</NButton
+          >
+        </template>
       </div>
     </div>
   </NModal>
@@ -283,6 +291,7 @@ import {
   type SpecialistCatalogue,
   type SpecialistGame,
   type SpecialistLane,
+  type SpecialistRiotId,
   specialistLinks,
   specialistRiotId
 } from '@shared/shards/specialist-builds'
@@ -303,6 +312,10 @@ import {
 const props = defineProps<{
   /** The fixed public account the games belong to. */
   specialist: Specialist
+  /** The Riot ID that account goes by now, when it changed it since it was registered. */
+  current?: SpecialistRiotId
+  /** The account left the registered Riot ID and no newer one is known yet. */
+  unnamed?: boolean
   /** The display name of that account's champion. */
   own: string
   games: SpecialistGame[]
@@ -324,8 +337,17 @@ const emit = defineEmits<{ close: []; select: [startedAt: number | null] }>()
 const { t } = useTranslation()
 const resources = useAkariResourceProvider()
 const tab = ref('shop')
-const account = computed(() => specialistRiotId(props.specialist))
-const links = computed(() => specialistLinks(props.specialist))
+// The header names the account and the links lead to it under the Riot ID it goes by now. While
+// that is not known (it left the registered one, and nothing names a newer one yet), the header
+// falls back to the card's title and there are no links: the registered Riot ID may be nobody's
+// by now, or somebody else's.
+const account = computed(() =>
+  props.unnamed ? props.specialist.label : specialistRiotId(props.specialist, props.current)
+)
+const links = computed(() =>
+  props.unnamed ? null : specialistLinks(props.specialist, props.current)
+)
+const renamedFrom = computed(() => (props.current ? specialistRiotId(props.specialist) : ''))
 const selected = ref(props.draftReference ?? props.featured.startedAt)
 function choose(startedAt: number) {
   const row = props.games.find((g) => Math.abs(g.startedAt - startedAt) <= 2)

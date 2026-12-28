@@ -1,6 +1,20 @@
-import type { Specialist, SpecialistGame, SpecialistLane } from '@shared/shards/specialist-builds'
+import {
+  type Specialist,
+  type SpecialistGame,
+  type SpecialistLane,
+  type SpecialistRiotId,
+  riotIdOf,
+  sameRiotId
+} from '@shared/shards/specialist-builds'
 import { z } from 'zod'
 
+import {
+  type DatedRiotId,
+  type KnownAccount,
+  type NameAnswers,
+  type RefusedRiotId,
+  knownRiotIds
+} from './account-memory'
 import {
   gameSchemaFor,
   id,
@@ -23,15 +37,21 @@ const positions = new Map<string, SpecialistLane>([
   ['Supporter', 'utility']
 ])
 const gameId = z.string().regex(/^KR_\d{6,16}$/)
-// The profile has to repeat the Riot ID exactly as the registry spells it.
-const profile = (specialist: Specialist) =>
-  z.object({
-    summoner_basic_info_dict: z.object({
-      puu_id: z.string().min(1).max(160),
-      riot_id_name: z.literal(specialist.gameName),
-      riot_id_tag_line: z.literal(specialist.tagLine)
-    })
+// Whose profile it is is decided by its identifier alone (the pin). The Riot ID it answers
+// with is the account's current one, whatever the registry calls it.
+const profile = z.object({
+  summoner_basic_info_dict: z.object({
+    puu_id: z.string().min(1).max(160),
+    riot_id_name: z.unknown(),
+    riot_id_tag_line: z.unknown()
   })
+})
+// One seat of a record, read only for the Riot ID the account carried in that game.
+const named = z.object({
+  puu_id: z.string(),
+  riot_id_name: z.string(),
+  riot_id_tag_line: z.string()
+})
 const reference = z.object({ match_id: gameId, match_creation_time: z.int().positive() })
 type GameReference = z.infer<typeof reference>
 const index = z.object({ match_id_list: z.array(reference).max(20) })
@@ -143,12 +163,10 @@ export function readDeepGame(
   const enemy = laners.find((p) => p.side !== own.side)
   if (laners.length !== 2 || !enemy || enemy.position !== held) return null
   const p = player.parse(roster[ownIndex])
-  if (
-    p.is_runaway ||
-    p.riot_id_name !== specialist.gameName ||
-    p.riot_id_tag_line !== specialist.tagLine
-  )
-    return null
+  // The seat is his by its identifier, which was checked against the pin above. The Riot ID a
+  // record carries is the one the account had when that game was played: a game from before a
+  // change of name is his game all the same.
+  if (p.is_runaway) return null
   const r = p.rune_detail_dict
   // This provider serializes stat slots from defense to offense. LoL's UI uses the opposite order.
   const runes = runesSchema.safeParse({
@@ -194,26 +212,127 @@ export interface DeepPage {
   incomplete: boolean
 }
 
+/**
+ * One reading of the account's history. The account is found by Riot ID as long as one that is
+ * known still leads to it (`known`: what earlier readings learnt, then the registry's), and by
+ * the identifier remembered from an earlier reading once none does: an account that changed its
+ * Riot ID is the same account under the same identifier. Whoever answers is checked against the
+ * registry's pin either way.
+ */
 export class DeeplolLoader {
   private _puuid: string
+  private _confirmed: SpecialistRiotId | undefined
+  private _seen: DatedRiotId | undefined
+  private readonly _asked: SpecialistRiotId[] = []
+  private readonly _refused: RefusedRiotId[] = []
+  private _failure: unknown
+  // A question by name was cut off: the reading was ended, or the source asked for fewer requests.
+  private _cut = false
   /** How many whole pages (about 2.6 MB each) this loader has asked for. */
   pages = 0
+  /**
+   * The source knows nobody, or only somebody else, under every Riot ID that was asked for, and
+   * no identifier was remembered: this installation cannot find the account any more.
+   */
+  missing = false
   constructor(
     private readonly _fetch: SpecialistFetch,
     private readonly _signal: AbortSignal,
-    private readonly _specialist: Specialist
+    private readonly _specialist: Specialist,
+    private readonly _known: KnownAccount = {}
   ) {}
 
-  async page(offset: number, checked: number[] = []): Promise<DeepPage> {
-    if (!this._puuid) {
-      const { gameName, tagLine } = this._specialist
+  /** The identifier the account was read by: the one the source gave, or the remembered one. */
+  get id(): string | undefined {
+    return this._puuid || undefined
+  }
+
+  /** The Riot ID on the newest record this reading returned, and when that game began. */
+  get newest(): DatedRiotId | undefined {
+    return this._seen
+  }
+
+  /** What the source answered about the Riot IDs it was asked for in this reading. */
+  answers(): NameAnswers {
+    return {
+      ...(this._confirmed ? { confirmed: this._confirmed } : {}),
+      refused: [...this._refused],
+      complete: this._asked.length > 0 && !this._failure && !this._cut
+    }
+  }
+
+  /**
+   * Asks the source for one Riot ID. True: the pinned account answered, and the Riot ID the
+   * source gave for it is the one it is confirmed under. Otherwise the Riot ID is noted as
+   * refused when the source knows nobody under it, or somebody else.
+   */
+  private async _ask({ gameName, tagLine }: SpecialistRiotId) {
+    this._asked.push({ gameName, tagLine })
+    try {
       const data = await this._get(
         `/summoner/summoner?riot_id_name=${encodeURIComponent(gameName)}&riot_id_tag_line=${encodeURIComponent(tagLine)}&platform_id=KR`
       )
-      const { puu_id } = profile(this._specialist).parse(data).summoner_basic_info_dict
-      if (!isSpecialist(this._specialist, 'deeplol', puu_id)) throw new SourceError()
-      this._puuid = puu_id
+      const info = profile.parse(data).summoner_basic_info_dict
+      if (isSpecialist(this._specialist, 'deeplol', info.puu_id)) {
+        this._puuid = info.puu_id
+        // The account goes by what the source calls it, which is what was asked for unless
+        // the source led on from a Riot ID the account has left.
+        this._confirmed = riotIdOf(info.riot_id_name, info.riot_id_tag_line) ?? {
+          gameName,
+          tagLine
+        }
+        return true
+      }
+      // Somebody else goes by that Riot ID now.
+      this._refused.push({ gameName, tagLine, taken: true })
+    } catch (error) {
+      // Told to slow down, or the reading was ended: no further Riot ID is asked for.
+      if (this._signal.aborted || (error instanceof SourceError && error.limited)) {
+        this._cut = true
+        throw error
+      }
+      if (error instanceof SourceError && error.unknown)
+        this._refused.push({ gameName, tagLine, taken: false })
+      else this._failure ??= error
     }
+    return false
+  }
+
+  private async _find() {
+    const candidates = knownRiotIds(this._specialist, this._known)
+    for (const candidate of candidates) if (await this._ask(candidate)) return
+    // No Riot ID that is known leads to the account. The identifier an earlier reading got for
+    // it still does, and it is the pinned account's or it would not have been kept.
+    const { id } = this._known
+    if (id && isSpecialist(this._specialist, 'deeplol', id)) {
+      this._puuid = id
+      return
+    }
+    this.missing = this._refused.length === candidates.length
+    throw this._failure ?? new SourceError()
+  }
+
+  /**
+   * After the newest page: when its newest record carries a Riot ID the source has not answered
+   * to in this reading (another one answered, or none did and the account was found by its
+   * identifier), that one is asked for as well. What a record carries is only what the account
+   * was called when that game began: it is the account's name only if the account answers to
+   * it. Rejects only when the source asks for fewer requests.
+   */
+  async settle() {
+    const carried = this._seen
+    if (!this._puuid || !carried || sameRiotId(carried, this._confirmed)) return
+    // Once in a reading, and never for a reading that was ended.
+    if (this._signal.aborted || this._asked.some((asked) => sameRiotId(asked, carried))) return
+    try {
+      await this._ask(carried)
+    } catch (error) {
+      if (error instanceof SourceError && error.limited) throw error
+    }
+  }
+
+  async page(offset: number, checked: number[] = []): Promise<DeepPage> {
+    if (!this._puuid) await this._find()
     const path = `/match/matches?puu_id=${encodeURIComponent(this._puuid)}&platform_id=KR&offset=${offset}&count=20&queue_type=ALL&champion_id=0`
     if (checked.length) {
       const list = index.parse(
@@ -252,6 +371,7 @@ export class DeeplolLoader {
       if (!basic.success) continue
       const ref = refs.get(basic.data.match_basic_dict.match_id)
       if (!ref || page.checked.includes(ref.match_creation_time)) continue
+      this._note(basic.data, ref)
       try {
         const game = readDeepGame(raw, ref, this._puuid, this._specialist)
         if (game) page.games.push(game)
@@ -269,6 +389,27 @@ export class DeeplolLoader {
     page.incomplete = page.checked.length !== list.length
     if (list.length && !page.checked.length && !page.games.length) throw new SourceError()
     return page
+  }
+
+  // Any record of the account says which Riot ID it carried when that game began, whatever the
+  // game was: the newest one this reading saw is how a new name is learnt. Only a record in
+  // which exactly one seat carries the account's identifier says so: the game reader refuses a
+  // record with two, and a name must not be taken from what a game would not be.
+  private _note(record: z.infer<typeof match>, ref: GameReference) {
+    const at = ref.match_creation_time
+    if (
+      Math.floor(record.match_basic_dict.creation_timestamp) !== at ||
+      at > Date.now() / 1000 + 86400 ||
+      (this._seen && this._seen.at >= at)
+    )
+      return
+    const own = record.participants_list.filter(
+      (seat) => (seat as { puu_id?: unknown } | null)?.puu_id === this._puuid
+    )
+    if (own.length !== 1) return
+    const seat = named.safeParse(own[0])
+    const carried = seat.success && riotIdOf(seat.data.riot_id_name, seat.data.riot_id_tag_line)
+    if (carried) this._seen = { ...carried, at }
   }
 
   private async _get(path: string, maxBytes?: number): Promise<unknown> {

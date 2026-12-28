@@ -12,9 +12,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AkariIpcMain } from '../ipc'
+import { ACCOUNT_MEMORY_FILE, AccountMemory } from './account-memory'
 import { CatalogueLoader, loadCatalogue, verifyRuneRows } from './catalogue-loader'
 import { DeeplolLoader } from './deeplol-loader'
-import { type HistoryCache, HistoryCacheLoader } from './history-cache'
+import { HISTORY_CACHE_VERSION, type HistoryCache, HistoryCacheLoader } from './history-cache'
 import {
   FILL_PAUSE_MS,
   FIRST_DEPTH_PAGES,
@@ -125,7 +126,7 @@ describe('verified history and cross-source matching', () => {
   it('reads the bundled games as mid games and reads the source again for the other lanes', () => {
     expect(base.games.every((g) => g.lane === 'middle')).toBe(true)
     // The sample was filtered to mid: its page index cannot stand for a complete reading.
-    expect(base).toMatchObject({ version: 2, checked: [], nextPage: 1 })
+    expect(base).toMatchObject({ version: HISTORY_CACHE_VERSION, checked: [], nextPage: 1 })
   })
 
   it('ships games for Zed99 only: every other specialist starts from an empty history', () => {
@@ -506,7 +507,7 @@ describe('cache file', () => {
       )
       // Its index skipped every game outside mid, so it cannot be resumed.
       expect(await loader.load(now)).toEqual({
-        version: 2,
+        version: HISTORY_CACHE_VERSION,
         catalogue,
         games: [game],
         checked: [],
@@ -515,7 +516,7 @@ describe('cache file', () => {
       })
       const top: SpecialistGame = { ...game, lane: 'top', startedAt: startedAt - 4000 }
       const current: HistoryCache = {
-        version: 2,
+        version: HISTORY_CACHE_VERSION,
         catalogue,
         games: [game, top],
         checked: [startedAt],
@@ -525,7 +526,33 @@ describe('cache file', () => {
       await loader.save(current)
       expect(await loader.load(now)).toEqual(current)
       // A build that only knows the first format must refuse this file, not read it as mid games.
-      expect(JSON.parse(await readFile(path, 'utf8')).version).toBe(2)
+      expect(JSON.parse(await readFile(path, 'utf8')).version).toBe(HISTORY_CACHE_VERSION)
+    } finally {
+      await rm(dir, { force: true, recursive: true })
+    }
+  })
+
+  it('reads the source again from the first page for a cache that was filled while games under an earlier Riot ID did not count', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'akari-specialist-'))
+    try {
+      const path = join(dir, 'history.json')
+      const loader = new HistoryCacheLoader(path, 238)
+      const filled = { catalogue, games: [game], checked: [startedAt], checkedAt: now, nextPage: 7 }
+      // The version before: its games stay, its place in the source's pages does not.
+      await writeFile(path, JSON.stringify({ version: 2, ...filled }))
+      expect(await loader.load(now)).toEqual({
+        ...filled,
+        version: HISTORY_CACHE_VERSION,
+        checked: [],
+        nextPage: 1
+      })
+      // The current version goes on where it stopped.
+      expect(HISTORY_CACHE_VERSION).toBe(3)
+      await writeFile(path, JSON.stringify({ version: HISTORY_CACHE_VERSION, ...filled }))
+      expect(await loader.load(now)).toEqual({ ...filled, version: HISTORY_CACHE_VERSION })
+      // A version this build does not know is not read at all.
+      await writeFile(path, JSON.stringify({ version: HISTORY_CACHE_VERSION + 1, ...filled }))
+      expect(await loader.load(now)).toBeNull()
     } finally {
       await rm(dir, { force: true, recursive: true })
     }
@@ -773,10 +800,10 @@ describe('one history per specialist, read on demand', () => {
         JSON.parse(await readFile(join(w.directory, specialistCacheFile(specialist)), 'utf8'))
       // The added account's file holds its own game and none of the games shipped for Zed99.
       const added = await stored(ADDED)
-      expect(added.version).toBe(2)
+      expect(added.version).toBe(HISTORY_CACHE_VERSION)
       expect(added.games.map((row: SpecialistGame) => row.kills)).toEqual([MARK])
       const kept = await stored(ZED)
-      expect(kept.version).toBe(2)
+      expect(kept.version).toBe(HISTORY_CACHE_VERSION)
       expect(kept.games.length).toBeGreaterThan(100)
       expect(kept.games.some((row: SpecialistGame) => row.kills === MARK)).toBe(false)
       w.histories.dispose()
@@ -979,6 +1006,8 @@ describe('on-demand reading follows what the windows show', () => {
       games.has(k) ? soloGame(games.get(k)!, reference(k)) : filler(reference(k))
     const histories = new SpecialistHistories({
       directory: 'unused',
+      // Kept in memory like the cache below: nothing here waits for a disk.
+      accounts: new AccountMemory(null),
       version: 'test',
       enabled: () => true,
       notify: vi.fn(),
@@ -1546,19 +1575,42 @@ describe('on-demand reading follows what the windows show', () => {
     await pass(1_500)
     w.histories.stopShowing(champion, 1)
     expect((await w.histories.read(champion, false)).filling).toBe(true)
-    // A minute later the champion is shown again, and DEEPLOL does not answer for its profile.
+    // A minute later the champion is shown again, and DEEPLOL answers neither for its profile
+    // nor for the account's games.
     w.fail('profile', 500)
+    w.fail('index', 500)
     await pass(61_000)
     void w.histories.readUpdate(champion, true, undefined, 1)
     await pass(5_000)
     const down = await w.histories.read(champion, false)
     expect(down).toMatchObject({ refreshing: false, deeplol: false })
     expect(down.filling).toBeUndefined()
+    // A source that is down is not an account that is lost.
+    expect(down.lost).toBeUndefined()
     // Asking again changes nothing until the next check is due.
     const before = w.sent.length
     expect((await w.histories.readUpdate(champion, true, undefined, 1)).refreshing).toBe(false)
     await pass(30_000)
     expect(w.sent).toHaveLength(before)
+  })
+
+  it('goes on reading by the identifier it remembers when only the question by name fails', async () => {
+    const w = demand()
+    const champion = ADDED.championId
+    void w.histories.readUpdate(champion, true, undefined, 1)
+    await pass(1_500)
+    w.histories.stopShowing(champion, 1)
+    expect(w.pages(ADDED)).toEqual(['page 0'])
+    // A minute later the profile request fails. The account was found before: its games are
+    // asked for by the identifier that reading got, and the filling goes on.
+    w.fail('profile', 500)
+    await pass(61_000)
+    const from = w.sent.length
+    void w.histories.readUpdate(champion, true, undefined, 1)
+    await pass(1_500)
+    const later = w.sent.slice(from).filter((entry) => entry.who === ADDED.gameName)
+    expect(later.map((entry) => entry.kind)).toEqual(['profile', 'index', 'page 20'])
+    expect(await w.histories.read(champion, false)).toMatchObject({ deeplol: true })
   })
 
   it('gives the check and every older page thirty seconds of their own', async () => {
@@ -1688,5 +1740,778 @@ describe('on-demand reading follows what the windows show', () => {
     await pass(15_000)
     expect(w.pages(specialist)).toEqual(['page 0'])
     expect((await w.histories.read(specialist.championId, false)).refreshing).toBe(false)
+  })
+
+  // An account that changes its Riot ID. Both stand-in sources know the account by an identifier
+  // of their own, as the real ones do, and under the Riot ID it has at the time: a Riot ID it
+  // left is nobody's, or somebody else's. Every record of the account is a solo queue game of
+  // the champion, and carries the Riot ID the account had when that game was played.
+  describe('an account that changes its Riot ID', () => {
+    type RiotId = { gameName: string; tagLine: string }
+    const ID = 'the-account'
+    const OPGG_ID = 'the-account-at-opgg'
+    const BEFORE: RiotId = { gameName: ADDED.gameName, tagLine: ADDED.tagLine }
+    const AFTER: RiotId = { gameName: 'Renamed', tagLine: 'new' }
+    const text = (id: RiotId) => `${id.gameName}#${id.tagLine}`
+    const TAG = `Account: champion=${ADDED.championId} specialist="${ADDED.label}"`
+    const FOLLOWED = `${TAG} renamed=yes name=known`
+    const UNNAMED = `${TAG} renamed=yes name=unknown`
+    const LOST = `${TAG} found=no`
+
+    function renaming() {
+      vi.useFakeTimers()
+      // Just after record 0 was played: a game played from here on begins later than this.
+      vi.setSystemTime((reference(0).match_creation_time + 2500) * 1000)
+      vi.spyOn(records, 'isSpecialist').mockImplementation(
+        (_specialist, source, value) => value === (source === 'deeplol' ? ID : OPGG_ID)
+      )
+      let name = BEFORE
+      // Riot IDs somebody else goes by, and that person's identifier on both sources.
+      const taken = new Map<string, string>()
+      // Riot IDs the account left that DEEPLOL still answers to with the account.
+      const lingering = new Set<string>()
+      // Riot IDs DEEPLOL does not know (yet), whoever goes by them.
+      const hidden = new Set<string>()
+      // Riot IDs for which DEEPLOL answers that it is asked too much.
+      const limited = new Set<string>()
+      // A source that is down answers nothing but 500.
+      const down = { opgg: false, deeplol: false }
+      // While held, no request is answered.
+      let gate: Promise<void> | null = null
+      let played = 0
+      const carried = new Map<number, RiotId>()
+      const asked: string[] = []
+      const stored = new Map<number, HistoryCache>()
+      const accounts = new AccountMemory(null)
+      const info = vi.fn()
+      const warn = vi.fn()
+      const record = (k: number) => {
+        const raw = soloGame(ADDED, reference(k))
+        const id = carried.get(k) ?? BEFORE
+        Object.assign(raw.participants_list[0], {
+          puu_id: ID,
+          riot_id_name: id.gameName,
+          riot_id_tag_line: id.tagLine
+        })
+        return raw
+      }
+      const fetch = async (url: string, init: RequestInit) => {
+        const target = new URL(url)
+        const query = target.searchParams
+        if (gate) await gate
+        if (target.hostname === 'mcp-api.op.gg') {
+          if (down.opgg) return new Response(null, { status: 500 })
+          const message = JSON.parse(String(init.body))
+          const reply = (result: unknown) =>
+            Response.json({ jsonrpc: '2.0', id: message.id, result })
+          if (message.method === 'initialize') return reply({ protocolVersion: '2025-06-18' })
+          if (message.method !== 'tools/call') return new Response(null, { status: 202 })
+          if (message.params.name !== 'lol_list_summoner_matches')
+            return new Response(null, { status: 500 })
+          const { game_name, tag_line } = message.params.arguments
+          const who = `${game_name}#${tag_line}`
+          asked.push(`opgg ${who}`)
+          const holder = who === text(name) ? OPGG_ID : taken.get(who)
+          if (!holder)
+            return Response.json({
+              jsonrpc: '2.0',
+              id: message.id,
+              error: { code: -32600, message: 'Summoner not found' }
+            })
+          // The newest game of whoever goes by that Riot ID, as this source sums it up.
+          const ref = reference(-played)
+          const listed = {
+            id: `game${played}=`,
+            created_at: new Date((ref.match_creation_time + 2102) * 1000).toISOString(),
+            game_map: 'SUMMONERS_RIFT',
+            game_type: 'SOLORANKED',
+            game_length_second: 2102,
+            participants: [
+              {
+                summoner: { puuid: holder, game_name, tagline: tag_line },
+                champion_id: ADDED.championId,
+                team_key: 'BLUE',
+                position: 'MID',
+                items: [3173, 3036, 3814, 6699],
+                spells: [12, 4],
+                stats: { kill: 21, death: 4, assist: 4, result: 'LOSE' },
+                rune: { primary_page_id: 8300, primary_rune_id: 8369, secondary_page_id: 8000 }
+              }
+            ]
+          }
+          const body = JSON.stringify({ data: { game_history: [listed] } })
+          return reply({ content: [{ type: 'text', text: body }] })
+        }
+        if (target.hostname !== 'b2c-api-cdn.deeplol.gg') return new Response(null, { status: 500 })
+        if (down.deeplol) return new Response(null, { status: 500 })
+        if (target.pathname === '/summoner/summoner') {
+          const who = `${query.get('riot_id_name')}#${query.get('riot_id_tag_line')}`
+          asked.push(`profile ${who}`)
+          if (limited.has(who)) return new Response(null, { status: 429 })
+          const holder = hidden.has(who)
+            ? undefined
+            : who === text(name) || lingering.has(who)
+              ? ID
+              : taken.get(who)
+          if (!holder) return Response.json({ msg: 'nobody' }, { status: 404 })
+          return Response.json({
+            summoner_basic_info_dict: {
+              puu_id: holder,
+              riot_id_name: query.get('riot_id_name'),
+              riot_id_tag_line: query.get('riot_id_tag_line')
+            }
+          })
+        }
+        if (target.pathname === '/match/match-cached') {
+          asked.push('game')
+          return Response.json(record(Number(query.get('match_id')!.slice(3)) - 1000000))
+        }
+        // The account's games are listed for its identifier and for nothing else.
+        if (query.get('puu_id') !== ID) return new Response(null, { status: 404 })
+        const index = query.get('only_list') === '1'
+        asked.push(index ? 'index' : `page ${query.get('offset')}`)
+        const first = (index ? 0 : Number(query.get('offset'))) - played
+        const list = Array.from({ length: 20 }, (_, i) => reference(first + i))
+        return Response.json(
+          index
+            ? { match_id_list: list }
+            : { match_id_list: list, match_json_list: list.map((_, i) => record(first + i)) }
+        )
+      }
+      /** `specialist`: the registry's entry, as the release that is installed has it. */
+      const install = (specialist = ADDED, memory: AccountMemory = accounts) =>
+        new SpecialistHistoryController({
+          specialist,
+          version: 'test',
+          accounts: memory,
+          cache: {
+            load: async () => stored.get(specialist.championId) ?? null,
+            save: async (data) => void stored.set(specialist.championId, data)
+          },
+          enabled: () => true,
+          notify: vi.fn(),
+          warn,
+          info,
+          fetch
+        })
+      /** One reading while the champion stays shown, to its end, and what the card is told. */
+      const read = async (controller: SpecialistHistoryController) => {
+        void controller.read(true)
+        await pass(15_000)
+        return controller.read(false)
+      }
+      const named = () => asked.filter((entry) => entry.includes('#')).sort()
+      return {
+        asked,
+        named,
+        accounts,
+        stored,
+        info,
+        warn,
+        install,
+        read,
+        fetch,
+        /**
+         * The account goes by another Riot ID from now on. `lingers`: DEEPLOL goes on answering
+         * to the one it left.
+         */
+        rename: (to: RiotId, lingers = false) => {
+          if (lingers) lingering.add(text(name))
+          name = to
+        },
+        /** Somebody else goes by this Riot ID now. */
+        take: (id: RiotId) => void taken.set(text(id), 'somebody-else'),
+        /** DEEPLOL does not know this Riot ID (yet), whoever goes by it. */
+        hide: (id: RiotId) => void hidden.add(text(id)),
+        /** DEEPLOL knows it again. */
+        show: (id: RiotId) => void hidden.delete(text(id)),
+        /** DEEPLOL answers a question for this Riot ID with "too many requests". */
+        limit: (id: RiotId) => void limited.add(text(id)),
+        down,
+        /** No request is answered until the function this returns is called. */
+        hold: () => {
+          let release = () => {}
+          gate = new Promise<void>((resolve) => (release = resolve))
+          return () => {
+            gate = null
+            release()
+          }
+        },
+        /** The account plays that many more games, under the Riot ID it has now. */
+        play: (count: number) => {
+          for (let i = 0; i < count; i++) carried.set(-++played, name)
+        }
+      }
+    }
+
+    it('is followed in the reading that finds its first game under the new Riot ID, with the games from both sides of the change', async () => {
+      const w = renaming()
+      const controller = w.install()
+      const first = await w.read(controller)
+      expect(first).toMatchObject({ opgg: true, deeplol: true, refreshing: false })
+      expect(first.account).toBeUndefined()
+      expect(first.unnamed).toBeUndefined()
+      expect(first.games).toHaveLength(100)
+      expect(w.named()).toEqual([`opgg ${text(BEFORE)}`, `profile ${text(BEFORE)}`])
+      // What it found on the way is remembered: the identifier, and the Riot ID it answered to.
+      expect(await w.accounts.known(ADDED)).toMatchObject({
+        id: ID,
+        confirmed: BEFORE,
+        seen: { ...BEFORE, at: reference(0).match_creation_time }
+      })
+
+      // The account changes its Riot ID and plays a game. Two hours later its card is shown.
+      w.rename(AFTER)
+      w.play(1)
+      await pass(2 * 3600_000)
+      w.asked.length = 0
+      const second = await w.read(controller)
+      // Nobody answers to the old Riot ID on either source. The games are still listed for the
+      // identifier, the new game among them carries the new Riot ID, and both sources are asked
+      // for that one in the same reading: the account answers to it on both.
+      expect(w.named()).toEqual([
+        `opgg ${text(AFTER)}`,
+        `opgg ${text(BEFORE)}`,
+        `profile ${text(AFTER)}`,
+        `profile ${text(BEFORE)}`
+      ])
+      expect(w.asked).toEqual(expect.arrayContaining(['index', 'game']))
+      expect(second).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+      expect(second.lost).toBeUndefined()
+      expect(second.unnamed).toBeUndefined()
+      // Nothing it had is gone, and the game under the new name is there, from both sources.
+      expect(second.games.length).toBeGreaterThan(100)
+      expect(second.games[0]).toMatchObject({
+        startedAt: reference(-1).match_creation_time,
+        source: 'both'
+      })
+      expect(second.games.some((g) => g.startedAt === reference(0).match_creation_time)).toBe(true)
+      expect((await controller.readUpdate(false, undefined)).account).toEqual(AFTER)
+
+      // From the next check on both sources are asked for the new Riot ID, and only for it.
+      await pass(61_000)
+      w.asked.length = 0
+      const third = await w.read(controller)
+      expect(w.named()).toEqual([`opgg ${text(AFTER)}`, `profile ${text(AFTER)}`])
+      expect(third).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+
+      // The log says once that the account is followed, and names neither it nor its new Riot ID.
+      expect(w.info.mock.calls).toEqual([[FOLLOWED]])
+      expect(w.warn).not.toHaveBeenCalled()
+      expect(JSON.stringify(w.info.mock.calls)).not.toContain(AFTER.gameName)
+      expect(JSON.stringify(w.info.mock.calls)).not.toContain(ID)
+      // Neither the status the windows get nor the games' file holds an identifier.
+      expect(JSON.stringify(await controller.readUpdate(false, undefined))).not.toContain(ID)
+      expect(JSON.stringify([...w.stored.values()])).not.toContain(ID)
+
+      // After a restart the card names the account correctly before anything is asked, and the
+      // first reading asks for the new Riot ID straight away.
+      controller.dispose()
+      w.asked.length = 0
+      const restarted = w.install()
+      expect((await restarted.read(false)).account).toEqual(AFTER)
+      expect(w.asked).toEqual([])
+      await pass(61_000)
+      await w.read(restarted)
+      expect(w.named()).toEqual([`opgg ${text(AFTER)}`, `profile ${text(AFTER)}`])
+      restarted.dispose()
+    })
+
+    it('is named by nobody between its change of name and its next game, and by its new name from then on', async () => {
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      // Renamed, and not played since: nothing says what the account is called now.
+      w.rename(AFTER)
+      await pass(2 * 3600_000)
+      w.asked.length = 0
+      const between = await w.read(controller)
+      expect(w.named()).toEqual([`opgg ${text(BEFORE)}`, `profile ${text(BEFORE)}`])
+      // Its games are still read by its identifier. The registry's Riot ID is no longer shown
+      // as its name: both sources say nobody goes by it.
+      expect(between).toMatchObject({ deeplol: true, opgg: false, unnamed: true })
+      expect(between.account).toBeUndefined()
+      expect(between.lost).toBeUndefined()
+      expect(between.games).toHaveLength(120)
+      expect(w.info.mock.calls).toEqual([[UNNAMED]])
+      // The same after a restart, before anything is asked.
+      controller.dispose()
+      const restarted = w.install()
+      expect(await restarted.read(false)).toMatchObject({ unnamed: true })
+      // Its next game names it.
+      w.play(1)
+      await pass(2 * 3600_000)
+      const named = await w.read(restarted)
+      expect(named).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+      expect(named.unnamed).toBeUndefined()
+      expect(w.info.mock.calls).toEqual([[UNNAMED], [UNNAMED], [FOLLOWED]])
+      restarted.dispose()
+    })
+
+    it('is followed although DEEPLOL goes on answering to the Riot ID it left', async () => {
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      w.rename(AFTER, true)
+      w.play(1)
+      await pass(2 * 3600_000)
+      w.asked.length = 0
+      const second = await w.read(controller)
+      // DEEPLOL answered to the old Riot ID once more. The game played since carries the new
+      // one, so that one is asked for as well on both sources, and the account answers to it.
+      expect(w.named()).toEqual([
+        `opgg ${text(AFTER)}`,
+        `opgg ${text(BEFORE)}`,
+        `profile ${text(AFTER)}`,
+        `profile ${text(BEFORE)}`
+      ])
+      expect(second).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+      // So the next check asks both sources for the new Riot ID, and for nothing else.
+      await pass(61_000)
+      w.asked.length = 0
+      const third = await w.read(controller)
+      expect(w.named()).toEqual([`opgg ${text(AFTER)}`, `profile ${text(AFTER)}`])
+      expect(third).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+      controller.dispose()
+    })
+
+    it('is named by the source that knows its new Riot ID while the other still knows only the old one', async () => {
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      // DEEPLOL still answers to the old Riot ID and does not know the new one yet, although
+      // the record of the game played under it is there. OP.GG knows the new one.
+      w.rename(AFTER, true)
+      w.hide(AFTER)
+      w.play(1)
+      await pass(2 * 3600_000)
+      w.asked.length = 0
+      const second = await w.read(controller)
+      expect(w.named()).toEqual([
+        `opgg ${text(AFTER)}`,
+        `opgg ${text(BEFORE)}`,
+        `profile ${text(AFTER)}`,
+        `profile ${text(BEFORE)}`
+      ])
+      // The two sources answer to different Riot IDs: the one the newest game carries is the name.
+      expect(second).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+      // It stays so at the next check, where DEEPLOL is asked for the new one first (nobody),
+      // then answers to the old one, and OP.GG lists the account under the new one at once.
+      await pass(61_000)
+      w.asked.length = 0
+      const third = await w.read(controller)
+      expect(w.named()).toEqual([
+        `opgg ${text(AFTER)}`,
+        `profile ${text(AFTER)}`,
+        `profile ${text(BEFORE)}`
+      ])
+      expect(third).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+      controller.dispose()
+    })
+
+    it('first read after the change, DEEPLOL knowing only the old Riot ID: named by the other source in that same reading', async () => {
+      const w = renaming()
+      // Renamed and played before this installation ever read the account. DEEPLOL still
+      // answers to the old Riot ID and does not know the new one.
+      w.rename(AFTER, true)
+      w.hide(AFTER)
+      w.play(3)
+      await pass(4 * 3600_000)
+      const controller = w.install()
+      const first = await w.read(controller)
+      expect(w.named()).toEqual([
+        `opgg ${text(AFTER)}`,
+        `opgg ${text(BEFORE)}`,
+        `profile ${text(AFTER)}`,
+        `profile ${text(BEFORE)}`
+      ])
+      expect(first).toMatchObject({ deeplol: true, opgg: true, account: AFTER })
+      expect(first.games).toHaveLength(100)
+      controller.dispose()
+    })
+
+    it('keeps the name when DEEPLOL alone stops answering to it for a while', async () => {
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      w.rename(AFTER)
+      w.play(1)
+      await pass(2 * 3600_000)
+      expect(await w.read(controller)).toMatchObject({ opgg: true, deeplol: true, account: AFTER })
+      // DEEPLOL's question by name answers "nobody" for the Riot ID the account is followed
+      // under, for three checks in a row. OP.GG lists the account under it all the while.
+      w.hide(AFTER)
+      for (let i = 0; i < 3; i++) {
+        await pass(61_000)
+        w.asked.length = 0
+        const state = await w.read(controller)
+        expect(state).toMatchObject({ opgg: true, deeplol: true, account: AFTER })
+        expect(state.unnamed).toBeUndefined()
+        // The Riot ID is still asked for on both sources.
+        expect(w.named()).toEqual(
+          expect.arrayContaining([`opgg ${text(AFTER)}`, `profile ${text(AFTER)}`])
+        )
+      }
+      // And the same with OP.GG down meanwhile: one source's "nobody" settles nothing.
+      w.down.opgg = true
+      await pass(61_000)
+      const alone = await w.read(controller)
+      expect(alone).toMatchObject({ opgg: false, deeplol: true, account: AFTER })
+      expect(alone.unnamed).toBeUndefined()
+      // Both are back: nothing was forgotten.
+      w.down.opgg = false
+      w.show(AFTER)
+      await pass(61_000)
+      w.asked.length = 0
+      expect(await w.read(controller)).toMatchObject({ opgg: true, deeplol: true, account: AFTER })
+      expect(w.named()).toEqual([`opgg ${text(AFTER)}`, `profile ${text(AFTER)}`])
+      expect(w.info.mock.calls).toEqual([[FOLLOWED]])
+      controller.dispose()
+    })
+
+    it('does not say that an account changed its Riot ID while OP.GG lists it under the registry’s', async () => {
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      // Nothing was renamed. DEEPLOL's question by name answers "nobody" all the same, and
+      // then DEEPLOL goes down altogether.
+      w.hide(BEFORE)
+      await pass(61_000)
+      const glitch = await w.read(controller)
+      expect(glitch).toMatchObject({ opgg: true, deeplol: true })
+      expect(glitch.unnamed).toBeUndefined()
+      expect(glitch.account).toBeUndefined()
+      w.down.deeplol = true
+      for (let i = 0; i < 2; i++) {
+        await pass(700_000)
+        const state = await w.read(controller)
+        expect(state).toMatchObject({ opgg: true, deeplol: false })
+        expect(state.unnamed).toBeUndefined()
+      }
+      // Across a restart too.
+      controller.dispose()
+      const restarted = w.install()
+      expect((await restarted.read(false)).unnamed).toBeUndefined()
+      expect(w.info).not.toHaveBeenCalled()
+      expect(w.warn).not.toHaveBeenCalled()
+      restarted.dispose()
+    })
+
+    it('waits as the source asks when the extra question for the record’s Riot ID is one too many', async () => {
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      w.rename(AFTER, true)
+      w.limit(AFTER)
+      w.play(1)
+      await pass(2 * 3600_000)
+      w.asked.length = 0
+      const slowed = await w.read(controller)
+      // The newest game arrived and is kept. The question for the Riot ID it carries was
+      // answered with "too many requests".
+      expect(w.named()).toContain(`profile ${text(AFTER)}`)
+      expect(slowed).toMatchObject({ deeplol: true, refreshing: false })
+      expect(slowed.games[0].startedAt).toBe(reference(-1).match_creation_time)
+      // No older page follows in that reading, and nothing is asked for ten minutes.
+      expect(w.asked.filter((entry) => entry.startsWith('page'))).toEqual([])
+      await pass(61_000)
+      w.asked.length = 0
+      await w.read(controller)
+      expect(w.asked).toEqual([])
+      await pass(600_000)
+      await w.read(controller)
+      expect(w.asked.length).toBeGreaterThan(0)
+      controller.dispose()
+    })
+
+    it('never takes somebody else who took over the Riot ID it left for the account', async () => {
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      w.rename(AFTER)
+      w.take(BEFORE)
+      await pass(2 * 3600_000)
+      w.asked.length = 0
+      const state = await w.read(controller)
+      // Both sources answer to the old Riot ID, with another account: neither answer is used.
+      expect(w.named()).toEqual([`opgg ${text(BEFORE)}`, `profile ${text(BEFORE)}`])
+      expect(state).toMatchObject({ deeplol: true, opgg: false, unnamed: true })
+      expect(state.lost).toBeUndefined()
+      // The account has not played under its new name yet, so nothing names it. It is read by
+      // its identifier, and the Riot ID that is somebody else's now is not shown as its own.
+      expect(state.account).toBeUndefined()
+      expect(state.games).toHaveLength(120)
+      expect((await w.accounts.known(ADDED)).id).toBe(ID)
+      controller.dispose()
+    })
+
+    it('lets go of a learnt Riot ID once somebody else answers to it', async () => {
+      const THIRD: RiotId = { gameName: 'Again', tagLine: 'n3' }
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      // Followed under its new Riot ID, confirmed by both sources.
+      w.rename(AFTER)
+      w.play(1)
+      await pass(2 * 3600_000)
+      expect(await w.read(controller)).toMatchObject({ opgg: true, deeplol: true, account: AFTER })
+      // It changes its Riot ID once more, has not played yet, and somebody else takes the one
+      // it left.
+      w.rename(THIRD)
+      w.take(AFTER)
+      await pass(2 * 3600_000)
+      w.asked.length = 0
+      const taken = await w.read(controller)
+      expect(w.named()).toEqual([
+        `opgg ${text(AFTER)}`,
+        `opgg ${text(BEFORE)}`,
+        `profile ${text(AFTER)}`,
+        `profile ${text(BEFORE)}`
+      ])
+      // Its games are right, and the Riot ID that is somebody else's now is not shown as its
+      // own: no name in the header, no link to that profile.
+      expect(taken).toMatchObject({ deeplol: true, opgg: false, unnamed: true })
+      expect(taken.account).toBeUndefined()
+      expect(taken.games.length).toBeGreaterThan(100)
+      // And that Riot ID is not asked for again: the stranger's profile and games are left alone.
+      await pass(61_000)
+      w.asked.length = 0
+      await w.read(controller)
+      expect(w.named()).toEqual([`opgg ${text(BEFORE)}`, `profile ${text(BEFORE)}`])
+      // A restart starts from the same knowledge: nothing claims the account is followed under it.
+      controller.dispose()
+      w.info.mockClear()
+      const restarted = w.install()
+      const again = await restarted.read(false)
+      expect(again.unnamed).toBe(true)
+      expect(again.account).toBeUndefined()
+      expect(w.info.mock.calls).toEqual([[UNNAMED]])
+      // Its first game under the newest Riot ID names it.
+      w.play(1)
+      await pass(2 * 3600_000)
+      expect(await w.read(restarted)).toMatchObject({ deeplol: true, opgg: true, account: THIRD })
+      restarted.dispose()
+    })
+
+    it('never shows a Riot ID that only a record carried and that nobody, or somebody else, goes by now', async () => {
+      const PASSING: RiotId = { gameName: 'Passing', tagLine: 'p1' }
+      const THIRD: RiotId = { gameName: 'Again', tagLine: 'n3' }
+      // It took a Riot ID, played under it, left it, and somebody else took it: all before the
+      // next reading.
+      let w = renaming()
+      let controller = w.install()
+      await w.read(controller)
+      w.rename(PASSING)
+      w.play(1)
+      w.rename(THIRD)
+      w.take(PASSING)
+      await pass(2 * 3600_000)
+      const taken = await w.read(controller)
+      expect(taken).toMatchObject({ deeplol: true, opgg: false, unnamed: true })
+      expect(taken.account).toBeUndefined()
+      // Not after a restart either, and the stranger is not asked about again.
+      controller.dispose()
+      let restarted = w.install()
+      expect((await restarted.read(false)).account).toBeUndefined()
+      await pass(61_000)
+      w.asked.length = 0
+      await w.read(restarted)
+      expect(w.named()).toEqual([`opgg ${text(BEFORE)}`, `profile ${text(BEFORE)}`])
+      restarted.dispose()
+
+      // The same, with nobody taking the Riot ID it passed through: nobody goes by it on either
+      // source, for as long as the account does not play.
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+      w = renaming()
+      controller = w.install()
+      await w.read(controller)
+      w.rename(PASSING)
+      w.play(1)
+      w.rename(THIRD)
+      for (let i = 0; i < 3; i++) {
+        await pass(2 * 3600_000)
+        const state = await w.read(controller)
+        expect(state).toMatchObject({ deeplol: true, opgg: false, unnamed: true })
+        expect(state.account).toBeUndefined()
+      }
+      controller.dispose()
+      restarted = w.install()
+      expect((await restarted.read(false)).account).toBeUndefined()
+      restarted.dispose()
+    })
+
+    it('lets go of the Riot ID it was followed under once both sources know nobody under it', async () => {
+      const THIRD: RiotId = { gameName: 'Again', tagLine: 'n3' }
+      const w = renaming()
+      const controller = w.install()
+      await w.read(controller)
+      w.rename(AFTER)
+      w.play(1)
+      await pass(2 * 3600_000)
+      expect(await w.read(controller)).toMatchObject({ opgg: true, deeplol: true, account: AFTER })
+      // It changes its Riot ID once more and has not played yet. Nobody took the one it left.
+      w.rename(THIRD)
+      await pass(2 * 3600_000)
+      const left = await w.read(controller)
+      expect(left).toMatchObject({ deeplol: true, opgg: false, unnamed: true })
+      expect(left.account).toBeUndefined()
+      // The Riot ID that leads nowhere is neither shown nor asked for again.
+      await pass(61_000)
+      w.asked.length = 0
+      expect((await w.read(controller)).unnamed).toBe(true)
+      expect(w.named()).toEqual([`opgg ${text(BEFORE)}`, `profile ${text(BEFORE)}`])
+      controller.dispose()
+    })
+
+    it('says so when the account changed its Riot ID before it was ever read here, and reads it again once a release names it', async () => {
+      const w = renaming()
+      // The account was renamed before this installation first showed its champion.
+      w.rename(AFTER)
+      w.play(3)
+      await pass(4 * 3600_000)
+      const controller = w.install()
+      const lost = await w.read(controller)
+      expect(lost).toMatchObject({ opgg: false, deeplol: false, lost: true, games: [] })
+      expect(lost.checkedAt).toBeNull()
+      expect(w.named()).toEqual([`opgg ${text(BEFORE)}`, `profile ${text(BEFORE)}`])
+      // Nothing was learnt, and nothing but the two questions by name was asked.
+      expect(await w.accounts.known(ADDED)).toEqual({})
+      expect(w.asked).toHaveLength(2)
+      // The same answer at later checks is logged once.
+      await pass(600_000)
+      expect(await w.read(controller)).toMatchObject({ lost: true })
+      expect(w.warn.mock.calls).toEqual([[LOST]])
+      expect(w.info).not.toHaveBeenCalled()
+      // Both sources go down for a while: it is still the account that cannot be found, not a
+      // source that will be back.
+      w.down.opgg = w.down.deeplol = true
+      await pass(600_000)
+      expect(await w.read(controller)).toMatchObject({ lost: true, opgg: false, deeplol: false })
+      w.down.opgg = w.down.deeplol = false
+      expect(w.warn.mock.calls).toEqual([[LOST]])
+      controller.dispose()
+
+      // A release whose registry names the account's new Riot ID reads it again.
+      const renamed = { ...ADDED, ...AFTER }
+      const updated = w.install(renamed)
+      const found = await w.read(updated)
+      expect(found).toMatchObject({ opgg: true, deeplol: true })
+      expect(found.lost).toBeUndefined()
+      expect(found.account).toBeUndefined()
+      expect(found.games).toHaveLength(100)
+      updated.dispose()
+    })
+
+    it('does not call an account lost while either source has not said that nobody goes by its Riot ID', async () => {
+      const w = renaming()
+      w.rename(AFTER)
+      w.play(1)
+      await pass(2 * 3600_000)
+      // DEEPLOL says nobody goes by the Riot ID. OP.GG does not answer at all.
+      w.down.opgg = true
+      let controller = w.install()
+      let state = await w.read(controller)
+      expect(state).toMatchObject({ opgg: false, deeplol: false })
+      expect(state.lost).toBeUndefined()
+      controller.dispose()
+      // OP.GG says so. DEEPLOL does not answer.
+      w.down.opgg = false
+      w.down.deeplol = true
+      controller = w.install()
+      state = await w.read(controller)
+      expect(state).toMatchObject({ opgg: false, deeplol: false })
+      expect(state.lost).toBeUndefined()
+      controller.dispose()
+      expect(w.warn).not.toHaveBeenCalled()
+      // DEEPLOL does not know the Riot ID (yet) although the account still goes by it, and OP.GG
+      // lists the account: it is read from the one source, and it is not lost.
+      w.down.deeplol = false
+      w.rename(BEFORE)
+      w.hide(BEFORE)
+      controller = w.install()
+      state = await w.read(controller)
+      expect(state).toMatchObject({ opgg: true, deeplol: false })
+      expect(state.lost).toBeUndefined()
+      expect(w.warn).not.toHaveBeenCalled()
+      controller.dispose()
+    })
+
+    it('concludes nothing from a reading that was ended before its questions were answered', async () => {
+      const w = renaming()
+      w.rename(AFTER)
+      await pass(2 * 3600_000)
+      const controller = w.install()
+      // The questions are on their way when the champion is left.
+      const answer = w.hold()
+      void controller.read(true)
+      await pass(50)
+      controller.cancel()
+      answer()
+      await pass(5_000)
+      const cut = await controller.read(false)
+      expect(cut.refreshing).toBe(false)
+      expect(cut.lost).toBeUndefined()
+      expect(w.warn).not.toHaveBeenCalled()
+      expect(await w.accounts.known(ADDED)).toEqual({})
+      // The next reading, left alone, finds out.
+      expect(await w.read(controller)).toMatchObject({ lost: true })
+      controller.dispose()
+
+      // The same for an account that is being followed: a reading that was cut off while both
+      // sources were saying "nobody" does not make it nameless.
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+      const v = renaming()
+      const followed = v.install()
+      await v.read(followed)
+      v.rename(AFTER)
+      await pass(2 * 3600_000)
+      const release = v.hold()
+      void followed.read(true)
+      await pass(50)
+      followed.cancel()
+      release()
+      await pass(5_000)
+      const ended = await followed.read(false)
+      expect(ended.unnamed).toBeUndefined()
+      expect(v.info).not.toHaveBeenCalled()
+      expect(await v.read(followed)).toMatchObject({ unnamed: true })
+      followed.dispose()
+    })
+
+    it('keeps what it learnt about the accounts in one file next to the cache files', async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'akari-specialists-'))
+      const w = renaming()
+      // Only the clock stays fixed: the files are written by real disk operations.
+      vi.useRealTimers()
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime((reference(0).match_creation_time + 2500) * 1000)
+      const histories = new SpecialistHistories({
+        directory,
+        version: 'test',
+        enabled: () => true,
+        notify: vi.fn(),
+        warn: vi.fn(),
+        fetch: w.fetch
+      })
+      try {
+        await histories.read(ADDED.championId, true, 1)
+        const expected = [ACCOUNT_MEMORY_FILE, specialistCacheFile(ADDED)].sort()
+        await vi.waitFor(async () => expect((await readdir(directory)).sort()).toEqual(expected))
+        histories.dispose()
+        const file = JSON.parse(await readFile(join(directory, ACCOUNT_MEMORY_FILE), 'utf8'))
+        // One entry, under the registry's pin: the account's identifier and its Riot ID.
+        expect(Object.keys(file.accounts)).toEqual([ADDED.identity.deeplol])
+        expect(file.accounts[ADDED.identity.deeplol]).toMatchObject({ id: ID, confirmed: BEFORE })
+        // The games' file holds games and nothing that names the account.
+        const games = await readFile(join(directory, specialistCacheFile(ADDED)), 'utf8')
+        expect(games).not.toContain(ID)
+        expect(games).not.toContain(ADDED.gameName)
+      } finally {
+        histories.dispose()
+        await rm(directory, { force: true, recursive: true })
+      }
+    })
   })
 })

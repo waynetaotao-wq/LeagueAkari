@@ -100,3 +100,35 @@ export const AnotherSpecialistInGame = story(
   { specialist: STRONGER, lane: 'middle', target: { id: AHRI, reason: 'assigned' }, inGame: true },
   640
 )
+
+/**
+ * That account changed its Riot ID (a made-up one here) and is followed. The card keeps its
+ * title. Open the details: the header names the account as it is called now, a line says what
+ * it was called, and the two links lead to the new name.
+ */
+export const RenamedAccountFollowed = story({
+  specialist: STRONGER,
+  lane: 'middle',
+  target: { id: AHRI, reason: 'assigned' },
+  renamedTo: { gameName: 'New Name', tagLine: 'KR2' }
+})
+
+/**
+ * That account left its registered Riot ID and has not played since: its games are still read,
+ * but nothing says what it is called now. Open the details: the header shows the card's title
+ * in place of a Riot ID, a line says why, and there are no profile links.
+ */
+export const RenamedAccountNotNamedYet = story({
+  specialist: STRONGER,
+  lane: 'middle',
+  target: { id: AHRI, reason: 'assigned' },
+  unnamed: true
+})
+
+/** The account changed its Riot ID before it was ever read here: the card says what helps. */
+export const RenamedAccountLost = story({
+  specialist: STRONGER,
+  lane: 'middle',
+  target: { id: AHRI, reason: 'assigned' },
+  lost: true
+})

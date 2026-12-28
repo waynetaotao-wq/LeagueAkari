@@ -1,7 +1,18 @@
 export type SpecialistFetch = (url: string, init: RequestInit) => Promise<Response>
 
 export class SourceError extends Error {
-  constructor(public readonly limited = false) {
+  /**
+   * `status`: the HTTP status of a reply that was refused, when that is why.
+   * `unknown`: the source answered, and its answer is that it knows nobody (or only somebody
+   * else: `taken`) under what it was asked for. A source that is down, slow or changed never
+   * says so.
+   */
+  constructor(
+    public readonly limited = false,
+    public readonly status?: number,
+    public readonly unknown = status === 404,
+    public readonly taken = false
+  ) {
     super(limited ? 'rate-limited' : 'invalid-response')
   }
 }
@@ -23,7 +34,7 @@ export async function request(
   })
   if (!response.ok || Number(response.headers.get('content-length')) > maxBytes) {
     await response.body?.cancel().catch(() => {})
-    throw new SourceError(response.status === 429)
+    throw new SourceError(response.status === 429, response.status)
   }
   let body = ''
   if (response.body) {

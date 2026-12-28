@@ -1,5 +1,7 @@
 import { LANE_ORDER, type LaneName } from '@shared/utils/lane-assignment'
 
+import type { SpecialistRiotId } from './registry'
+
 export * from './registry'
 
 export const SPECIALIST_BUILDS_MAIN_NAMESPACE = 'specialist-builds-main'
@@ -98,6 +100,24 @@ export interface SpecialistHistory {
    * of them. Never set for a history that is read ahead (Zed99).
    */
   filling?: boolean
+  /**
+   * The Riot ID a source answers to with the account now, when that is no longer the
+   * registry's: the account changed its name and is followed by its identifier. The details
+   * name it and the profile links use it. Never a Riot ID that was only read from a record.
+   */
+  account?: SpecialistRiotId
+  /**
+   * The account is followed by its identifier, but both sources have said that none of the Riot
+   * IDs known for it is its own: it changed its name, and no source has confirmed the new one
+   * yet. The details then name no Riot ID and link nowhere.
+   */
+  unnamed?: boolean
+  /**
+   * Both sources answered that they know no account, or only somebody else, under every Riot ID
+   * this installation has for it, and it never read the account before: most likely it changed
+   * its name before its first reading here. Only a release that names it again can read it.
+   */
+  lost?: boolean
 }
 
 /**

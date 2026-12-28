@@ -113,6 +113,9 @@ opgg:
     loading: Updating KR games
     checked: '{{status}} · Last successful check {{time}}'
     unavailable: History unavailable. Retrying automatically.
+    lost: No account answers to the Riot ID on record, most likely a rename. It can be read again after an update.
+    renamed: 'Renamed from {{was}} to {{now}}. Followed automatically.'
+    unnamed: This account changed its Riot ID and the new one is not confirmed yet. Games keep updating.
     offline: Showing saved games
     noCachedMatch: 'No saved game vs {{champion}}. Updates resume when online.'
     pendingLane: 'Waiting for the enemy {{lane}} to lock in'

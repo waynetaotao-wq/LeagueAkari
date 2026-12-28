@@ -245,6 +245,8 @@
       :reason="target.reason"
       :reason-label="reasonLabel"
       :specialist="specialist"
+      :current="history?.account"
+      :unnamed="history?.unnamed"
       :own="own"
       :lane="knownLane"
       :catalogue="catalogue"
@@ -366,17 +368,28 @@ const cached = computed(
     !!props.history?.games.length &&
     (props.failed || (!props.history?.opgg && !props.history?.deeplol))
 )
+// The account changed its Riot ID before this installation ever read it: waiting does not help,
+// so the card says what does.
+const lost = computed(() => !loading.value && !!props.history?.lost)
 const status = computed(() => {
   const data = props.history
   if (!data?.checkedAt)
-    return t(loading.value ? 'opgg.specialist.loading' : 'opgg.specialist.unavailable')
+    return t(
+      loading.value
+        ? 'opgg.specialist.loading'
+        : lost.value
+          ? 'opgg.specialist.lost'
+          : 'opgg.specialist.unavailable'
+    )
   const state = loading.value
     ? 'loading'
-    : cached.value
-      ? 'offline'
-      : healthy.value
-        ? 'updated'
-        : 'partial'
+    : lost.value
+      ? 'lost'
+      : cached.value
+        ? 'offline'
+        : healthy.value
+          ? 'updated'
+          : 'partial'
   return t('opgg.specialist.checked', {
     status: t('opgg.specialist.' + state),
     time: dateTime(data.checkedAt / 1000)
@@ -393,6 +406,7 @@ const waiting = computed(() => {
 })
 const emptyMessage = computed(() => {
   if (loading.value) return t('opgg.specialist.loading')
+  if (lost.value) return t('opgg.specialist.lost')
   if (cached.value) return t('opgg.specialist.noCachedMatch', { champion: opponent.value })
   if (props.failed || (!props.history?.opgg && !props.history?.deeplol))
     return t('opgg.specialist.unavailable')

@@ -6,11 +6,14 @@ import {
   SPECIALIST_RUNE_PAGE,
   isSpecialistRunePage,
   isSpecialistRunePageTitle,
+  riotIdOf,
+  sameRiotId,
   specialistCacheFile,
   specialistFor,
   specialistLinks,
   specialistLogTag,
-  specialistRiotId
+  specialistRiotId,
+  specialistRiotIds
 } from './registry'
 
 describe('the registry of specialists', () => {
@@ -62,6 +65,74 @@ describe('the registry of specialists', () => {
       expect(new URL(opgg).hostname).toBe('op.gg')
       expect(new URL(deeplol).hostname).toBe('www.deeplol.gg')
     }
+  })
+
+  it('names and links the account under the Riot ID it goes by now, once it changed it', () => {
+    const added = specialistFor(61)!
+    const current = { gameName: '새 이름', tagLine: 'KR2' }
+    expect(specialistRiotId(added, current)).toBe('새 이름#KR2')
+    expect(specialistRiotId(added)).toBe('Stronger#kr51')
+    const { opgg, deeplol } = specialistLinks(added, current)
+    for (const link of [opgg, deeplol]) {
+      expect(link).not.toMatch(/[\s#]/)
+      expect(decodeURIComponent(new URL(link).pathname)).toMatch(/\/kr\/새 이름-KR2$/)
+      // Nothing of the Riot ID it left is in the address.
+      expect(link).not.toContain('Stronger')
+    }
+    expect(new URL(opgg).hostname).toBe('op.gg')
+    expect(new URL(deeplol).hostname).toBe('www.deeplol.gg')
+  })
+})
+
+describe('Riot IDs', () => {
+  const added = specialistFor(61)!
+  const registry = { gameName: 'Stronger', tagLine: 'kr51' }
+
+  it('takes two short one-line parts without the separator, as they are written', () => {
+    expect(riotIdOf('지 훈', 'KJH')).toEqual({ gameName: '지 훈', tagLine: 'KJH' })
+    expect(riotIdOf(' a ', 'b')).toEqual({ gameName: ' a ', tagLine: 'b' })
+    expect(riotIdOf('x'.repeat(48), 'y')).not.toBeNull()
+    for (const [name, tag] of [
+      ['', 'tag'],
+      ['name', ''],
+      ['na#me', 'tag'],
+      ['name', '#'],
+      ['na\nme', 'tag'],
+      ['name', 'ta\u007fg'],
+      ['x'.repeat(49), 'tag'],
+      [undefined, 'tag'],
+      ['name', null],
+      [5, 'tag'],
+      [{ toString: () => 'name' }, 'tag']
+    ])
+      expect(riotIdOf(name, tag)).toBeNull()
+  })
+
+  it('are the same only when both parts are written the same', () => {
+    expect(sameRiotId(registry, { ...registry })).toBe(true)
+    expect(sameRiotId(registry, { gameName: 'stronger', tagLine: 'kr51' })).toBe(false)
+    expect(sameRiotId(registry, { gameName: 'Stronger', tagLine: 'KR51' })).toBe(false)
+    expect(sameRiotId(registry, { gameName: 'Stronger ', tagLine: 'kr51' })).toBe(false)
+    expect(sameRiotId(registry, undefined)).toBe(false)
+    expect(sameRiotId(undefined, undefined)).toBe(false)
+  })
+
+  it('are asked for in the order given, then the registry’s, each once and three at most', () => {
+    expect(specialistRiotIds(added)).toEqual([registry])
+    const a = { gameName: 'A', tagLine: '1' }
+    const b = { gameName: 'B', tagLine: '2' }
+    const c = { gameName: 'C', tagLine: '3' }
+    expect(specialistRiotIds(added, [a, b])).toEqual([a, b, registry])
+    expect(specialistRiotIds(added, [a, undefined, { ...a }, registry, b])).toEqual([
+      a,
+      registry,
+      b
+    ])
+    expect(specialistRiotIds(added, [a, b, c])).toEqual([a, b, c])
+    // What cannot be a Riot ID is never asked for, and nothing but the two parts is passed on.
+    expect(
+      specialistRiotIds(added, [{ gameName: 'bad#', tagLine: 'x' }, { ...a, at: 5 } as typeof a])
+    ).toEqual([a, registry])
   })
 })
 

@@ -5,15 +5,19 @@
  *
  * To add or replace an entry, confirm the account on both public sources first and pin what each
  * of them reports (see the manual, §3.28): the Riot ID exactly as both spell it, and the SHA-256
- * of the account identifier each source returns for it. A renamed, recycled or mistyped Riot ID
- * then fails closed instead of showing somebody else's games.
+ * of the account identifier each source returns for it.
+ *
+ * The pins are what says whose games these are. The Riot ID only finds the account the first
+ * time: an account that changes its Riot ID keeps its identifiers, so it is followed under its
+ * new name without a change here (2026-12-28). A Riot ID that somebody else took over, or one
+ * that was mistyped, answers with another identifier and is never used.
  */
 export interface Specialist {
   /** The champion this account is the reference for. */
   championId: number
-  /** Short name on the card, in the status texts and in the log. */
+  /** Short name on the card, in the status texts and in the log. It stays when the account renames. */
   label: string
-  /** The Riot ID, exactly as OP.GG and DEEPLOL both spell it. */
+  /** The Riot ID the account was confirmed under, exactly as OP.GG and DEEPLOL both spelt it. */
   gameName: string
   tagLine: string
   /** Only KR is read. The loaders, the queue filter and the texts ("韩服") assume it. */
@@ -111,9 +115,54 @@ export function specialistFor(championId: unknown): Specialist | undefined {
   return typeof championId === 'number' ? byChampion.get(championId) : undefined
 }
 
-/** `Zed#99KR1`. */
-export function specialistRiotId(specialist: Specialist) {
-  return `${specialist.gameName}#${specialist.tagLine}`
+/** A Riot ID: the two parts around the `#`. */
+export interface SpecialistRiotId {
+  gameName: string
+  tagLine: string
+}
+
+// Either part of a Riot ID as a source may report it: short, one line, and without the `#`
+// that separates the two.
+function isRiotIdPart(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.length || value.length > 48 || value.includes('#'))
+    return false
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  return true
+}
+
+/** The Riot ID made of these two parts, or null when they cannot be one. */
+export function riotIdOf(gameName: unknown, tagLine: unknown): SpecialistRiotId | null {
+  return isRiotIdPart(gameName) && isRiotIdPart(tagLine) ? { gameName, tagLine } : null
+}
+
+/** Compared exactly as written: a Riot ID that only looks the same is another one. */
+export function sameRiotId(a: SpecialistRiotId | undefined, b: SpecialistRiotId | undefined) {
+  return !!a && !!b && a.gameName === b.gameName && a.tagLine === b.tagLine
+}
+
+/**
+ * The Riot IDs to ask a source for, in this order: the ones the account was found under most
+ * recently (`known`, newest first), then the one of the registry. Three at most.
+ */
+export function specialistRiotIds(
+  specialist: Specialist,
+  known: readonly (SpecialistRiotId | undefined)[] = []
+): SpecialistRiotId[] {
+  const ids: SpecialistRiotId[] = []
+  for (const candidate of [...known, specialist]) {
+    const id = candidate && riotIdOf(candidate.gameName, candidate.tagLine)
+    if (id && !ids.some((other) => sameRiotId(other, id))) ids.push(id)
+  }
+  return ids.slice(0, 3)
+}
+
+/** `Zed#99KR1`. `current`: the Riot ID the account is found under now, when it changed it. */
+export function specialistRiotId(specialist: Specialist, current?: SpecialistRiotId) {
+  const { gameName, tagLine } = current ?? specialist
+  return `${gameName}#${tagLine}`
 }
 
 /**
@@ -136,9 +185,13 @@ export function specialistCacheFile(specialist: Specialist) {
   )
 }
 
-/** The public profile pages of the account, for the links below a game's details. */
-export function specialistLinks(specialist: Specialist) {
-  const path = `${specialist.region}/${encodeURIComponent(specialist.gameName)}-${encodeURIComponent(specialist.tagLine)}`
+/**
+ * The public profile pages of the account, for the links below a game's details. Both sites
+ * address a profile by its Riot ID, so `current` has to be given once the account changed it.
+ */
+export function specialistLinks(specialist: Specialist, current?: SpecialistRiotId) {
+  const { gameName, tagLine } = current ?? specialist
+  const path = `${specialist.region}/${encodeURIComponent(gameName)}-${encodeURIComponent(tagLine)}`
   return {
     opgg: `https://op.gg/lol/summoners/${path}`,
     deeplol: `https://www.deeplol.gg/summoner/${path}`

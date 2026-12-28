@@ -85,8 +85,14 @@ export function readRpcResult(body: string, id: number): unknown {
         .filter(Boolean)
   for (const frame of frames) {
     const envelope = JSON.parse(frame)
-    if (envelope?.jsonrpc === '2.0' && envelope.id === id && !envelope.error && envelope.result)
-      return envelope.result
+    if (envelope?.jsonrpc !== '2.0' || envelope.id !== id) continue
+    if (!envelope.error && envelope.result) return envelope.result
+    // The one refusal that is an answer: the server knows nobody under the Riot ID it was asked
+    // for. Its text is compared, never shown or logged. ("Method not found" and the like are not
+    // that answer.)
+    const message: unknown = envelope.error?.message
+    if (typeof message === 'string' && /\bsummoner not found\b/i.test(message))
+      throw new SourceError(false, undefined, true)
   }
   throw new SourceError()
 }

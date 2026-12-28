@@ -10,12 +10,15 @@ import { MAX_GAMES, gameSchemaFor, recentGames } from './records'
  * 1: mid games only, no lane field. 2 (2026-12-24): each game names its lane.
  * A build that only knows 1 rejects a 2 file and starts again from its bundled games,
  * so it can never show another lane's game as a mid game.
+ * 3 (2026-12-28): a game counts by the account's identifier, whatever Riot ID its record
+ * carries. A 2 file was filled while games the account played under an earlier name were
+ * left out, so the source is read again from the first page to find them.
  */
-export const HISTORY_CACHE_VERSION = 2
+export const HISTORY_CACHE_VERSION = 3
 
 const createSchema = (championId: number) =>
   z.object({
-    version: z.literal([1, HISTORY_CACHE_VERSION]),
+    version: z.literal([1, 2, HISTORY_CACHE_VERSION]),
     catalogue: catalogueSchema.nullable().catch(null),
     games: z.array(gameSchemaFor(championId)).max(MAX_GAMES),
     checked: z.array(z.int().positive()).max(20),
@@ -48,8 +51,9 @@ export class HistoryCacheLoader {
       if ((await stat(this._file)).size > 5 * 1024 * 1024) return null
       const parsed = this._schema.parse(JSON.parse(await readFile(this._file, 'utf8')))
       if (parsed.checkedAt > now + 60000) return null
-      // A version 1 file skipped every game outside mid. Its games stay (as mid games),
-      // but the source has to be read again from the first page to find the others.
+      // A version 1 file skipped every game outside mid, a version 2 file every game the account
+      // played under an earlier Riot ID. Their games stay (a version 1 game as a mid game), but
+      // the source has to be read again from the first page to find the others.
       const rescan =
         now - parsed.checkedAt > 7 * 86400000 || parsed.version !== HISTORY_CACHE_VERSION
       return {

@@ -111,6 +111,9 @@ opgg:
     loading: 正在更新韩服实战
     checked: '{{status}} · 上次成功读取 {{time}}'
     unavailable: 战绩源暂时不可用，稍后自动重试
+    lost: 按已知的名字找不到这个账号，多半是改名了，要等程序更新后才能读取
+    renamed: '账号已从 {{was}} 改名为 {{now}}，已自动跟随'
+    unnamed: 这个账号改了名字，新名字还没确认；对局照常更新
     offline: 当前使用本地缓存
     noCachedMatch: '缓存里暂无对阵{{champion}}的记录，联网后自动更新'
     pendingLane: '等待敌方{{lane}}锁定'

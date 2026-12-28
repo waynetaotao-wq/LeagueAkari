@@ -3,17 +3,25 @@ import {
   type Specialist,
   type SpecialistHistory,
   type SpecialistHistoryUpdate,
+  sameRiotId,
   specialistCacheFile,
   specialistFor,
   specialistLogTag
 } from '@shared/shards/specialist-builds'
 import { join } from 'node:path'
 
+import {
+  ACCOUNT_MEMORY_FILE,
+  AccountMemory,
+  type AccountStore,
+  accountName,
+  knownRiotIds
+} from './account-memory'
 import { CatalogueLoader, verifyRuneRows } from './catalogue-loader'
 import { DeeplolLoader } from './deeplol-loader'
 import { HISTORY_CACHE_VERSION, type HistoryCache, HistoryCacheLoader } from './history-cache'
 import { loadLatest, mergeGames } from './history-loader'
-import { OpggLoader } from './opgg-loader'
+import { type OpggEntry, OpggLoader } from './opgg-loader'
 import { recentGames } from './records'
 import { SourceError, type SpecialistFetch } from './transport'
 import { bundledHistory, offlineLabels } from './verified-history'
@@ -30,9 +38,15 @@ interface HistoryDependencies {
   bundled?: (now: number) => HistoryCache | null
   /** The label catalogue shared by every specialist's history. */
   catalogues?: CatalogueLoader
+  /**
+   * What was learnt about the account in earlier readings, so that it is still found after it
+   * changed its Riot ID. Without one, what is learnt lasts as long as this history.
+   */
+  accounts?: AccountStore
   enabled: () => boolean
   notify: () => void
   warn: (message: string) => void
+  info?: (message: string) => void
 }
 
 const empty: SpecialistHistory = {
@@ -114,9 +128,13 @@ export class SpecialistHistoryController {
   // On demand: older pages may be asked for. Not after a check that found no full newest page
   // or was told to slow down, and not after a page that failed, until the next check.
   private _canFill = true
+  private readonly _accounts: AccountStore
+  // What the log last said about the account's Riot ID, so that it says each thing once.
+  private _reported: 'followed' | 'unnamed' | 'lost' | null = null
 
   constructor(private readonly _deps: HistoryDependencies) {
     this._catalogues = _deps.catalogues ?? new CatalogueLoader()
+    this._accounts = _deps.accounts ?? new AccountMemory(null)
   }
 
   private get _onDemand() {
@@ -226,26 +244,63 @@ export class SpecialistHistoryController {
     )
   }
 
+  /**
+   * Brings the status in line with what is known about the account: the Riot ID it goes by now
+   * when that is no longer the registry's (`account`), that it left the registry's without a
+   * newer one being known yet (`unnamed`), or that it cannot be found at all (`lost`). The log
+   * says which of the three, once each time it changes, and never a Riot ID or an identifier.
+   */
+  private async _account(lost = false) {
+    const { specialist } = this._deps
+    const { account, unnamed } = accountName(specialist, await this._accounts.known(specialist))
+    const changed =
+      !!this._state.lost !== lost ||
+      !!this._state.unnamed !== !!unnamed ||
+      !!account !== !!this._state.account ||
+      (!!account && !sameRiotId(account, this._state.account))
+    if (changed) {
+      const next: SpecialistHistory = { ...this._state }
+      delete next.account
+      delete next.unnamed
+      delete next.lost
+      if (account) next.account = account
+      if (unnamed) next.unnamed = true
+      if (lost) next.lost = true
+      this._state = next
+    }
+    const report = lost ? 'lost' : account ? 'followed' : unnamed ? 'unnamed' : null
+    if (report && report !== this._reported) {
+      const tag = `Account: ${specialistLogTag(specialist)}`
+      if (report === 'lost') this._deps.warn(`${tag} found=no`)
+      else this._deps.info?.(`${tag} renamed=yes name=${account ? 'known' : 'unknown'}`)
+    }
+    this._reported = report
+    return changed
+  }
+
   private async _restore() {
     const now = Date.now()
     const persisted = await this._deps.cache.load(now)
     const bundled = this._deps.bundled?.(now) ?? null
     const data = persisted ?? bundled
-    if (!data) return
-    // A newer snapshot can invalidate an old cross-source match. Restore only missing games.
-    const games =
-      persisted && bundled ? mergeGames(persisted.games, bundled.games, now, true) : data.games
-    this._state = {
-      ...empty,
-      games,
-      catalogue: data.catalogue,
-      checkedAt: data.checkedAt,
-      partial: !!data.conflicts?.length,
-      conflicts: data.conflicts
+    if (data) {
+      // A newer snapshot can invalidate an old cross-source match. Restore only missing games.
+      const games =
+        persisted && bundled ? mergeGames(persisted.games, bundled.games, now, true) : data.games
+      this._state = {
+        ...empty,
+        games,
+        catalogue: data.catalogue,
+        checkedAt: data.checkedAt,
+        partial: !!data.conflicts?.length,
+        conflicts: data.conflicts
+      }
+      this._checked = data.checked
+      this._nextPage = data.nextPage
+      this._recheckRunes()
     }
-    this._checked = data.checked
-    this._nextPage = data.nextPage
-    this._recheckRunes()
+    // The profile links have to lead to the account's current Riot ID before the first reading.
+    await this._account()
   }
 
   private _recheckRunes() {
@@ -309,8 +364,26 @@ export class SpecialistHistoryController {
         if (!this._enabled() || ended.aborted) throw new SourceError()
         return this._deps.fetch(url, init)
       }
-      const deep = new DeeplolLoader(fetch, signal, this._deps.specialist)
-      const older = check ? await this._check(deep, fetch, signal, ended, started) : true
+      // What earlier readings learnt about the account: the identifier it keeps and the Riot IDs
+      // it was found under, for the case that the registry's no longer leads to it.
+      const known = await this._accounts.known(this._deps.specialist)
+      const deep = new DeeplolLoader(fetch, signal, this._deps.specialist, known)
+      const older = check
+        ? await this._check(
+            deep,
+            new OpggLoader(
+              fetch,
+              signal,
+              this._deps.version,
+              this._deps.specialist,
+              knownRiotIds(this._deps.specialist, known)
+            ),
+            fetch,
+            signal,
+            ended,
+            started
+          )
+        : true
       if (older === null) return
       if (limit) await this._fill(deep, ended, signal, limit, wanted, check)
       else await this._ahead(deep, signal, older)
@@ -325,14 +398,27 @@ export class SpecialistHistoryController {
    */
   private async _check(
     deep: DeeplolLoader,
+    opggLoader: OpggLoader,
     fetch: SpecialistFetch,
     signal: AbortSignal,
     ended: AbortSignal,
     started: number
   ): Promise<boolean | null> {
+    // The newest page is asked for once. The other source's list may have to wait for it: see
+    // `_listed`.
+    let newest: Promise<unknown> | undefined
     const sources = {
-      opgg: new OpggLoader(fetch, signal, this._deps.version, this._deps.specialist),
-      deep
+      deep: {
+        page: (offset: number, checked?: number[]) => {
+          const page = deep.page(offset, checked)
+          if (!offset) newest ??= page
+          return page
+        }
+      },
+      opgg: {
+        history: () => this._listed(opggLoader, deep, () => newest),
+        game: (entry: OpggEntry) => opggLoader.game(entry)
+      }
     }
     const catalogue = this._catalogues
       .load(fetch, signal, this._state.catalogue)
@@ -344,7 +430,25 @@ export class SpecialistHistoryController {
       Date.now(),
       this._state.conflicts
     )
+    // The newest record may carry a Riot ID that has not answered in this reading: that one is
+    // asked for too, because only a Riot ID the account answers to is its name.
+    let slowed = false
+    if (latest.deeplol) await deep.settle().catch(() => void (slowed = true))
+    // Kept for the next reading, whatever becomes of this one: the identifier the account was
+    // read by, what each source answered about the Riot IDs it was asked for, and the Riot ID
+    // on the newest record. What follows from them is decided in one place (`advance`).
+    await this._accounts.learn(this._deps.specialist, {
+      at: Math.floor(Date.now() / 1000),
+      id: deep.id,
+      seen: deep.newest,
+      deeplol: deep.answers(),
+      opgg: opggLoader.answers()
+    })
     if (!this._enabled()) return null
+    if (slowed) {
+      latest.limited = true
+      latest.canBackfill = false
+    }
     const { opgg, deeplol, partial, games } = latest
     // A reading that was ended before both sources had answered is no check of them. It sets no
     // wait before the next one, so that the reading begins at once when the champion is shown
@@ -356,6 +460,13 @@ export class SpecialistHistoryController {
     if (unfinished && !deeplol) return null
     this._canFill = latest.canBackfill
     this._state = { ...this._state, opgg, deeplol, partial, games, conflicts: latest.conflicts }
+    // Lost: both sources answered for every Riot ID this installation knows, and each answer
+    // was that it is nobody's or somebody else's, with no identifier remembered to go on by.
+    // A source that is down, slow or cut off says no such thing; once the account is lost it
+    // stays so until a source reads it again, whatever makes the readings in between fail.
+    await this._account(
+      !opgg && !deeplol && ((deep.missing && opggLoader.missing) || !!this._state.lost)
+    )
     if (!opgg && !deeplol) {
       this._state.catalogue = await catalogue
       return null
@@ -371,6 +482,33 @@ export class SpecialistHistoryController {
     this._recheckRunes()
     await this._save()
     return latest.canBackfill
+  }
+
+  /**
+   * OP.GG's list of the account's newest games. It can only be asked by Riot ID. When it knows
+   * nobody (or only somebody else) under every Riot ID this installation has for the account,
+   * the other source's newest page may carry one that was not asked for yet: the name the
+   * account took since. That one is asked for in the same reading, once the page is there.
+   */
+  private async _listed(
+    opgg: OpggLoader,
+    deep: DeeplolLoader,
+    newest: () => Promise<unknown> | undefined
+  ) {
+    try {
+      return await opgg.history()
+    } catch (error) {
+      if (!opgg.missing) throw error
+      await newest()?.catch(() => {})
+      const carried = deep.newest
+      if (!carried) throw error
+      try {
+        return await opgg.retry(carried)
+      } catch (again) {
+        // What made the list fail stays the reason, unless the source now asks for fewer requests.
+        throw again instanceof SourceError && again.limited ? again : error
+      }
+    }
   }
 
   /** Read ahead (Zed99): the first reading goes on for four more pages, a later one for one. */
@@ -458,10 +596,13 @@ interface HistoriesDependencies {
   directory: string
   /** Where a specialist's games are kept, in place of its file in `directory`. */
   cache?: (specialist: Specialist) => Cache
+  /** What is remembered about the accounts, in place of its file in `directory`. */
+  accounts?: AccountStore
   enabled: () => boolean
   /** A specialist's games or reading status changed. */
   notify: (championId: number) => void
   warn: (message: string) => void
+  info?: (message: string) => void
 }
 
 /**
@@ -475,11 +616,16 @@ interface HistoriesDependencies {
 export class SpecialistHistories {
   private readonly _controllers = new Map<number, SpecialistHistoryController>()
   private readonly _catalogues = new CatalogueLoader()
+  // One memory of the accounts for all histories: one small file next to the cache files.
+  private readonly _accounts: AccountStore
   // Which windows show an on-demand champion, and when each last asked for a fresh reading.
   private readonly _viewers = new Map<number, Map<unknown, number>>()
   private _disposed = false
 
-  constructor(private readonly _deps: HistoriesDependencies) {}
+  constructor(private readonly _deps: HistoriesDependencies) {
+    this._accounts =
+      _deps.accounts ?? new AccountMemory(join(_deps.directory, ACCOUNT_MEMORY_FILE), _deps.warn)
+  }
 
   start() {
     for (const specialist of SPECIALISTS) if (specialist.prefetch) this._of(specialist)?.start()
@@ -553,6 +699,7 @@ export class SpecialistHistories {
       const { directory, notify, cache, ...shared } = this._deps
       controller = new SpecialistHistoryController({
         ...shared,
+        accounts: this._accounts,
         specialist,
         cache:
           cache?.(specialist) ??
