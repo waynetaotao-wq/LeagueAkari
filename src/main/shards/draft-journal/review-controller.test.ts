@@ -110,7 +110,9 @@ async function setup() {
     enemy: '',
     ally: '',
     sessionId: 'draft-a',
-    gameId: 999,
+    // As in a real champion select: the game-flow session still carries the id of the game
+    // before, the champion select names the game being drafted.
+    gameId: 998,
     selectedGameId: 999,
     champions: { 103: { id: 103 }, 238: { id: 238 } } as Record<number, { id: number }>
   })
@@ -268,6 +270,28 @@ describe.skipIf(!isSqliteAvailable)('local draft review evidence', () => {
     expect(await ids()).toEqual([21])
   })
 
+  // [lolps] The client writes the game-flow game id when a game starts and leaves it until the
+  // next one starts: during a champion select it is 0 (the first select of a client run) or the
+  // id of the game before (every later one; the client's own logs of 2026-12-28), never the id
+  // of the champion select. The archive is read whichever it is; the game left out is the one
+  // the champion select names, and the game before is an ordinary finished game.
+  it.each([
+    ['0, the first champion select of a client run', 0],
+    ['the id of the game before, every later champion select', 998],
+    ['this game’s id, in the moment the game starts', 999]
+  ])('reads the archive when the game-flow session carries %s', async (_what, flowGameId) => {
+    const h = await setup()
+    await h.archive(41)
+    await h.archive(998)
+    await h.archive(999)
+    h.update({ gameId: flowGameId, selectedGameId: 999 })
+    expect((await h.query()).map((row) => row.gameId).sort()).toEqual([41, 998])
+    // A champion select that does not name its game leaves nothing out, and certainly not the
+    // game the game-flow session happens to carry.
+    h.update({ selectedGameId: 0 })
+    expect((await h.query()).map((row) => row.gameId).sort()).toEqual([41, 998, 999])
+  })
+
   it('does no database work outside a live authorized selection, and reevaluates champion IDs on catalogue change', async () => {
     const h = await setup()
     await h.archive(31)
@@ -282,7 +306,6 @@ describe.skipIf(!isSqliteAvailable)('local draft review evidence', () => {
       { server: 'TENCENT_' },
       { puuid: 'player-3' },
       { ally: 'player-8' },
-      { selectedGameId: 888 },
       { champions: {} }
     ]) {
       const previous = { ...h.control }

@@ -788,10 +788,12 @@ const currentMap = computed(() => {
   if (!flow?.map) return undefined
   const gameId = flow.gameData?.gameId
   if (isCurrentMatchupGameData(observedMatchupSession.value, gameId)) return flow.map
-  // 选人中 gameflow 可能仍为 0。此时只认同一选人队列的峡谷规则，不接收另一局的地图。
+  // [lolps] 选人期间 gameflow 的 gameData.gameId 说明不了这是哪一局：客户端要到对局开始才写入本局
+  // 编号，在那之前它是 0（客户端启动后的第一局）或上一局的编号（2026-12-28 客户端日志实测，连续
+  // 11 局如此）。地图则在进入房间时就按当前队列换好了。所以选人中不看这个编号，只认「正在选人、
+  // 队列与选人一致、召唤师峡谷」；队列对不上时才当作别的对局，不接收它的地图。
   const queue = flow.gameData?.queue
   if (
-    gameId === 0 &&
     lcs.gameflow.phase === 'ChampSelect' &&
     flow.phase === 'ChampSelect' &&
     queue?.id > 0 &&

@@ -130,6 +130,24 @@ describe('personal presets during champion select', () => {
     }
   )
 
+  // [lolps] From the second game of a client run on, the client's game-flow session carries the
+  // id of the game before for the whole champion select (its own logs, 2026-12-28). A preset
+  // that waited for the two ids to agree was applied in the first champion select only.
+  it('applies the presets in the champion select that follows a game, whose id the game-flow session still carries', async () => {
+    const { data, settings, pages, setSummonerSpells, lock } = watchPresets()
+    settings.updateRunes(238, 'ranked-default', runes)
+    settings.updateSummonerSpells(238, 'ranked-middle', spells)
+    runInAction(() => {
+      data.champSelect.session.gameId = 102
+      Object.assign(data.gameflow.session, { phase: 'ChampSelect' })
+      Object.assign(data.gameflow.session.gameData, { gameId: 101 })
+    })
+    lock()
+    await settle()
+    expect(setSummonerSpells).toHaveBeenCalledWith(spells)
+    expect(pages[2]).toMatchObject({ ...runes, current: true })
+  })
+
   it('waits for the seat and leaves the page alone if it is renamed before the write', async () => {
     const { data, settings, pages, perks, setSummonerSpells } = watchPresets()
     settings.updateRunes(238, 'ranked-default', runes)

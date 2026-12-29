@@ -168,12 +168,21 @@ interface WorldOptions {
    * there before anything mounts.
    */
   openedDuring?: (client: ClientStage) => void
+  /**
+   * The lane-opponent widget is not there at all (the real window always creates it; this is
+   * the card on its own, with nobody publishing a lane or role statistics for it).
+   */
+  withoutPanel?: boolean
 }
 
 /** The moves of the stand-in League client that change which champion select is running. */
 interface ClientStage {
-  /** A solo queue champion select in which I am assigned mid and have locked my champion. */
-  enterRanked: (enemies?: number[], gameId?: number) => void
+  /**
+   * A solo queue champion select in which I am assigned mid and have locked my champion.
+   * `earlierGameId` is the id the client's game-flow session still carries: 0 in the first
+   * champion select of a client run, the id of the game before in every later one.
+   */
+  enterRanked: (enemies?: number[], gameId?: number, earlierGameId?: number) => void
   /** A champion select of a mode without lanes: no assigned position, no visible enemies. */
   enterModeSelect: (gameMode: string, championId: number, gameId?: number) => void
 }
@@ -463,10 +472,13 @@ function createWorld(options: WorldOptions = {}) {
   }
   let rankedGameId = 101
   const stage: ClientStage = {
-    enterRanked(enemies = [], gameId = 101) {
+    enterRanked(enemies = [], gameId = 101, earlierGameId = 0) {
       rankedGameId = gameId
       lcs.gameflow.session = {
-        gameData: { gameId: 0, queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5', mapId: 11 } }
+        gameData: {
+          gameId: earlierGameId,
+          queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5', mapId: 11 }
+        }
       }
       lcs.gameflow.phase = 'ChampSelect'
       lcs.champSelect.session = session(enemies, gameId)
@@ -512,6 +524,9 @@ function createWorld(options: WorldOptions = {}) {
   const historyRequests: number[] = []
   // Every champion the card told the main process it no longer shows.
   const leftChampions: number[] = []
+  // What the card told the main process for the in-game card: [game, opponent, pinned game,
+  // lane, champion] each time it changed.
+  const remembered: unknown[][] = []
   // What the main process says about the state of a history besides its games, and the cards
   // it tells that a history changed.
   const specialistStatus: Partial<SpecialistHistory> = {}
@@ -552,7 +567,7 @@ function createWorld(options: WorldOptions = {}) {
           return () => {}
         },
         stopShowing: async (championId: number) => void leftChampions.push(championId),
-        rememberDraft: async () => {}
+        rememberDraft: async (...told: unknown[]) => void remembered.push(told)
       })
       return () =>
         lcs.gameflow.phase === 'ChampSelect' && !lcs.champSelect.session?.isSpectating
@@ -587,7 +602,8 @@ function createWorld(options: WorldOptions = {}) {
           ...(options.zed99 ? [h(Zed99Probe)] : []),
           h(KeepAlive, null, {
             default: () =>
-              workspace.value === 'champ-select' && lcs.gameflow.phase === 'ChampSelect'
+              options.withoutPanel ||
+              (workspace.value === 'champ-select' && lcs.gameflow.phase === 'ChampSelect')
                 ? h(ChampSelectAssistant)
                 : h(DataView)
           })
@@ -638,6 +654,7 @@ function createWorld(options: WorldOptions = {}) {
       records: specialistGames,
       asked: historyRequests,
       left: leftChampions,
+      remembered,
       /** Status the main process reports with every history, for example `filling`. */
       status: specialistStatus,
       /** The main process says that this champion's history changed. */
@@ -870,13 +887,15 @@ function zedClient(game: World) {
 /**
  * One push of a ranked champion select with what the real client sends and the Zed99 import
  * looks at: who I am, the queue, the timer phase, and a completed pick for me and for every
- * enemy that has a champion.
+ * enemy that has a champion. `earlierGameId`: the id the game-flow session still carries when
+ * this champion select begins (0 in the first of a client run, else the game before).
  */
 function pushDraft(
   game: World,
   lane: string,
   enemies: number[],
-  phase: 'BAN_PICK' | 'FINALIZATION' = 'BAN_PICK'
+  phase: 'BAN_PICK' | 'FINALIZATION' = 'BAN_PICK',
+  earlierGameId = 0
 ) {
   const next: any = draftSession(enemies, ZED_GAME_ID)
   Object.assign(next.myTeam[0], { championId: MY_CHAMPION, assignedPosition: lane, puuid: 'self' })
@@ -895,8 +914,10 @@ function pushDraft(
   ]
   if (game.lcs.gameflow.phase !== 'ChampSelect') {
     game.lcs.gameflow.session = {
+      phase: 'ChampSelect',
+      gameClient: { running: false, visible: false },
       gameData: {
-        gameId: 0,
+        gameId: earlierGameId,
         queue: { gameMode: 'CLASSIC', type: 'RANKED_SOLO_5x5', mapId: 11, id: 420 }
       }
     }
@@ -1518,14 +1539,35 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
   })
 
-  it('does not write with mismatched gameflow and champion select IDs or a game already running', async () => {
+  // [lolps] What the real client holds from the second game of a run on: its game-flow session
+  // keeps the id it was given when the previous game started, through the next lobby and the
+  // whole next champion select, until that game starts (the client's own logs, 2026-12-28:
+  // eleven champion selects in a row). The two ids differing is the normal case, not a sign of
+  // another game. Read as one, it stopped every automatic write after the first game.
+  it('writes in the champion select that follows a game, whose id the game-flow session still carries', async () => {
     const game = open()
     await settle()
-    game.enterRanked()
-    game.lcs.gameflow.session.gameData.gameId = 999
+    game.enterRanked([], 101, 100)
+    expect(game.lcs.gameflow.session.gameData.gameId).toBe(100)
+    expect(game.lcs.champSelect.session.gameId).toBe(101)
+    await settle()
+    expect(game.writes()).toEqual({ runes: 1, spells: 1, items: 1 })
+    expect(game.runePages()).toEqual(['general'])
+    // And the next one, after another game: all three are written again for the new select.
+    game.leaveChampSelect()
+    await settle()
+    game.enterRanked([], 102, 101)
+    await settle()
+    expect(game.writes()).toEqual({ runes: 2, spells: 2, items: 2 })
+  })
+
+  it('does not write while a game client is running, whatever the two ids say', async () => {
+    const game = open()
+    await settle()
+    game.enterRanked([], 101, 100)
+    game.lcs.gameflow.session.gameClient = { running: true }
     await settle()
     expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 0 })
-    game.lcs.gameflow.session.gameClient = { running: true }
     game.lcs.gameflow.session.gameData.gameId = 101
     await settle()
     expect(game.writes()).toEqual({ runes: 0, spells: 0, items: 0 })
@@ -2051,6 +2093,211 @@ describe('automatic loadout in one ranked champion select', () => {
     expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'noSample' })
     expect(game.writes().runes).toBe(1)
     expect(lcu.writes).toEqual([])
+  })
+
+  // [lolps] The two things a real evening showed (League Akari's and the client's own logs of
+  // 2026-12-28, twelve champion selects with a specialist's champion, no import in any of them).
+  // First, from the second game of a client run on, the game-flow session carries the id of the
+  // game before for the whole champion select.
+  it.each(SUBJECTS)(
+    'imports for $label in the champion select that follows a game, whose id the game-flow session still carries',
+    async ({ championId }) => {
+      MY_CHAMPION = championId
+      const game = open({ zed99: true })
+      const lcu = zedClient(game)
+      game.zed99.records[championId] = [zedGame(41, 'middle')]
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      await settle()
+      pushDraft(game, 'middle', FIVE, 'BAN_PICK', 100)
+      expect(game.lcs.gameflow.session.gameData.gameId).toBe(100)
+      expect(game.lcs.champSelect.session.gameId).toBe(ZED_GAME_ID)
+      await settle(1200)
+      expect(game.zed99.card.display.value).toMatchObject({
+        report: { runes: 'applied', spells: 'applied' },
+        handedBack: {}
+      })
+      expect(lcu.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+      expect(game.client.spells).toEqual({ spell1Id: 4, spell2Id: 14 })
+      // Neither slot was written by the general auto-config, before or after.
+      expect(game.writes()).toMatchObject({ runes: 0, spells: 0 })
+      // The picks end: what the import wrote stays.
+      pushDraft(game, 'middle', FIVE, 'FINALIZATION')
+      await settle(1200)
+      expect(game.zed99.card.display.value.handedBack).toEqual({})
+      expect(game.writes()).toMatchObject({ runes: 0, spells: 0 })
+    }
+  )
+
+  // Second, the window: it pops up when a champion select starts and is put away again within
+  // seconds, so the import must not need it in view. Both ways of the picks ending are played:
+  // the last enemy locking before the picks end (my side picks last) and with them (the enemy
+  // side picks last, which leaves the thirty seconds of the last phase).
+  describe.each([
+    ['minimized', (game: World) => void (game.windowStore.status = 'minimized')],
+    ['hidden', (game: World) => void (game.windowStore.show = false)]
+  ] as const)('behind a %s window', (_state, putAway) => {
+    it.each([
+      ['before the picks end', 'BAN_PICK'],
+      ['as the picks end', 'FINALIZATION']
+    ] as const)(
+      'imports when the fifth enemy locks %s, with an import switched on',
+      async (_when, phase) => {
+        const game = open({ zed99: true })
+        const lcu = zedClient(game)
+        game.zed99.records[238] = [zedGame(41, 'middle')]
+        game.opggStore.frontendSettings.autoZed99Runes = true
+        game.opggStore.frontendSettings.autoZed99Spells = true
+        await settle()
+        putAway(game)
+        await settle()
+        pushDraft(game, 'middle', FIVE.slice(0, 4), 'BAN_PICK', 100)
+        await settle(1200)
+        // The card is not drawn, and it is at work: the record was asked for.
+        expect(game.zed99.card.visible.value).toBe(false)
+        expect(game.zed99.asked).toContain(238)
+        expect(lcu.writes).toEqual([])
+        expect(game.writes()).toMatchObject({ runes: 0, spells: 0 })
+
+        pushDraft(game, 'middle', FIVE, phase)
+        await settle(1200)
+        expect(game.zed99.card.display.value).toMatchObject({
+          report: { runes: 'applied', spells: 'applied' },
+          handedBack: {}
+        })
+        expect(lcu.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+        expect(game.client.spells).toEqual({ spell1Id: 4, spell2Id: 14 })
+        expect(game.writes()).toMatchObject({ runes: 0, spells: 0 })
+        expect(game.zed99.card.visible.value).toBe(false)
+        // The log tells a card at work out of view from one on screen, and names the result.
+        const lines = game.shards.info.mock.calls.map((call) => String(call[1]))
+        const cards = lines.filter((line) => line.startsWith('Card: '))
+        expect(cards.length).toBeGreaterThan(0)
+        expect(cards.every((line) => line.endsWith(' shown=no'))).toBe(true)
+        expect(lines.at(-1)).toMatch(/^Import: .* opponent=41 runes=applied spells=applied record=/)
+        // Nothing changes when the user looks at the window afterwards.
+        game.windowStore.show = true
+        game.windowStore.status = 'normal'
+        await settle(1200)
+        expect(game.zed99.card.visible.value).toBe(true)
+        expect(game.zed99.card.display.value.report).toEqual({
+          runes: 'applied',
+          spells: 'applied'
+        })
+        expect(lcu.writes.filter((write) => write.startsWith('post'))).toHaveLength(1)
+      }
+    )
+
+    it('reads nobody’s games while both imports are switched off', async () => {
+      const game = open({ zed99: true })
+      zedClient(game)
+      await settle()
+      putAway(game)
+      await settle()
+      pushDraft(game, 'middle', FIVE)
+      await settle(1200)
+      expect(game.zed99.card.specialist.value).not.toBeNull()
+      expect(game.zed99.asked).toEqual([])
+      // Switching an import on is what starts the reading: either of the two.
+      game.opggStore.frontendSettings.autoZed99Spells = true
+      await settle(1200)
+      expect(game.zed99.asked).toContain(238)
+      // And switching it off again ends it.
+      const asked = game.zed99.asked.length
+      game.opggStore.frontendSettings.autoZed99Spells = false
+      await settle(1200)
+      await vi.advanceTimersByTimeAsync(130_000)
+      expect(game.zed99.asked).toHaveLength(asked)
+    })
+
+    it('keeps the main process informed for the in-game card while it works out of view', async () => {
+      const game = open({ zed99: true })
+      zedClient(game)
+      game.zed99.records[238] = [zedGame(41, 'middle')]
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      await settle()
+      putAway(game)
+      await settle()
+      // I have locked and no enemy has: a card at work says that there is no opponent yet.
+      pushDraft(game, 'middle', [], 'BAN_PICK', 100)
+      await settle(1200)
+      expect(game.zed99.remembered).toEqual([[ZED_GAME_ID, 0, null, 'middle', 238]])
+      pushDraft(game, 'middle', FIVE)
+      await settle(1200)
+      expect(game.zed99.remembered.at(-1)).toEqual([ZED_GAME_ID, 41, null, 'middle', 238])
+    })
+
+    it('says nothing for the in-game card out of view while both imports are switched off', async () => {
+      const game = open({ zed99: true })
+      zedClient(game)
+      await settle()
+      putAway(game)
+      await settle()
+      pushDraft(game, 'middle', [], 'BAN_PICK', 100)
+      await settle(1200)
+      expect(game.zed99.remembered).toEqual([])
+    })
+
+    it('loads its own role statistics out of view when the lane-opponent widget is not there', async () => {
+      const game = open({ zed99: true, withoutPanel: true })
+      const lcu = zedClient(game)
+      game.zed99.records[238] = [zedGame(41, 'middle')]
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      await settle()
+      putAway(game)
+      await settle()
+      const statistics = () =>
+        game.shards.call.mock.calls.filter(([, method]) => method === 'counterIntel/rolePriors')
+      expect(game.widgetCreated).toBe(false)
+      expect(statistics()).toHaveLength(0)
+      pushDraft(game, 'middle', FIVE, 'BAN_PICK', 100)
+      await settle(1200)
+      expect(statistics().length).toBeGreaterThan(0)
+      expect(game.zed99.card.target.value).toEqual({ id: 41, reason: 'predicted' })
+      expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+      expect(lcu.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
+    })
+
+    it('hands the slots to the general auto-config when the specialist never met the lane opponent', async () => {
+      const game = open({ zed99: true })
+      const lcu = zedClient(game)
+      // His record holds one game, against somebody else.
+      game.zed99.records[238] = [zedGame(86, 'middle')]
+      game.opggStore.frontendSettings.autoZed99Runes = true
+      await settle()
+      putAway(game)
+      await settle()
+      pushDraft(game, 'middle', FIVE, 'BAN_PICK', 100)
+      await settle(1200)
+      expect(game.zed99.card.display.value.handedBack).toEqual({ runes: 'noSample' })
+      expect(lcu.writes).toEqual([])
+      expect(game.writes().runes).toBeGreaterThan(0)
+    })
+  })
+
+  it('ends a preview when the window is put away, so that it cannot go on pausing the import', async () => {
+    const game = open({ zed99: true })
+    const lcu = zedClient(game)
+    game.zed99.records[238] = [zedGame(41, 'middle'), zedGame(89, 'middle')]
+    game.opggStore.frontendSettings.autoZed99Runes = true
+    await settle()
+    pushDraft(game, 'middle', FIVE.slice(0, 4))
+    await settle(1200)
+    // The user looks at another enemy in the card: the import is paused for as long.
+    game.zed99.card.manual.value = 89
+    await settle()
+    expect(game.zed99.card.target.value).toEqual({ id: 89, reason: 'preview' })
+    pushDraft(game, 'middle', FIVE)
+    await settle(1200)
+    expect(game.zed99.card.display.value.reason).toBe('preview')
+    expect(lcu.writes).toEqual([])
+    // Putting the window away ends the look, and the import for the lane opponent goes ahead.
+    game.windowStore.status = 'minimized'
+    await settle(1200)
+    expect(game.zed99.card.manual.value).toBe(0)
+    expect(game.zed99.card.target.value?.id).toBe(41)
+    expect(game.zed99.card.display.value.report).toEqual({ runes: 'applied' })
+    expect(lcu.currentPage()).toBe(SPECIALIST_RUNE_PAGE)
   })
 
   it('writes the general build once and the verified matchup once while enemies lock in', async () => {

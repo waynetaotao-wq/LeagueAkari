@@ -49,8 +49,12 @@ describe.each(SUBJECTS)('in-game reference of $label ($championId)', (specialist
     return { player: 'self', phase, flow, draft: null as ChampSelectSession | null }
   }
 
-  function draft() {
-    const input = match('ChampSelect')
+  // [lolps] A champion select as the client really has it: the game-flow session still carries
+  // the id of the game before (70; it would be 0 in the first champion select of a client
+  // run), while the champion select names this game (71). The client writes this game's id
+  // into the game-flow session when the game starts (its own logs of 2026-12-28).
+  function draft(earlierGameId = 70) {
+    const input = match('ChampSelect', earlierGameId)
     input.draft = {
       queueId: 420,
       gameId: 71,
@@ -99,6 +103,59 @@ describe.each(SUBJECTS)('in-game reference of $label ($championId)', (specialist
     ]
     return input
   }
+
+  // [lolps] What the champion-select card settled on (the opponent, a game picked for the game,
+  // a lane chosen by hand) has to reach the game whatever the game-flow session carried as its
+  // game id during the champion select. It used to be dropped in every select after the first
+  // game of a client run: the roster was cleared on each update, and `rememberDraft` returned
+  // without a word.
+  describe('the game id the game-flow session carries during the champion select', () => {
+    const handedOver = { gameId: 71, opponent: 86, startedAt: 10000, lane: 'top' }
+    const handOver = (earlierGameId: number) => {
+      const controller = new SpecialistMatchController()
+      const picks = draft(earlierGameId)
+      controller.update(picks)
+      controller.rememberDraft(71, 86, 10000, 'top', own)
+      return { controller, picks }
+    }
+
+    it.each([
+      ['0, the first champion select of a client run', 0],
+      ['the id of the game before, every later champion select', 70],
+      ['this game’s id, in the moment the game starts', 71]
+    ])('keeps what the card handed over when it is %s', (_what, earlierGameId) => {
+      const { controller } = handOver(earlierGameId)
+      controller.update(loading('GameStart', 71))
+      expect(controller.state.current).toMatchObject(handedOver)
+    })
+
+    it('keeps it when the champion select is still there as the game-flow session turns to the game', () => {
+      const { controller, picks } = handOver(70)
+      controller.update({ ...loading('GameStart', 71), draft: picks.draft })
+      expect(controller.state.current).toMatchObject(handedOver)
+    })
+
+    it('keeps it when the phase says the game started before the game-flow session does', () => {
+      const { controller, picks } = handOver(70)
+      controller.update({ ...picks, phase: 'GameStart', draft: null })
+      expect(controller.state.current).toMatchObject({ ...handedOver, reason: 'pending' })
+      controller.update(loading('GameStart', 71))
+      expect(controller.state.current).toMatchObject(handedOver)
+    })
+
+    it('still drops it for another game once the game-flow session names one', () => {
+      const { controller } = handOver(70)
+      controller.update(loading('GameStart', 72))
+      expect(controller.state.current).toBeNull()
+      // And a card remembered for another champion select is not taken at all.
+      const other = new SpecialistMatchController()
+      other.update(draft(70))
+      other.rememberDraft(72, 86, 10000, 'top', own)
+      other.update(loading('GameStart', 71))
+      expect(other.state.current).toMatchObject({ gameId: 71, startedAt: null })
+      expect(other.state.current?.lane).not.toBe('top')
+    })
+  })
 
   describe('in the mid lane', () => {
     it('bridges the independent draft deletion and gameflow notifications, then corrects the prediction', () => {

@@ -190,14 +190,19 @@ export class DraftReviewController {
       (queue.mapId > 0 && queue.mapId !== 11) ||
       (flow.map?.id > 0 && flow.map.id !== 11) ||
       (session.queueId > 0 && session.queueId !== queue.id) ||
-      (session.gameId > 0 && game.gameId > 0 && session.gameId !== game.gameId) ||
       session.theirTeam?.length > 5 ||
       !gameData?.champions ||
       !Object.keys(gameData.champions).length
     )
       return null
 
-    const gameId = session.gameId > 0 ? session.gameId : game.gameId || 0
+    // [lolps] The game being drafted, whose own archive entry is left out. Only the champion
+    // select names it. The game-flow session's `gameData.gameId` is neither compared with it nor
+    // used in its place: during a champion select that number is still the id of the game
+    // before (0 before the first game of a client run; the client's own logs of 2026-12-28).
+    // Compared, it kept the archive from being read at all from the second game on; used in
+    // its place, it would leave out the game that was just played.
+    const gameId = session.gameId > 0 ? session.gameId : 0
     const owners = [owner, ...linkedDraftOwners(this._context)]
     return {
       key: JSON.stringify([draftKeyForSession(queue.id, session), gameId, owners]),

@@ -819,11 +819,15 @@ describe('matchup data from a wider population', () => {
     expect(buildCalls()).toHaveLength(1)
   })
 
-  it('rechecks draft map rules before gameflow has a game id and ignores a different game’s rules', async () => {
+  // During a champion select the game-flow session does not carry this game's id: the client
+  // writes it when the game starts. Until then it is 0 (the first champion select of a client
+  // run) or the id of the game before (every later one; the client's own logs, 2026-12-28).
+  // The map is this lobby's all the same, so its rules count whichever of the two it is.
+  it('rechecks draft map rules whatever game id the game-flow session still carries, and ignores another queue’s map', async () => {
     const view = mount([22, 41, 86])
     view.state.champSelect.session.queueId = 420
-    const flow = (gameId: number) => ({
-      gameData: { gameId, queue: { id: 420, mapId: 11, gameMode: 'CLASSIC' } },
+    const flow = (gameId: number, queueId = 420) => ({
+      gameData: { gameId, queue: { id: queueId, mapId: 11, gameMode: 'CLASSIC' } },
       phase: 'ChampSelect',
       map: { perPositionDisallowedSummonerSpells: { MID: { spells: [14] } } }
     })
@@ -832,14 +836,35 @@ describe('matchup data from a wider population', () => {
     await settle()
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
     expect(shown(view)).toContain('不支持首选召唤师技能')
-    view.state.gameflow.session = flow(999)
+    // A session of another queue is not this lobby: its map says nothing here.
+    view.state.gameflow.session = flow(0, 440)
     await settle()
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
     expect(shown(view)).not.toContain('不支持首选召唤师技能')
+    // The champion select that follows a game: still the id of that game.
+    view.state.gameflow.session = flow(999)
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    expect(shown(view)).toContain('不支持首选召唤师技能')
+    // That only holds while the session itself says champion select: a session of a game in
+    // progress that carries another game's id is another game.
+    view.state.gameflow.session = { ...flow(999), phase: 'InProgress' }
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    // The game starts and the id becomes this game's.
     view.state.gameflow.session = flow(101)
     await settle()
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
     expect(buildCalls()).toHaveLength(1)
+    // Nor does it hold once the phase has moved on while the session still says champion
+    // select and carries the id of the game before.
+    view.state.gameflow.session = flow(999)
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(false)
+    view.state.gameflow.phase = 'GameStart'
+    await settle()
+    expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
+    expect(shown(view)).not.toContain('不支持首选召唤师技能')
   })
 
   it('turning the switch off stores the choice and goes back to the selected population’s own data', async () => {

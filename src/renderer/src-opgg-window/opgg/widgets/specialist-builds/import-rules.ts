@@ -130,7 +130,7 @@ const FINAL_OUTCOMES: readonly ImportOutcome[] = [
 export interface HandBackFacts {
   /** Nothing names the player's lane: the card is only guessing. */
   assumedLane: boolean
-  /** The window is shown and the history has been read. */
+  /** The specialist's record has been read and its sources are not both down. */
   ready: boolean
   /** There is a lane opponent, and it may be imported for (seat, manual target, firm prediction). */
   opponent: boolean
@@ -274,12 +274,28 @@ export function reliableOpponent(
   )
 }
 
-export function canWriteDraft(
+/**
+ * What in the client's own state stands between a decided target and a write. One word, also
+ * for the log (`blocked=lock:<word>`), so that a log of a real champion select says which lock
+ * was missing:
+ *   session    another champion select, seat or queue than the one decided for
+ *   flow       the client is not in an ordinary champion select on Summoner's Rift
+ *   phase      the picks have not begun, or the champion select is over
+ *   seat       my seat or the opponent's no longer holds what was decided for
+ *   myPick     my own pick is not locked
+ *   enemyPick  the opponent's pick is not locked (a prediction: any of the five)
+ *   lane       the enemy lanes no longer support this opponent
+ *   preview    the target is only a look at another matchup
+ */
+export type DraftObstacle =
+  'session' | 'flow' | 'phase' | 'seat' | 'myPick' | 'enemyPick' | 'lane' | 'preview'
+
+export function draftObstacle(
   session: ChampSelectSession,
   flow: GameflowSession,
   expected: ImportTarget
-) {
-  if (expected.opponent.reason === 'preview') return false
+): DraftObstacle | null {
+  if (expected.opponent.reason === 'preview') return 'preview'
   const phase = session.timer?.phase
   const queue = flow.gameData.queue
   const identity = resolveMatchupSessionIdentity({
@@ -290,24 +306,37 @@ export function canWriteDraft(
   if (
     !identity ||
     matchupSessionIdentityKey(identity) !== expected.key ||
+    session.localPlayerCellId !== expected.cell ||
+    session.queueId !== expected.queue
+  )
+    return 'session'
+  // [lolps] `flow.gameData.gameId` is not compared with the champion select's game. The client
+  // writes that number when a game starts and leaves it until the next one starts: through the
+  // next lobby and champion select it is still the game before (0 only until the first game of
+  // a client run). Measured 2026-12-28 in the client's own logs: eleven champion selects in a
+  // row carried the previous game's number from the first second to the last. Comparing the two
+  // refused every import after the first game. The champion select names its game itself
+  // (`expected.key`); the game-flow session only says that a champion select is running, for
+  // which queue and on which map.
+  if (
     (flow.phase && flow.phase !== 'ChampSelect') ||
     flow.gameClient?.running ||
     session.isSpectating ||
     session.skipChampionSelect ||
     session.benchEnabled ||
-    session.localPlayerCellId !== expected.cell ||
-    session.queueId !== expected.queue ||
     (queue.id > 0 && session.queueId > 0 && queue.id !== session.queueId) ||
-    (flow.gameData.gameId > 0 && session.gameId > 0 && flow.gameData.gameId !== session.gameId) ||
     queue.mapId !== 11 ||
     queue.gameMode !== 'CLASSIC' ||
-    (flow.map?.id > 0 && flow.map.id !== 11) ||
+    (flow.map?.id > 0 && flow.map.id !== 11)
+  )
+    return 'flow'
+  if (
     !['BAN_PICK', 'FINALIZATION'].includes(phase) ||
     (phase === 'FINALIZATION' &&
       !session.timer.isInfinite &&
       session.timer.adjustedTimeLeftInPhase <= 0)
   )
-    return false
+    return 'phase'
   const me = session.myTeam.find((p) => p.cellId === expected.cell)
   const enemy = session.theirTeam.find((p) => p.cellId === expected.enemyCell)
   if (
@@ -316,7 +345,7 @@ export function canWriteDraft(
     me.assignedPosition !== expected.seat ||
     enemy?.championId !== expected.opponent.id
   )
-    return false
+    return 'seat'
   const picks = session.actions.flat().filter((a) => a.type === 'pick')
   const locked = (cellId: number) =>
     picks.some((a) => a.actorCellId === cellId && a.completed && !a.isInProgress)
@@ -324,25 +353,34 @@ export function canWriteDraft(
   const complete = (cellId: number, team: ChampSelectSession['myTeam']) =>
     locked(cellId) ||
     (phase === 'FINALIZATION' && !picks.some((a) => team.some((p) => p.cellId === a.actorCellId)))
-  if (!complete(me.cellId, session.myTeam) || !complete(enemy.cellId, session.theirTeam))
-    return false
+  if (!complete(me.cellId, session.myTeam)) return 'myPick'
+  if (!complete(enemy.cellId, session.theirTeam)) return 'enemyPick'
   // "Assigned" is the one enemy seat the client places in my lane. A prediction is only
   // written while no enemy seat carries my lane and the predicted seat carries none at all.
   const laners = session.theirTeam.filter(
     (p) => specialistLane(p.assignedPosition) === expected.lane
   )
-  if (expected.opponent.reason === 'assigned') return laners.length === 1 && laners[0] === enemy
+  if (expected.opponent.reason === 'assigned')
+    return laners.length === 1 && laners[0] === enemy ? null : 'lane'
   if (expected.opponent.reason === 'predicted') {
+    if (!session.theirTeam.every((p) => complete(p.cellId, session.theirTeam))) return 'enemyPick'
     const ids = session.theirTeam.map((p) => p.championId).sort((a, b) => a - b)
-    return (
-      !laners.length &&
+    return !laners.length &&
       ids.length === 5 &&
       ids.join(',') === expected.lockedIds &&
-      session.theirTeam.every((p) => complete(p.cellId, session.theirTeam)) &&
       specialistLane(enemy.assignedPosition) === null
-    )
+      ? null
+      : 'lane'
   }
-  return expected.opponent.reason === 'manual'
+  return expected.opponent.reason === 'manual' ? null : 'preview'
+}
+
+export function canWriteDraft(
+  session: ChampSelectSession,
+  flow: GameflowSession,
+  expected: ImportTarget
+) {
+  return draftObstacle(session, flow, expected) === null
 }
 
 export function clientPatch(value: unknown): string | null {

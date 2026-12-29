@@ -84,10 +84,13 @@ export class OngoingGameDraftHistoryLoader {
       (ONGOING_GAME_BLIND_DRAFT_QUEUES.includes(stage.gameInfo.queueId)
         ? session.theirTeam.length > 5
         : session.theirTeam.length !== 5) ||
-      (session.queueId > 0 && session.queueId !== stage.gameInfo.queueId) ||
-      (session.gameId > 0 && stage.gameInfo.gameId > 0 && session.gameId !== stage.gameInfo.gameId)
+      (session.queueId > 0 && session.queueId !== stage.gameInfo.queueId)
     )
       return null
+    // [lolps] `stage.gameInfo.gameId` is not compared with `session.gameId`: during a champion
+    // select it is the client's game-flow game id, which is still the id of the game before
+    // (or 0 before the first game of a client run), never this champion select's. Comparing the
+    // two stopped every history request from the second game on (see getDraftContext).
 
     const queueId = stage.gameInfo.queueId as OngoingGameDraftQueueId
     const blind = ONGOING_GAME_BLIND_DRAFT_QUEUES.includes(queueId)

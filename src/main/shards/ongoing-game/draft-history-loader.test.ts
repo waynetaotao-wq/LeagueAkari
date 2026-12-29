@@ -141,6 +141,48 @@ function deferred<T>() {
 }
 const flush = () => vi.advanceTimersByTimeAsync(0)
 
+// [lolps] The champion-select stage's game id is the client's game-flow game id, which during a
+// champion select is 0 (the first select of a client run) or still the id of the game before
+// (every later one; the client's own logs of 2026-12-28). It never is the select's own id.
+describe('the game id the game-flow session still carries during a champion select', () => {
+  const entering = (flowGameId: number, selectGameId: number, queueId = 710) => {
+    const h = harness()
+    runInAction(() => {
+      h.data.champSelect.session.gameId = selectGameId
+      h.data.champSelect.session.queueId = queueId
+      h.data.gameflow.session.gameData.gameId = flowGameId
+      h.data.gameflow.session.gameData.queue.id = queueId
+    })
+    return h
+  }
+
+  it('is what the stage publishes', () => {
+    const h = entering(100, 101)
+    expect(h.state.queryStage).toMatchObject({ phase: 'champ-select', gameInfo: { gameId: 100 } })
+  })
+
+  it.each([
+    ['0, the first champion select of a client run', 0],
+    ['the id of the game before, every later champion select', 100]
+  ])('histories are read when it is %s', async (_what, flowGameId) => {
+    const h = entering(flowGameId, 101)
+    h.loader.watch()
+    await flush()
+    const asked = h.sgpApi.mock.calls.filter((call) => call[1].tag === 'q_710')
+    expect(asked.map((call) => call[0])).toContain('player-0')
+    expect(asked).toHaveLength(10)
+  })
+
+  it('my own history is read in an anonymous ranked champion select that follows a game', async () => {
+    const h = entering(100, 101, 420)
+    h.loader.watch()
+    await flush()
+    const asked = h.sgpApi.mock.calls.map((call) => call[0])
+    expect(asked.length).toBeGreaterThan(0)
+    expect(new Set(asked)).toEqual(new Set(['player-0']))
+  })
+})
+
 describe('visible premade draft history flow', () => {
   it('loads the self and all five visible enemies before picks, despite all-mode card filters and a stale lobby queue', async () => {
     const h = harness()

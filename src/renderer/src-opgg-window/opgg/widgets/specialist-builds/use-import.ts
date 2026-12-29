@@ -19,7 +19,7 @@ import {
   type ImportOutcome,
   type ImportReport,
   type Slot,
-  canWriteDraft,
+  draftObstacle,
   handBack,
   importTarget,
   reliableOpponent,
@@ -47,8 +47,13 @@ interface ImportInputs {
    * While they can, a prediction is not given up on before the picks end. True when left out.
    */
   statisticsExpected?: Ref<boolean>
+  /**
+   * The specialist's record, or null while it has not been read. Whether the card's window is
+   * in view is deliberately not an input: with an import switched on the record is read and
+   * the import is made behind a window that is minimized or put away, which is where the
+   * window spends most of a real champion select (see `active` in use-specialist.ts).
+   */
   history: Ref<SpecialistHistory | null>
-  visible: Ref<boolean>
 }
 
 type Block = 'preview' | 'prediction' | 'lock' | 'client' | 'noSample' | 'conflict' | 'lane'
@@ -187,7 +192,7 @@ export function useSpecialistImport(input: ImportInputs) {
     const flow = league.gameflow.session
     const session = league.champSelect.session
     const history = input.history.value
-    if (!draft || !input.visible.value || !history || history.unavailable) return null
+    if (!draft || !history || history.unavailable) return null
     if (game && history.conflicts?.includes(game.startedAt)) return 'conflict'
     if (!enabled.value.length) return null
     if (opponent?.reason === 'preview') return 'preview'
@@ -213,7 +218,7 @@ export function useSpecialistImport(input: ImportInputs) {
       return 'client'
     const target = importTarget(draft, opponent, session, player.value)
     const hero = league.champSelect.currentChampion
-    if (!target || (hero && hero !== draft.championId) || !canWriteDraft(session, flow, target))
+    if (!target || (hero && hero !== draft.championId) || draftObstacle(session, flow, target))
       return 'lock'
     const queue = flow.gameData.queue
     const presets = personal.settings.enabled
@@ -468,7 +473,7 @@ export function useSpecialistImport(input: ImportInputs) {
       }
       const reason = handBack({
         assumedLane: draft.assumedLane,
-        ready: input.visible.value && !!history && !history.unavailable,
+        ready: !!history && !history.unavailable,
         opponent: !!opponent,
         reliable: !!opponent && reliableOpponent(draft, opponent, input.priors.value),
         record,
@@ -590,6 +595,22 @@ export function useSpecialistImport(input: ImportInputs) {
       retry: state.allowed.length > 0 && !pending
     }
   })
+  // [lolps] Which lock a `blocked=lock` line is waiting for: the same checks `assess` made, named.
+  // Without it a log of a real champion select cannot tell a pick that is still open from a
+  // check that can never pass.
+  function lockDetail() {
+    const draft = input.draft.value
+    const opponent = input.opponent.value
+    const session = league.champSelect.session
+    const flow = league.gameflow.session
+    if (!draft || !session || !flow) return ''
+    if (!opponent) return 'opponent'
+    const target = importTarget(draft, opponent, session, player.value)
+    if (!target) return 'target'
+    const hero = league.champSelect.currentChampion
+    if (hero && hero !== draft.championId) return 'champion'
+    return draftObstacle(session, flow, target) ?? ''
+  }
   useSpecialistLog(() => {
     const draft = input.draft.value
     const { reason, report, handedBack } = display.value
@@ -601,7 +622,8 @@ export function useSpecialistImport(input: ImportInputs) {
       `Import: ${describeDraft(draft)}`,
       `opponent=${input.opponent.value?.id ?? 'none'}`
     ]
-    if (reason) parts.push(`blocked=${reason}`)
+    const detail = reason === 'lock' ? lockDetail() : ''
+    if (reason) parts.push(`blocked=${reason}${detail && `:${detail}`}`)
     else if (outcomes.length)
       parts.push(...outcomes, `record=${game ? `${game.startedAt}/${game.lane}` : 'none'}`)
     if (given.length)

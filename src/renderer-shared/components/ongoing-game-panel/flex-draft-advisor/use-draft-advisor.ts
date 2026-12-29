@@ -300,13 +300,13 @@ export function useDraftAdvisor(options: DraftAdvisorOptions = {}) {
     },
     { immediate: true, flush: 'sync' }
   )
+  // The game being drafted, which the learning set must not contain. Only the champion select
+  // names it. [lolps] The stage's id is no substitute: it is the client's game-flow game id,
+  // which during a champion select still belongs to the game before (or is 0), and that game is
+  // a finished one the learning should count.
   const learningGame = computed(() => {
     const select = leagueClient.champSelect.session?.gameId
-    return select && select > 0
-      ? select
-      : game.queryStage.phase === 'champ-select'
-        ? game.queryStage.gameInfo.gameId
-        : 0
+    return select && select > 0 ? select : 0
   })
   const learningAccounts = computed<string[]>((previous) => {
     const ids = game.selfPuuid ? [game.selfPuuid, ...linkedAccounts.value] : []

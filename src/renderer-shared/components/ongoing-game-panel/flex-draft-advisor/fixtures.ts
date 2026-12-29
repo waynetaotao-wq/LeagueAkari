@@ -353,7 +353,10 @@ export function createDraftFixture(queueId: DraftQueueId = 710) {
         queueId,
         queueType: queueTypes[queueId],
         gameMode: 'CLASSIC',
-        gameId: 101
+        // [lolps] As in a real champion select: the stage carries the client's game-flow game
+        // id, which is still the id of the game before (the client's own logs of 2026-12-28;
+        // 0 in the first champion select of a client run). The champion select is game 101.
+        gameId: 100
       }
     },
     draft: null,

@@ -59,6 +59,14 @@ export function personalPresets(
 
 // A timer for an ordinary pick round may reach zero while another round is about to start.
 // Only the end of finalization, or the client starting the game, closes the entire draft.
+//
+// [lolps] `flow.gameData.gameId` is deliberately not compared with `session.gameId`. The client
+// writes the game-flow game id when a game starts and leaves it until the next one starts: in
+// the champion select that follows a game it is still the PREVIOUS game's id (0 only until the
+// first game of a client run). Measured 2026-12-28 in the client's own logs, eleven champion
+// selects in a row. A comparison here stopped every personal preset and every automatic rune
+// page, spell pair and item set from the second game on. That a champion select is running is
+// said by the phase; which one it is, by the champion select session itself.
 export function canConfigureSeat(
   session: ChampSelectSession | null,
   flow: GameflowSession | null,
@@ -74,7 +82,6 @@ export function canConfigureSeat(
     !(championId > 0) ||
     flow.gameClient?.running ||
     (flow.phase && flow.phase !== 'ChampSelect') ||
-    (flow.gameData.gameId > 0 && session.gameId > 0 && flow.gameData.gameId !== session.gameId) ||
     (flow.gameData.queue.id > 0 &&
       session.queueId > 0 &&
       flow.gameData.queue.id !== session.queueId)

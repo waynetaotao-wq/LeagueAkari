@@ -8,7 +8,7 @@ opgg:
       spells: Spells
       noFlash: No Flash
       preferFlash: Use my D/F preference for Flash
-      description: Works for every champion that has a specialist account. Imports the featured game when this window is visible and you lock that champion. Copies spell order by default, including games without Flash. Jungle and lane games are never mixed. Accepts the previous patch. Checked slots are kept for the specialist import and handed back to auto-apply once it certainly cannot import them. Personal presets take priority. All champions share one dedicated rune page. Turning this off does not undo changes.
+      description: Works for every champion that has a specialist account. Imports the featured game once you lock that champion, also while this window is minimized or closed. Copies spell order by default, including games without Flash. Jungle and lane games are never mixed. Accepts the previous patch. Checked slots are kept for the specialist import and handed back to auto-apply once it certainly cannot import them. Personal presets take priority. All champions share one dedicated rune page. Turning this off does not undo changes.
       champions: ' Champions: {{champions}}.'
       separator: ', '
       result: '{{name}} {{status}}'

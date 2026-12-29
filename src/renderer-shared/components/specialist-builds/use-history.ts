@@ -17,6 +17,10 @@ export const ON_DEMAND_SETTLE_MS = 400
  * asks the sources once the champion has stayed shown for ON_DEMAND_SETTLE_MS. While shown,
  * every history is checked again once a minute. When an on-demand champion is no longer shown,
  * the main process is told, so that it can end a reading it has under way for that account.
+ *
+ * `visible` is the caller's word for "this card is at work". The in-game card is at work while
+ * it is on screen. The champion-select card is also at work out of view while an automatic
+ * import is switched on, because the import needs the record whether or not anyone is looking.
  */
 export function useSpecialistHistory(
   visible: Readonly<Ref<boolean>>,

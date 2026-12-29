@@ -513,12 +513,17 @@ export function getDraftContext(
     session.myTeam.length !== 5 ||
     // Identified opponents are all five or the draft is not what it seems. An anonymous draft
     // needs nothing from them, so seats the client has not listed yet are no obstacle.
-    (blind ? session.theirTeam.length > 5 : session.theirTeam.length !== 5) ||
-    (session.gameId > 0 &&
-      game.queryStage.gameInfo.gameId > 0 &&
-      session.gameId !== game.queryStage.gameInfo.gameId)
+    (blind ? session.theirTeam.length > 5 : session.theirTeam.length !== 5)
   )
     return null
+  // [lolps] The stage's `gameInfo.gameId` is the client's game-flow game id, and during a
+  // champion select that is not this game's: the client writes it when a game starts and leaves
+  // it until the next one starts (0 before the first game of a client run, the id of the game
+  // before in every later champion select; the client's own logs of 2026-12-28, 26 selects).
+  // It was compared with `session.gameId` here from the first version on, which left the
+  // advisor without a context from the second game of a client run on: in the log of that
+  // evening 12 of 16 champion selects got no advice at all. The champion select names its own
+  // game; the stage says that a champion select is running and for which queue.
 
   if (blind)
     return blindDraftContext(game, session, game.queryStage.gameInfo.queueId as DraftQueueId)

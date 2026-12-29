@@ -25,6 +25,7 @@ import {
   allowedPatch,
   canWriteDraft,
   clientPatch,
+  draftObstacle,
   handBack,
   importTarget,
   reliableOpponent,
@@ -198,6 +199,78 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
         mutate(changed)
         expect(canWriteDraft(changed, flow, target)).toBe(false)
       }
+    })
+
+    // [lolps] The client writes the game-flow game id when a game starts and leaves it until
+    // the next one starts. In a champion select it is therefore 0 (the first of a client run)
+    // or the id of the game before (every later one; the client's own logs of 2026-12-28,
+    // eleven champion selects in a row). It never names the champion select that is running.
+    it('writes whatever game id the game-flow session still carries from the game before', () => {
+      const s = session()
+      const target = resolve(s)
+      for (const gameId of [0, 6, 7, 9000000006]) {
+        const carried = { ...flow, gameData: { ...flow.gameData, gameId } } as GameflowSession
+        expect(draftObstacle(s, carried, target)).toBeNull()
+        expect(canWriteDraft(s, carried, target)).toBe(true)
+      }
+      // Another champion select is still told apart: by the champion select's own identity.
+      const other = session()
+      other.gameId = 8
+      expect(draftObstacle(other, flow, target)).toBe('session')
+    })
+
+    it('names what stands in the way of a write', () => {
+      const target = resolve(session())
+      const after = (mutate: (v: ChampSelectSession) => unknown, f = flow) => {
+        const changed = session()
+        mutate(changed)
+        return draftObstacle(changed, f, target)
+      }
+      expect(after(() => {})).toBeNull()
+      expect(after((v) => (v.actions[0][0].completed = false))).toBe('myPick')
+      expect(after((v) => (v.actions[0][0].isInProgress = true))).toBe('myPick')
+      expect(after((v) => (v.actions[0][1].completed = false))).toBe('enemyPick')
+      expect(after((v) => (v.gameId = 99))).toBe('session')
+      expect(after((v) => (v.localPlayerCellId = 7))).toBe('session')
+      expect(after((v) => (v.queueId = 440))).toBe('session')
+      expect(after((v) => (v.isSpectating = true))).toBe('flow')
+      expect(after((v) => (v.benchEnabled = true))).toBe('flow')
+      expect(after((v) => (v.timer.phase = 'PLANNING'))).toBe('phase')
+      expect(after((v) => (v.timer.phase = 'GAME_STARTING'))).toBe('phase')
+      expect(
+        after((v) => Object.assign(v.timer, { phase: 'FINALIZATION', adjustedTimeLeftInPhase: 0 }))
+      ).toBe('phase')
+      expect(after((v) => (v.myTeam[0].championId = PLAIN))).toBe('seat')
+      expect(after((v) => (v.myTeam[0].puuid = 'another'))).toBe('seat')
+      expect(after((v) => (v.theirTeam[0].championId = 103))).toBe('seat')
+      // A second enemy seat claims my lane: the one the client named is no longer certain.
+      expect(after((v) => (v.theirTeam[1].assignedPosition = 'middle'))).toBe('lane')
+      const flows: Partial<GameflowSession>[] = [
+        { phase: 'InProgress' },
+        { gameClient: { running: true } } as Partial<GameflowSession>,
+        { map: { id: 12 } } as Partial<GameflowSession>,
+        { gameData: { ...flow.gameData, queue: { ...flow.gameData.queue, id: 440 } } },
+        { gameData: { ...flow.gameData, queue: { ...flow.gameData.queue, mapId: 12 } } },
+        { gameData: { ...flow.gameData, queue: { ...flow.gameData.queue, gameMode: 'ARAM' } } }
+      ]
+      for (const change of flows)
+        expect(after(() => {}, { ...flow, ...change } as GameflowSession)).toBe('flow')
+      // A prediction waits for all five enemy picks, not only for the one it names.
+      const guessed = session()
+      guessed.theirTeam[0].assignedPosition = ''
+      const draft = specialistDraft('ChampSelect', guessed, flow.gameData.queue)!
+      const guess = importTarget(draft, { id: 4, reason: 'predicted' }, guessed, 'self')!
+      expect(draftObstacle(guessed, flow, guess)).toBeNull()
+      guessed.actions[0][5].isInProgress = true
+      expect(draftObstacle(guessed, flow, guess)).toBe('enemyPick')
+      guessed.actions[0][5].isInProgress = false
+      guessed.theirTeam[4].assignedPosition = 'top'
+      expect(draftObstacle(guessed, flow, guess)).toBeNull()
+      guessed.theirTeam[4].assignedPosition = 'middle'
+      expect(draftObstacle(guessed, flow, guess)).toBe('lane')
+      expect(
+        draftObstacle(guessed, flow, { ...guess, opponent: { id: 4, reason: 'preview' } })
+      ).toBe('preview')
     })
 
     it('previews early guesses without importing, and requires evidence for a full-team prediction', () => {
@@ -573,6 +646,8 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
       panel?: () => { lane: string; target: PanelTarget | null }
       /** A caller that passes only what the card shows, not the lane opponent beside it. */
       shownOnly?: true
+      /** The client's game-flow session, when a test needs another one than `flow`. */
+      flow?: GameflowSession
     } = {}
   ) {
     const log = vi.fn()
@@ -581,7 +656,7 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
     const settings = reactive({ autoZed99Runes: true, autoZed99Spells: true })
     stores.settings.mockReturnValue({ frontendSettings: settings })
     const league = reactive({
-      gameflow: { session: flow },
+      gameflow: { session: options.flow ?? flow },
       summoner: { me: { puuid: 'self', summonerLevel: 50 } },
       champSelect: { session: c.session, disabledChampionIds: new Set() },
       gameData: { perkstyles: { styles }, summonerSpells: spells },
@@ -624,7 +699,6 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
       refreshing: false,
       ...options.history
     } as SpecialistHistory)
-    const visible = shallowRef(true)
     const scope = effectScope()
     const { display, reapply } = scope.run(() =>
       useSpecialistImport({
@@ -634,8 +708,7 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
         ...(options.shownOnly ? {} : { laneOpponent, laneFeatured }),
         priors,
         ...(options.noStatistics ? { statisticsExpected: shallowRef(false) } : {}),
-        history,
-        visible
+        history
       })
     )!
     type Told = {
@@ -650,7 +723,6 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
       reapply,
       scope,
       history,
-      visible,
       settings,
       league,
       priors,
@@ -716,6 +788,103 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
     c.writes.filter((w) => w.url.endsWith('/my-selection')).length
 
   describe(' import and readback', () => {
+    // [lolps] The state of the real client in every champion select but the first of a run:
+    // the game-flow session still carries the id of the game before (see ' import eligibility').
+    it('imports in the champion select that follows a game, whose id the game-flow session still carries', async () => {
+      const c = client()
+      const carried = { ...flow, gameData: { ...flow.gameData, gameId: 6 } } as GameflowSession
+      await during(
+        () => mount(c, { flow: carried }),
+        async (m) => {
+          await pass()
+          expect(m.display.value).toMatchObject({
+            report: { runes: 'applied', spells: 'applied' },
+            handedBack: {}
+          })
+          expect(perkWrites(c)).toBeGreaterThan(0)
+          expect(spellWrites(c)).toBe(1)
+          expect(c.pages.find((page) => page.current)?.name).toBe(pageName)
+          expect(m.handedBack()).toEqual(reported(false, false))
+          expect(m.lines().at(-1)).toBe(
+            `Import: game=7 ${tag} lane=middle opponent=4 runes=applied spells=applied record=${game.startedAt}/middle`
+          )
+        }
+      )
+    })
+
+    it('says in the log which lock it is waiting for', async () => {
+      const c = client()
+      // My own pick is still open, then the enemy's, then neither.
+      c.session.actions[0][0].completed = false
+      await during(
+        () => mount(c),
+        async (m) => {
+          await pass()
+          expect(m.display.value.reason).toBe('lock')
+          expect(m.lines().at(-1)).toBe(
+            `Import: game=7 ${tag} lane=middle opponent=4 blocked=lock:myPick`
+          )
+          c.session.actions[0][0].completed = true
+          c.session.actions[0][1].isInProgress = true
+          m.push()
+          await pass(250)
+          expect(m.lines().at(-1)).toBe(
+            `Import: game=7 ${tag} lane=middle opponent=4 blocked=lock:enemyPick`
+          )
+          expect(c.writes).toHaveLength(0)
+          c.session.actions[0][1].isInProgress = false
+          m.push()
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        }
+      )
+      // No opponent at all: the enemy of my lane has not locked.
+      const early = client()
+      early.session.actions[0][1].completed = false
+      await during(
+        () => mount(early),
+        async (m) => {
+          await pass(250)
+          expect(m.display.value.reason).toBe('lock')
+          expect(m.lines().at(-1)).toBe(
+            `Import: game=7 ${tag} lane=middle opponent=none blocked=lock:opponent`
+          )
+        }
+      )
+      // The client says I hold another champion than the one the card is for.
+      const traded = client()
+      await during(
+        () => {
+          const m = mount(traded)
+          Object.assign(m.league.champSelect, { currentChampion: PLAIN })
+          return m
+        },
+        async (m) => {
+          m.push()
+          await pass(250)
+          expect(m.display.value.reason).toBe('lock')
+          expect(m.lines().at(-1)).toBe(
+            `Import: game=7 ${tag} lane=middle opponent=4 blocked=lock:champion`
+          )
+          expect(traded.writes).toHaveLength(0)
+        }
+      )
+      // Two enemy seats show the opponent's champion: there is no single seat to import for.
+      const doubled = client()
+      doubled.session.theirTeam[1].championId = 4
+      await during(
+        () => mount(doubled),
+        async (m) => {
+          await pass(250)
+          expect(m.display.value.reason).toBe('lock')
+          expect(m.lines().at(-1)).toBe(
+            `Import: game=7 ${tag} lane=middle opponent=4 blocked=lock:target`
+          )
+          expect(doubled.writes).toHaveLength(0)
+        }
+      )
+    })
+
     it('does not combine a newer public game with a previous import or override a change on refresh', async () => {
       vi.useFakeTimers()
       const scope = effectScope()
@@ -741,8 +910,7 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
             opponent: shallowRef(selectOpponent(draft, 0, null)),
             history,
             priors: shallowRef(null),
-            featured,
-            visible: shallowRef(true)
+            featured
           })
         )!
         const flush = () => vi.advanceTimersByTimeAsync(250)
@@ -1387,12 +1555,12 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
       )
     })
 
-    it('gives up at the end of the picks when it still cannot write, for example behind a hidden window', async () => {
+    // Whether the card's window is in view plays no part: the import has no such input.
+    it('gives up at the end of the picks when it still cannot write, for example while neither source can be read', async () => {
       const c = client(laneDraft('top', clientLanes))
       await during(
-        () => mount(c, { featured: topGame }),
+        () => mount(c, { featured: topGame, history: { unavailable: true } }),
         async (m) => {
-          m.visible.value = false
           await pass(5000)
           expect(m.handedBack()).toEqual(reported(false, false))
           c.session.timer.phase = 'FINALIZATION'
@@ -1401,6 +1569,59 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
           expect(m.handedBack()).toEqual(reported(true, true))
           expect(c.writes).toHaveLength(0)
           expect(m.lines().at(-1)).toContain('handed back=runes:unavailable,spells:unavailable')
+        }
+      )
+      // A record that cannot be read says nothing about which games it holds: that no game
+      // against the opponent is in view is not "he never met it". The slots wait for the end.
+      const unread = client(laneDraft('top', clientLanes))
+      await during(
+        () => mount(unread, { featured: null, history: { unavailable: true } }),
+        async (m) => {
+          await pass(5000)
+          expect(m.display.value.handedBack).toEqual({})
+          unread.session.timer.phase = 'FINALIZATION'
+          m.push()
+          await pass()
+          expect(m.display.value.handedBack).toEqual(both('unavailable'))
+          expect(unread.writes).toHaveLength(0)
+        }
+      )
+      // Nor does a record that has not arrived at all. An account that is read on demand takes
+      // seconds, and behind a window that is put away nobody is there to see it load: the slots
+      // wait for the record, and for the end of the picks if it never comes.
+      const loading = client(laneDraft('top', clientLanes))
+      await during(
+        () => {
+          const m = mount(loading, { featured: null })
+          m.history.value = null as unknown as SpecialistHistory
+          return m
+        },
+        async (m) => {
+          await pass(5000)
+          expect(m.display.value.handedBack).toEqual({})
+          expect(m.handedBack()).toEqual(reported(false, false))
+          // The record arrives with a game against the lane opponent: imported after all.
+          m.history.value = { conflicts: [], refreshing: false } as unknown as SpecialistHistory
+          m.show(topGame)
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+          expect(m.display.value.handedBack).toEqual({})
+        }
+      )
+      const never = client(laneDraft('top', clientLanes))
+      await during(
+        () => {
+          const m = mount(never, { featured: null })
+          m.history.value = null as unknown as SpecialistHistory
+          return m
+        },
+        async (m) => {
+          await pass(5000)
+          never.session.timer.phase = 'FINALIZATION'
+          m.push()
+          await pass()
+          expect(m.display.value.handedBack).toEqual(both('unavailable'))
+          expect(never.writes).toHaveLength(0)
         }
       )
     })
@@ -1879,12 +2100,12 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
             expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
             const wrote = c.writes.length
             expect(wrote).toBeGreaterThan(0)
-            // The opponent changes to one he never met, the picks end, the window is hidden.
+            // The opponent changes to one he never met, the picks end, the sources go down.
             m.show(null)
             c.session.timer.phase = 'FINALIZATION'
             m.push()
             await pass(5000)
-            m.visible.value = false
+            m.history.value = { ...m.history.value, unavailable: true }
             await pass(5000)
             expect(m.told().every((state) => !state?.runes && !state?.spells)).toBe(true)
             expect(c.writes).toHaveLength(wrote)

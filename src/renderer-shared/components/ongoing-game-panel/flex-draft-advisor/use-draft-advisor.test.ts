@@ -938,10 +938,9 @@ describe('solo/duo and flex: advice without anyone’s identity', () => {
     expect(advisor.learning.value?.withGold).toBe(0)
   })
 
-  it('replays verified history before mounting the panel, and turns off immediately without refetching', async () => {
-    const { store } = enterAnonymousDraft()
-    const flags = reactive({ enabled: true, revision: 0, available: true })
-    const records = Array.from({ length: 64 }, (_, i): DraftAdviceRecordDto => {
+  /** Finished games of the journal, newest first: ids 300, 301, … with their verified outcome. */
+  const playedRecords = (count: number) =>
+    Array.from({ length: count }, (_, i): DraftAdviceRecordDto => {
       const win = i % 2 === 0
       const own = win ? 238 : 103
       const enemy = win ? 4 : 142
@@ -977,6 +976,34 @@ describe('solo/duo and flex: advice without anyone’s identity', () => {
         }
       }
     })
+
+  // [lolps] The game the learning leaves out is the one being drafted, and only the champion
+  // select can name it. The stage's id is the client's game-flow game id: during a champion
+  // select that is the game that was just played (the client's own logs of 2026-12-28), an
+  // ordinary finished game. A champion select without an id of its own must not make it vanish.
+  it('counts the game before when the champion select does not name its own game', async () => {
+    const { store } = enterAnonymousDraft()
+    store.champSelect.session = { ...store.champSelect.session!, gameId: 0 }
+    if (game.queryStage.phase === 'champ-select') game.queryStage.gameInfo.gameId = 300
+    const advisor = scope.run(() =>
+      useDraftAdvisor({
+        journal: {
+          enabled: () => true,
+          revision: () => 0,
+          available: () => true,
+          query: async () => playedRecords(64)
+        }
+      })
+    )!
+    await vi.advanceTimersByTimeAsync(300)
+    expect(advisor.context.value).toMatchObject({ mode: 'blind', queueId: 420 })
+    expect(advisor.learning.value!.games).toBe(64)
+  })
+
+  it('replays verified history before mounting the panel, and turns off immediately without refetching', async () => {
+    const { store } = enterAnonymousDraft()
+    const flags = reactive({ enabled: true, revision: 0, available: true })
+    const records = playedRecords(64)
     const query = vi.fn(async () => records)
     const advisor = scope.run(() =>
       useDraftAdvisor({

@@ -282,7 +282,7 @@ export class SpecialistMatchController {
       if (playing(phase) && this._roster) this._show({ ...this._roster, opponent: null })
       return
     }
-    const { gameId, queue } = flow.gameData
+    const { queue } = flow.gameData
     const mapId = flow.map?.id
     if (
       queue.gameMode !== 'CLASSIC' ||
@@ -291,9 +291,17 @@ export class SpecialistMatchController {
       (flow.phase !== 'ChampSelect' && !playing(flow.phase))
     )
       return this._clear()
+    // [lolps] The game-flow session names this game only from the game start on. While it still
+    // says champion select, `gameData.gameId` is what the client wrote when the previous game
+    // started (0 before the first game of a client run; the client's own logs of 2026-12-28, 26
+    // champion selects, never the select's own id). Read as this game's id, it differed from the
+    // champion select's in every select after the first game, which cleared the roster on each
+    // update and silently dropped what the champion-select card handed over (`rememberDraft`).
+    const gameId = flow.phase === 'ChampSelect' ? 0 : flow.gameData.gameId
 
     // Session deletion, the last champion trade and the two phase notifications can arrive
-    // in any order. A positive, different game id always invalidates the handoff.
+    // in any order. Once the game has started, a positive, different game id always
+    // invalidates the handoff.
     if (gameId > 0 && draft?.gameId && gameId !== draft.gameId) return this._clear()
     const reportedId = gameId || draft?.gameId
     if (reportedId && this._roster && reportedId !== this._roster.gameId) this._clear()

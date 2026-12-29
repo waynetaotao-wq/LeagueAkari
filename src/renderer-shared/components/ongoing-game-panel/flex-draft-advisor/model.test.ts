@@ -383,6 +383,29 @@ describe('Premade five and Clash draft eligibility and live choices', () => {
     })
   })
 
+  // [lolps] The stage's game id is the client's game-flow game id. During a champion select the
+  // client has not written this game's id there yet: it is 0 (the first champion select of a
+  // client run) or the id of the game before (every later one; the client's own logs of
+  // 2026-12-28, 26 champion selects, never the select's own id). A context that needed the two
+  // to agree existed in the first champion select only.
+  it.each([710, 700, 420, 440] as const)(
+    'queue %i: has a context whatever game id the stage still carries from the game before',
+    (queueId) => {
+      const { game, session } = createDraftFixture(queueId)
+      const stage = game.queryStage as { gameInfo: { gameId: number } }
+      expect(session.gameId).toBe(101)
+      for (const carried of [0, 100, 101]) {
+        stage.gameInfo.gameId = carried
+        const context = getDraftContext(game, session)
+        expect(context).not.toBeNull()
+        expect(context!.queueId).toBe(queueId)
+      }
+      // Another champion select is another session object with its own id: nothing to compare.
+      stage.gameInfo.gameId = 100
+      expect(getDraftContext(game, { ...session, gameId: 999 })).not.toBeNull()
+    }
+  )
+
   it.each([700, 710] as const)(
     'requires the current connected, non-spectating session for queue %i',
     (queueId) => {
@@ -390,7 +413,6 @@ describe('Premade five and Clash draft eligibility and live choices', () => {
       expect(getDraftContext(game, session)?.enemies).toHaveLength(5)
       expect(getDraftContext({ ...game, isConnected: false }, session)).toBeNull()
       expect(getDraftContext({ ...game, isSpectating: true }, session)).toBeNull()
-      expect(getDraftContext(game, { ...session, gameId: 999 })).toBeNull()
       expect(getDraftContext(game, { ...session, queueId: 420 })).toBeNull()
       expect(getDraftContext(game, { ...session, queueId: queueId === 700 ? 710 : 700 })).toBeNull()
       expect(getDraftContext(game, { ...session, isCustomGame: true })).toBeNull()

@@ -1,3 +1,4 @@
+import { useOpggStore } from '@opgg-window/shards/opgg/store'
 import { matchupGames, useSpecialistHistory } from '@renderer-shared/components/specialist-builds'
 import { useInstance } from '@renderer-shared/shards'
 import { ChampionDataRenderer } from '@renderer-shared/shards/champion-data'
@@ -32,6 +33,7 @@ export function useSpecialist() {
   const dataStore = useChampionDataStore()
   const ipc = useInstance(AkariIpcRenderer)
   const builds = useInstance(SpecialistBuildsRenderer)
+  const settings = useOpggStore().frontendSettings
   const { effectiveSource, region, tier, version, windowShown } = useOpgg()
   const observation = useDraftObservation()
   const draft = computed(() =>
@@ -54,7 +56,19 @@ export function useSpecialist() {
   // The lane the opponent is looked up for, and whether it is only assumed.
   const lane = computed(() => draft.value?.lane ?? null)
   const assumedLane = computed(() => draft.value?.assumedLane ?? false)
+  // The card is drawn only while its window is in front of the user.
   const visible = computed(() => !!key.value && windowShown.value)
+  // [lolps] The automatic import does not wait for the window to be looked at. The window pops
+  // up when a champion select starts and is usually minimized again within seconds (the logs
+  // of 2026-12-28: at the moment the import became possible it was minimized in five of twelve
+  // champion selects), and an import that only ran in view was given up as "not in time" each
+  // time. With either import switched on, the card's logic runs for the whole champion select:
+  // the public record is read, the role statistics are loaded and the import is made behind a
+  // window that is minimized or put away. With both switched off nothing is read out of view.
+  const importing = computed(
+    () => settings.autoZed99Runes === true || settings.autoZed99Spells === true
+  )
+  const active = computed(() => !!key.value && (windowShown.value || importing.value))
   const priors = shallowRef<RolePriors | null>(null)
   const laneTarget = computed(() =>
     draft.value ? selectOpponent(draft.value, 0, priors.value) : null
@@ -115,10 +129,19 @@ export function useSpecialist() {
     },
     { flush: 'sync' }
   )
+  // A preview is a look at another matchup while the card is in view, and it pauses the import.
+  // Left on behind a window that was put away, it would cost the import for nothing.
+  watch(
+    windowShown,
+    (shown) => {
+      if (!shown) manual.value = 0
+    },
+    { flush: 'sync' }
+  )
 
   // A window opened mid-draft can start in the assistant before the counter panel has ever mounted.
   const needPriors = computed(() => {
-    if (!visible.value || !draft.value?.eligible.length || draft.value.shared || !version.value)
+    if (!active.value || !draft.value?.eligible.length || draft.value.shared || !version.value)
       return ''
     if (effectiveSource.value !== 'opgg' && effectiveSource.value !== 'lolps') return ''
     return [effectiveSource.value, region.value, tier.value, version.value].join('|')
@@ -188,9 +211,9 @@ export function useSpecialist() {
       const opponent =
         laneTarget.value?.id ??
         (sample && current.eligible.includes(sample.opponent) ? sample.opponent : 0)
-      // Hiding the window releases the draft priors. Never erase the last known candidate
-      // just because those statistics are no longer mounted.
-      if (!visible.value && !opponent) return null
+      // A card that stops running releases the draft priors. Never erase the last known
+      // candidate just because those statistics are no longer loaded.
+      if (!active.value && !opponent) return null
       const locked = session.actions
         .flat()
         .some(
@@ -223,14 +246,18 @@ export function useSpecialist() {
     { immediate: true }
   )
 
-  // Read only while the card is shown, and only for the champion it is shown for.
-  const { history, failed } = useSpecialistHistory(visible, championId)
+  // Read only while the card is running (shown, or importing out of view), and only for the
+  // champion it is running for.
+  const { history, failed } = useSpecialistHistory(active, championId)
   const matchup = computed(() =>
     matchupGames(history.value?.games ?? [], target.value?.id ?? 0, lane.value)
   )
-  useSpecialistLog(() =>
-    visible.value ? describeCard(draft.value, target.value, matchup.value.rows) : ''
-  )
+  // The line says what the card holds; `shown=no` marks one that is working out of view.
+  useSpecialistLog(() => {
+    if (!active.value) return ''
+    const line = describeCard(draft.value, target.value, matchup.value.rows)
+    return line && !visible.value ? `${line} shown=no` : line
+  })
   watch(matchup, ({ rows }) => {
     const sample = pinned.value
     if (!sample || !history.value) return
@@ -250,8 +277,7 @@ export function useSpecialist() {
     priors,
     // With a data source that has no role statistics there is nothing to wait for.
     statisticsExpected: computed(() => suppliesRoleStatistics(effectiveSource.value)),
-    history,
-    visible
+    history
   })
   return {
     history,
