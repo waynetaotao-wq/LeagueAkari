@@ -1,9 +1,8 @@
 import { AkariScorePopoverContent } from '@renderer-shared/components/akari-score'
 
-import { playerCardTagClass } from '../tone'
 import type { PlayerCardTagDefinition } from '../types'
 
-const TAG_CLASS = playerCardTagClass('neutral')
+const TAG_CLASS = 'rounded-xs bg-[#b81b86] px-1 py-0.5 text-[11px] leading-[11px] text-white'
 
 export const AKARI_SCORE_TAG: PlayerCardTagDefinition = {
   id: 'akari-score',

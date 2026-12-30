@@ -8,15 +8,7 @@
     }"
   >
     <NScrollbar v-if="!isInIdleState" x-scrollable>
-      <!-- [lolps] --la-teams-block-width：下面卡片区的宽度；选人助手的三行条按它对齐（2026-12-30） -->
-      <div
-        ref="draftAdvisorElement"
-        class="flow-root"
-        :style="{
-          maxWidth: contentWidth + 'px',
-          '--la-teams-block-width': teamsBlockWidth ? teamsBlockWidth + 'px' : undefined
-        }"
-      >
+      <div ref="draftAdvisorElement" class="flow-root" :style="{ maxWidth: contentWidth + 'px' }">
         <FlexDraftAdvisor />
         <SpecialistInGame
           v-if="
@@ -31,9 +23,8 @@
         />
       </div>
       <div
-        ref="teamsElement"
         class="m relative mx-auto box-border flex flex-col gap-4 p-4"
-        :class="{ 'w-fit': columnsNeed >= SHRUNK_TEAMS_MIN_COLUMNS }"
+        :class="{ 'w-fit': columnsNeed >= 4 }"
         :style="teamsContainerStyles"
       >
         <OngoingGameTeam
@@ -106,7 +97,7 @@ import {
   type OngoingGamePanelPlayerTabInitParams,
   provideOngoingGamePanel
 } from './context'
-import { SHRUNK_TEAMS_MIN_COLUMNS, alignedBlockWidth, teamsContainerSize } from './teams-layout'
+import { teamsContainerSize } from './teams-layout'
 import OngoingGameTeam from './widgets/OngoingGameTeam.vue'
 import FlexDraftAdvisor from './flex-draft-advisor/FlexDraftAdvisor.vue'
 
@@ -134,8 +125,6 @@ const panelShown = computed(() =>
 )
 const draftAdvisorElement = ref<HTMLElement | null>(null)
 const { height: draftAdvisorHeight } = useElementSize(draftAdvisorElement)
-const teamsElement = ref<HTMLElement | null>(null)
-const { width: teamsElementWidth } = useElementSize(teamsElement, undefined, { box: 'border-box' })
 
 const ongoingGameProviderValue = useOngoingGameProvider()
 const ongoingGame = computed(() => ongoingGameProviderValue)
@@ -280,12 +269,6 @@ const teamsContainerStyles = computed(() => {
   // 其他情况容器固定高度 (600px)
   return {}
 })
-
-// The card block is only narrower than the page when it shrinks to its cards (four columns or
-// more); then whatever sits above it can take the same width and line up with the cards.
-const teamsBlockWidth = computed(() =>
-  alignedBlockWidth(teamsElementWidth.value, columnsNeed.value, props.contentWidth)
-)
 
 const kdaOutliers = computed(() => getOngoingGamePanelKdaOutliers(ongoingGame.value.analysis))
 const isStandaloneOngoingGameWindow = computed(() => props.isStandaloneOngoingGameWindow ?? false)

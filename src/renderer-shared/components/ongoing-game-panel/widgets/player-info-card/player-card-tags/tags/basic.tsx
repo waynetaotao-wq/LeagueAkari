@@ -2,7 +2,6 @@ import { SUMMONER_SPELL_SMITE_ID } from '@shared/constants/summoner-spells'
 import type { AggregatedAnalysis } from '@shared/data-adapter/analysis/player'
 import type { VNode } from 'vue'
 
-import { PLAYER_CARD_TAG_SHAPE, type PlayerCardTagTone, playerCardTagClass } from '../tone'
 import type { PlayerCardTagContext, PlayerCardTagDefinition, PlayerCardTagPopover } from '../types'
 
 export type EasyGankTag = {
@@ -20,8 +19,9 @@ export type KillDamageEfficiencyTag = {
   value: number
 }
 
-// premade groups keep their own colours (they repeat the card border); every other tag takes a tone
-const premadeTagClass = (...classes: string[]) => [PLAYER_CARD_TAG_SHAPE, ...classes]
+const TAG_CLASS = 'rounded-xs px-1 py-0.5 text-[11px] leading-[11px]'
+
+const tagClass = (...classes: string[]) => [TAG_CLASS, ...classes]
 
 const textPopover = (content: VNode | string | number): PlayerCardTagPopover => ({
   content: <div class="max-w-60 text-xs">{content}</div>
@@ -47,10 +47,10 @@ const PREMADE_TEAM_TAG_CLASSES: Record<string, string> = {
   L: 'bg-[#333333] text-white dark:bg-[#555555] dark:text-white'
 }
 
-const EASY_GANK_TAG_TONES: Record<EasyGankTag['kind'], PlayerCardTagTone> = {
-  'hard-gank': 'good',
-  'easy-gank': 'bad',
-  'very-easy-gank': 'bad'
+const EASY_GANK_TAG_CLASSES = {
+  'hard-gank': 'bg-[#24606d] text-white',
+  'easy-gank': 'bg-[#8f541e] text-white',
+  'very-easy-gank': 'bg-[#a81919] text-white'
 }
 
 const KILL_DAMAGE_EFFICIENCY_LOW_THRESHOLD = 0.65
@@ -144,7 +144,11 @@ export const SELF_TAG: PlayerCardTagDefinition = {
     }
 
     return {
-      label: <div class={playerCardTagClass('self')}>{ctx.t('ongoingGame.playerCard.self')}</div>
+      label: (
+        <div class={tagClass('bg-[#37246c] text-white')}>
+          {ctx.t('ongoingGame.playerCard.self')}
+        </div>
+      )
     }
   }
 }
@@ -160,11 +164,7 @@ export const PREMADE_TEAM_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div
-          class={premadeTagClass(
-            PREMADE_TEAM_TAG_CLASSES[premadeTeamId] ?? 'bg-white/25 text-white'
-          )}
-        >
+        <div class={tagClass(PREMADE_TEAM_TAG_CLASSES[premadeTeamId] ?? 'bg-white/25 text-white')}>
           {ctx.t('ongoingGame.playerCard.premade', { team: premadeTeamId })}
         </div>
       ),
@@ -189,7 +189,9 @@ export const HIGH_WIN_RATE_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('good')}>{ctx.t('ongoingGame.playerCard.highWinRate')}</div>
+        <div class={tagClass('bg-[#7e2c85] text-white')}>
+          {ctx.t('ongoingGame.playerCard.highWinRate')}
+        </div>
       ),
       popover: textPopover(
         ctx.t('ongoingGame.playerCard.highWinRatePopover', {
@@ -210,7 +212,9 @@ export const PRIVACY_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>{ctx.t('ongoingGame.playerCard.private')}</div>
+        <div class={tagClass('bg-[#870808] text-white')}>
+          {ctx.t('ongoingGame.playerCard.private')}
+        </div>
       ),
       popover: textPopover(ctx.t('ongoingGame.playerCard.privatePopover'))
     }
@@ -228,7 +232,7 @@ export const WINNING_STREAK_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('good')}>
+        <div class={tagClass('bg-[#18571c] text-white')}>
           {ctx.t('ongoingGame.playerCard.winningStreak', {
             count: analysis.winLoss.all.winningStreak
           })}
@@ -254,7 +258,7 @@ export const LOSING_STREAK_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('bad')}>
+        <div class={tagClass('bg-[#893b3b] text-white')}>
           {ctx.t('ongoingGame.playerCard.losingStreak', {
             count: analysis.winLoss.all.losingStreak
           })}
@@ -288,16 +292,7 @@ export const EASY_GANK_TAG: PlayerCardTagDefinition = {
     }
 
     return {
-      label: (
-        <div
-          class={playerCardTagClass(
-            EASY_GANK_TAG_TONES[tag.kind],
-            tag.kind === 'very-easy-gank' ? 'font-semibold' : ''
-          )}
-        >
-          {ctx.t(tag.labelKey)}
-        </div>
-      ),
+      label: <div class={tagClass(EASY_GANK_TAG_CLASSES[tag.kind])}>{ctx.t(tag.labelKey)}</div>,
       popover: textPopover(
         ctx.t('ongoingGame.playerCard.easyGankPopover', {
           times: tag.times.toFixed(2),
@@ -320,7 +315,7 @@ export const SOLO_KILLS_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#9019a8] text-white')}>
           {ctx.t('ongoingGame.playerCard.soloKills', {
             times: avgSoloKills.toFixed(1)
           })}
@@ -347,7 +342,7 @@ export const AVERAGE_TEAM_DAMAGE_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#692723] text-white')}>
           {ctx.t('ongoingGame.playerCard.teamDamageShare', {
             rate: (analysis.summary.avgChampionDamagePercentageOfTeam * 100).toFixed(0)
           })}
@@ -374,7 +369,7 @@ export const AVERAGE_TEAM_DAMAGE_TAKEN_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#135225] text-white')}>
           {ctx.t('ongoingGame.playerCard.teamDamageTakenShare', {
             rate: (analysis.summary.avgDamageTakenPercentageOfTeam * 100).toFixed(0)
           })}
@@ -401,7 +396,7 @@ export const AVERAGE_TEAM_GOLD_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#a73d2a] text-white')}>
           {ctx.t('ongoingGame.playerCard.teamGoldShare', {
             rate: (analysis.summary.avgGoldPercentageOfTeam * 100).toFixed(0)
           })}
@@ -431,7 +426,7 @@ export const AVERAGE_CS_PER_MINUTE_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#5a4a1f] text-white')}>
           {ctx.t('ongoingGame.playerCard.csPerMinute', {
             value: value.toFixed(1)
           })}
@@ -487,7 +482,7 @@ export const AVERAGE_DAMAGE_GOLD_EFFICIENCY_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#8f411e] text-white')}>
           {ctx.t('ongoingGame.playerCard.damageGoldEfficiency', {
             rate: (analysis.summary.avgDamageGoldEfficiency * 100).toFixed(0)
           })}
@@ -517,7 +512,7 @@ export const AVERAGE_ENEMY_MISSING_PINGS_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#e7da30] text-black')}>
           {ctx.t('ongoingGame.playerCard.enemyMissingPings', {
             count: truncateTailingZeros(avgEnemyMissingPings)
           })}
@@ -543,7 +538,7 @@ export const AVERAGE_VISION_SCORE_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#2451a6] text-white')}>
           {ctx.t('ongoingGame.playerCard.visionScore', {
             count: truncateTailingZeros(analysis.summary.avgVisionScore)
           })}
@@ -575,7 +570,7 @@ export const AVERAGE_KILL_DAMAGE_EFFICIENCY_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('neutral')}>
+        <div class={tagClass('bg-[#04614b] text-white')}>
           {tag.kind === 'high'
             ? ctx.t('ongoingGame.playerCard.killDamageEfficiencyHigh')
             : ctx.t('ongoingGame.playerCard.killDamageEfficiencyLow')}

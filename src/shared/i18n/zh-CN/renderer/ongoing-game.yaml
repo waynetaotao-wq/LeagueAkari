@@ -413,8 +413,6 @@ ongoingGame:
       mid: 中
       bot: 下
     gamesAnalyzed: '{{count}} 场'
-    triggerHeadline: 打野{{preference}}
-    otherChampionGames: 其它 {{count}} 场
   playerCard:
     reload: 重新加载
     empty: 无此队列对局记录

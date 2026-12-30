@@ -12,8 +12,7 @@ import {
   matchupOverlayIdentity,
   matchupOverlayLabel,
   matchupOverlayMeta,
-  matchupOverlayPopulation,
-  matchupPopulationStatedOnCard
+  matchupOverlayPopulation
 } from '../../matchup-overlay'
 import MatchupPopulationNote from './MatchupPopulationNote.vue'
 import populationNoteSource from './MatchupPopulationNote.vue?raw'
@@ -221,9 +220,7 @@ function mount(
     setMatchupLoadoutPending: mocks.pending,
     setAutomaticLoadoutLane: mocks.lane,
     windowShown: ref(true),
-    changePosition: vi.fn(),
-    // The tier list is the tab shown unless a test opens the champion page.
-    currentTab: ref('champions')
+    changePosition: vi.fn()
   }
   mocks.context.mockReturnValue(context)
   mocks.call.mockImplementation(async (_namespace, method, query) => {
@@ -262,7 +259,6 @@ function buildCalls() {
 afterEach(() => {
   app?.unmount()
   app = null
-  matchupPopulationStatedOnCard.value = false
   vi.clearAllMocks()
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -679,7 +675,9 @@ describe('matchup data from a wider population', () => {
     )
     // The status line next to it does not repeat the population, so the game count and the win
     // rate are not pushed out of the window's width.
-    expect(shown(view)).toContain('对位 168 场 · 48.2%')
+    expect(shown(view)).toContain(
+      '已切换完整对位构筑 vs 英雄 41（OP.GG · 168 场 · 胜率 48.2% · 7/7 项）'
+    )
     // A status text that has no note next to it keeps the population in front of the numbers.
     expect(matchupOverlayLabel.value.replace(/\u00A0/g, ' ')).toBe(
       '全球 · 翡翠 + · 16.17 版本 · 168 场 · 胜率 48.2%'
@@ -705,7 +703,7 @@ describe('matchup data from a wider population', () => {
     await settle()
 
     expect(shown(view)).toContain('对位数据取自 全球 · 翡翠 +')
-    expect(shown(view)).toContain('对位 168 场')
+    expect(shown(view)).toContain('（OP.GG · 168 场')
     // No patch number anywhere: the population is on the selected patch.
     expect(shown(view)).not.toMatch(/\d+\.\d+ 版本/)
   })
@@ -723,7 +721,9 @@ describe('matchup data from a wider population', () => {
     )
     expect(shown(view)).not.toContain('样本不足')
     // One result from one population: the complete build, its own numbers, and it may be written.
-    expect(shown(view)).toContain('对位 168 场 · 48.2%')
+    expect(shown(view)).toContain(
+      '已切换完整对位构筑 vs 英雄 41（OP.GG · 168 场 · 胜率 48.2% · 7/7 项）'
+    )
     expect(matchupOverlayPopulation.value).toEqual(population)
     expect(hasCompleteMatchupLoadout(matchupOverlay.value)).toBe(true)
   })
@@ -738,7 +738,7 @@ describe('matchup data from a wider population', () => {
     expect(sent).toHaveLength(1)
     expect(sent[0]).not.toHaveProperty('widen')
     // The selected population's own three sections are shown; the general build gets written.
-    expect(shown(view)).toContain('对位仅 3/7 项')
+    expect(shown(view)).toContain('已切换部分对位构筑（3/7 项） vs 英雄 41（OP.GG · 83 场')
     expect(shown(view)).toContain('自动配置暂用通用构筑')
     expect(shown(view)).not.toContain('对位数据取自')
     expect(matchupOverlayPopulation.value).toBeNull()
@@ -914,52 +914,7 @@ describe('matchup data from a wider population', () => {
     expect(shown(view)).toContain(
       '客户端缺少这套构筑中的装备、符文或召唤师技能，已暂停自动应用这套构筑。'
     )
-    expect(shown(view)).toContain('对位仅展示 · 自动配置暂用通用构筑')
-  })
-
-  // [2026-12-30] Collapsed, the panel no longer repeats the sentence the champion card carries
-  // next to the win rate. It may only leave it out while that card really shows it.
-  it('leaves the population sentence to the champion card while collapsed, and keeps what only the panel knows', async () => {
-    const view = mount([22, 41, 86])
-    delete view.state.gameData.items[3142]
-    answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.17' })
-    await settle()
-    const sentence = '对位数据取自 全球 · 翡翠 + · 16.17 版本'
-    const warning = '客户端缺少这套构筑中的装备、符文或召唤师技能，已暂停自动应用这套构筑。'
-    // The tier list is shown: there is no champion card, so the panel states the population.
-    expect(shown(view)).toContain(sentence)
-
-    // The champion page is shown, but its card does not carry the sentence (still loading, or
-    // this data does not apply to the page): the panel keeps stating it.
-    view.context.currentTab.value = 'champion'
-    await settle()
-    expect(shown(view)).toContain(sentence)
-
-    // Now the card carries it, next to the numbers it belongs to.
-    matchupPopulationStatedOnCard.value = true
-    await settle()
-    expect(shown(view)).not.toContain(sentence)
-    // The build is held back from the automatic loadout; only the panel says so, and why.
-    expect(shown(view)).toContain(warning)
-
-    // Back on the tier list the card is out of sight again.
-    view.context.currentTab.value = 'champions'
-    await settle()
-    expect(shown(view)).toContain(sentence)
-  })
-
-  it('shows no population note while collapsed when the card states it and nothing else is to be said', async () => {
-    const view = mount([22, 41, 86])
-    answerFrom({ region: 'global', tier: 'emerald_plus', version: '16.18' })
-    await settle()
-    expect(shown(view)).toContain('对位数据取自 全球 · 翡翠 +')
-    view.context.currentTab.value = 'champion'
-    matchupPopulationStatedOnCard.value = true
-    await settle()
-    expect(shown(view)).not.toContain('对位数据取自')
-    expect(shown(view)).not.toContain('样本不足')
-    // The build and its numbers stay on the one line.
-    expect(shown(view)).toContain('对位 168 场 · 48.2%')
+    expect(shown(view)).toContain('7/7 项） · 自动配置暂用通用构筑')
   })
 
   /** The client's own runes, items and spells have not reached the window yet. */
@@ -1023,7 +978,7 @@ describe('matchup data from a wider population', () => {
     expect(shown(view)).toContain(
       '客户端缺少这套构筑中的装备、符文或召唤师技能，已暂停自动应用这套构筑。'
     )
-    expect(shown(view)).toContain('对位仅展示 · 自动配置暂用通用构筑')
+    expect(shown(view)).toContain('7/7 项） · 自动配置暂用通用构筑')
   })
 
   it('does not check a build of the selected patch against the catalogue', async () => {
@@ -1050,7 +1005,7 @@ describe('matchup data from a wider population', () => {
     await settle()
     expect(matchupOverlayIdentity.value?.opponentChampionId).toBe(22)
     expect(label(view.root)).not.toContain('对位数据取自')
-    expect(label(view.root)).toContain('对位 10 场 · 50.0%')
+    expect(label(view.root)).toContain('（OP.GG · 10 场 · 胜率 50.0% · 7/7 项）')
     expect(matchupOverlayPopulation.value).toBeNull()
   })
 })

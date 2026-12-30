@@ -6,7 +6,6 @@ import { NPopover } from 'naive-ui'
 import { type PropType, computed, defineComponent, ref } from 'vue'
 
 import { useOngoingGamePanel } from '../../../../context'
-import { playerCardTagClass } from '../tone'
 import type { PlayerCardTagContext, PlayerCardTagDefinition } from '../types'
 
 function getSortedPlayerTags(savedInfo: SavedInfo) {
@@ -58,11 +57,11 @@ const renderTaggedPopover = (ctx: PlayerCardTagContext, sortedTags: PlayerTagDto
   )
 }
 
-const TAGGED_TONE_CLASS = playerCardTagClass('notable').join(' ')
+const TAGGED_LABEL_CLASS =
+  'm-0 inline-flex cursor-pointer appearance-none items-center rounded-xs border-0 bg-[#49914d] px-1 py-0.5 font-[inherit] text-[11px] leading-2.75 text-white transition hover:bg-[#5aa15e] focus-visible:outline-1 focus-visible:outline-white/70'
 
-const TAGGED_LABEL_CLASS = `m-0 inline-flex cursor-pointer appearance-none items-center border-0 font-[inherit] transition hover:brightness-110 focus-visible:outline-1 focus-visible:outline-current ${TAGGED_TONE_CLASS}`
-
-const STATIC_TAGGED_LABEL_CLASS = `inline-flex items-center ${TAGGED_TONE_CLASS}`
+const STATIC_TAGGED_LABEL_CLASS =
+  'inline-flex items-center rounded-xs bg-[#49914d] px-1 py-0.5 text-[11px] leading-2.75 text-white'
 
 const PlayerCardTaggedTag = defineComponent({
   name: 'PlayerCardTaggedTag',

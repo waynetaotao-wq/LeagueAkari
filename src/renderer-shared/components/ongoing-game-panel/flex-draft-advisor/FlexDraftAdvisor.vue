@@ -198,14 +198,9 @@ function linkAccount(puuid: string, linked: boolean) {
 </script>
 
 <style scoped>
-/* The strip was made for the narrow champion-data window: here it gets the panel's margins.
-   It is as wide as the block of player cards below it (the page sets --la-teams-block-width
-   when that block is narrower than the page; its cards start 16px inside it) and centred the
-   same way, so both edges line up with the cards. */
+/* The strip was made for the narrow champion-data window: here it gets the panel's margins. */
 .draft-panel-strip {
-  box-sizing: border-box;
-  max-width: calc(var(--la-teams-block-width, 100%) - 32px);
-  margin: 12px auto 0;
+  margin: 12px 16px 0;
   padding: 8px 14px;
   border-radius: 12px;
 }

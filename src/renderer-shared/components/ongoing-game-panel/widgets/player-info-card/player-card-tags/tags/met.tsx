@@ -11,7 +11,6 @@ import {
 } from '@shared/shards/saved-player'
 import dayjs from 'dayjs'
 
-import { playerCardTagClass } from '../tone'
 import type { PlayerCardTagContext, PlayerCardTagDefinition } from '../types'
 
 interface EncounteredGameStats {
@@ -441,7 +440,11 @@ export const MET_TAG: PlayerCardTagDefinition = {
     }
 
     return {
-      label: <div class={playerCardTagClass('notable')}>{ctx.t(labelKey)}</div>,
+      label: (
+        <div class="rounded-xs bg-[#5cacea] px-1 py-0.5 text-[11px] leading-2.75 text-black">
+          {ctx.t(labelKey)}
+        </div>
+      ),
       popover: {
         content: renderMetPopover(ctx, mergedSavedInfo),
         keepAliveOnHover: true,

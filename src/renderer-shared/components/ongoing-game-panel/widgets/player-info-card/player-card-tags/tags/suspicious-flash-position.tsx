@@ -13,7 +13,6 @@ import { useTranslation } from 'i18next-vue'
 import { computed, defineComponent } from 'vue'
 import { Pie } from 'vue-chartjs'
 
-import { playerCardTagClass } from '../tone'
 import type { PlayerCardTagDefinition } from '../types'
 
 ChartJS.register(ArcElement, Tooltip, Legend, ChartDataLabels)
@@ -186,7 +185,7 @@ export const SUSPICIOUS_FLASH_POSITION_TAG: PlayerCardTagDefinition = {
 
     return {
       label: (
-        <div class={playerCardTagClass('notable')}>
+        <div class="rounded-xs bg-[#3a1bb8] px-1 py-0.5 text-[11px] leading-2.75 text-white">
           {ctx.t('ongoingGame.playerCard.suspiciousFlashPosition')}
         </div>
       ),

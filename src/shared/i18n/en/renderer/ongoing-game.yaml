@@ -443,9 +443,6 @@ ongoingGame:
       bot: B
     gamesAnalyzed_one: '{{count}} game'
     gamesAnalyzed_other: '{{count}} games'
-    triggerHeadline: 'Jungle: {{preference}}'
-    otherChampionGames_one: '{{count}} other game'
-    otherChampionGames_other: '{{count}} other games'
   playerCard:
     reload: Reload
     empty: No matches found for this queue

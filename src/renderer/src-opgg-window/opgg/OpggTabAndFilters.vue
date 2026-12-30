@@ -60,24 +60,7 @@
     </div>
 
     <!-- filters -->
-    <!-- [lolps] 2026-12-30 这五个下拉框平时是程序按对局自动选好的，很少去动：默认收成一行
-         摘要（写明当前选的是什么），点一下展开成原来的五个下拉框，展开或收起会记住。 -->
-    <div
-      v-if="!filtersOpen"
-      role="button"
-      tabindex="0"
-      class="flex h-6 cursor-pointer items-center gap-2 rounded px-1.5 text-xs text-black/60 transition-colors hover:bg-black/5 hover:text-black/80 dark:text-white/60 dark:hover:bg-white/6 dark:hover:text-white/85"
-      :title="t('opgg.filters.expandFilters')"
-      :aria-label="t('opgg.filters.expandFilters')"
-      aria-expanded="false"
-      @click="filtersOpen = true"
-      @keydown.enter.prevent="filtersOpen = true"
-      @keydown.space.prevent="filtersOpen = true"
-    >
-      <span class="min-w-0 flex-1 truncate">{{ filterSummary }}</span>
-      <NIcon class="shrink-0 text-sm"><ChevronDown /></NIcon>
-    </div>
-    <div v-else class="flex gap-1">
+    <div class="flex gap-1">
       <NSelect
         size="small"
         :placeholder="t('opgg.filters.mode')"
@@ -137,18 +120,6 @@
         :consistent-menu-width="false"
         :disabled="isLoading || versions.length === 0"
       />
-      <NButton
-        quaternary
-        class="size-7! shrink-0"
-        :title="t('opgg.filters.collapseFilters')"
-        :aria-label="t('opgg.filters.collapseFilters')"
-        aria-expanded="true"
-        @click="filtersOpen = false"
-      >
-        <template #icon>
-          <NIcon><ChevronUp /></NIcon>
-        </template>
-      </NButton>
     </div>
 
     <!-- settings modal -->
@@ -175,14 +146,12 @@ import {
   type ChampionDataMode,
   getChampionDataCapability
 } from '@shared/data-adapter/champion-data'
-import { ChevronDown, ChevronUp, OpenOutline, RefreshSharp, Settings } from '@vicons/ionicons5'
-import { useLocalStorage } from '@vueuse/core'
+import { OpenOutline, RefreshSharp, Settings } from '@vicons/ionicons5'
 import { useTranslation } from 'i18next-vue'
 import { NButton, NIcon, NModal, NSelect, NTab, NTabs, SelectRenderLabel } from 'naive-ui'
 import { computed, ref } from 'vue'
 
 import { useOpgg } from './context'
-import { FILTERS_OPEN_KEY, filterSummaryText } from './filter-summary'
 import SettingsPane from './widgets/Settings.vue'
 
 const { t } = useTranslation()
@@ -235,18 +204,6 @@ const capability = computed(() =>
 
 const supportsFilter = (filter: ChampionDataFilter) =>
   capability.value?.filters.includes(filter) ?? false
-
-// [lolps] 筛选一行默认收起；摘要按下拉框的顺序写出每一项当前选的是什么，这一数据源没有的那几项不写。
-const filtersOpen = useLocalStorage(FILTERS_OPEN_KEY, false)
-const filterSummary = computed(() =>
-  filterSummaryText([
-    { options: modeOptions.value, value: mode.value },
-    { shown: supportsFilter('region'), options: regionOptions.value, value: region.value },
-    { shown: supportsFilter('tier'), options: tierOptions.value, value: tier.value },
-    { shown: supportsFilter('position'), options: positionOptions.value, value: position.value },
-    { shown: supportsFilter('patch'), options: versionOptions.value, value: version.value }
-  ])
-)
 
 const sourceHomeUrl = computed(() => {
   switch (preferredSource.value) {
