@@ -1,6 +1,18 @@
 <template>
+  <DraftAdviceStripView
+    v-if="context && target && summary && form === 'strip'"
+    class="draft-panel-strip"
+    :summary="summary"
+    :champion-names="championNames"
+    :collapsed="false"
+    :title="t('ongoingGame.flexDraft.strip.advisor')"
+    full
+    @full="chosen = 'full'"
+  />
   <DraftAdviceView
-    v-if="context && target"
+    v-else-if="context && target"
+    compactable
+    @compact="chosen = 'strip'"
     v-model:selected-role="selectedRole"
     v-model:selected-opponent="selectedOpponent"
     v-model:comfortable="comfortable"
@@ -50,11 +62,23 @@ import { DraftJournalRenderer } from '@renderer-shared/shards/draft-journal'
 import { useDraftJournalStore } from '@renderer-shared/shards/draft-journal/store'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { computeDraftScoreboard } from '@shared/shards/draft-journal/scoreboard'
+import { useLocalStorage } from '@vueuse/core'
+import { useTranslation } from 'i18next-vue'
 import { computed, ref } from 'vue'
 
+import DraftAdviceStripView from './DraftAdviceStripView.vue'
 import DraftAdviceView from './DraftAdviceView.vue'
+import { readDraftAdviceState, summarizeDraftAdvice } from './advice-journal'
+import {
+  DRAFT_PANEL_FORM_KEY,
+  type DraftPanelForm,
+  draftPanelForm,
+  readDraftPanelForm
+} from './panel-form'
 import { useSharedDraftChoices } from './shared-choices'
 import { useDraftAdvisor } from './use-draft-advisor'
+
+const { t } = useTranslation()
 
 /** [lolps] 选人记录是可选的：预览页和没有注册它的窗口里，选人助手照常单独工作。 */
 function useOptionalJournal() {
@@ -137,6 +161,19 @@ const {
   retry
 } = advisor
 
+// [lolps] 默认只显示三行的精简条，把这一页留给队友战绩；选过「完整面板」就一直是完整面板。
+// 精简条的内容和转给英雄数据窗口的那一份是同一个函数算出来的，两边不会不一致。
+const stored = useLocalStorage<string>(DRAFT_PANEL_FORM_KEY, 'strip')
+const chosen = computed<DraftPanelForm>({
+  get: () => readDraftPanelForm(stored.value),
+  set: (value) => (stored.value = value)
+})
+const summary = computed(() => {
+  const state = readDraftAdviceState(advisor)
+  return state ? summarizeDraftAdvice(state) : null
+})
+const form = computed(() => draftPanelForm(chosen.value, summary.value))
+
 const savingLearning = ref(false)
 const learningError = ref(false)
 async function setLearningEnabled(enabled: boolean) {
@@ -159,3 +196,12 @@ function linkAccount(puuid: string, linked: boolean) {
   void journal?.setAccountLinked(puuid, linked).catch(() => {})
 }
 </script>
+
+<style scoped>
+/* The strip was made for the narrow champion-data window: here it gets the panel's margins. */
+.draft-panel-strip {
+  margin: 12px 16px 0;
+  padding: 8px 14px;
+  border-radius: 12px;
+}
+</style>

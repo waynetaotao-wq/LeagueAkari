@@ -1,5 +1,8 @@
 import type { PerksHttpApi } from '@shared/http-api-axios-helper/league-client/perks'
-import { isSpecialistRunePageTitle } from '@shared/shards/specialist-builds/registry'
+import {
+  isSpecialistRunePage,
+  isSpecialistRunePageTitle
+} from '@shared/shards/specialist-builds/registry'
 import type { PerkPage } from '@shared/types/league-client/perks'
 
 import type { ChampionRunesConfig } from './index'
@@ -32,12 +35,89 @@ function selectedKey(page: ChampionRunesConfig & { id: number; name: string }) {
   return JSON.stringify([page.id, page.name, runeContentKey(page)])
 }
 
-interface RunePageWrite {
-  name: string
-  runes: ChampionRunesConfig
-  /** The two generators use different labels. Neither may borrow the specialists' page. */
+/** How one of the app's general writers names its pages: its label, and its names for the lanes. */
+export interface RunePageNaming {
   label: string
   positions: string[]
+}
+
+type Translate = (key: string, options?: { ns?: string }) => string
+
+/** The label of the personal presets' pages. */
+export const PRESET_RUNE_PAGE_LABEL = '[Akari]'
+
+/**
+ * The recommendation window (the champion-data window): the app's name as the label, the
+ * window's own lane names. "[League Akari] Zed - Mid - vs Ahri · OP.GG".
+ */
+export function recommendationRunePageNaming(t: Translate): RunePageNaming {
+  return {
+    label: `[${t('appName', { ns: 'common' })}]`,
+    positions: ['top', 'jungle', 'mid', 'adc', 'support'].map((lane) =>
+      t(`opgg.filters.positions.${lane}`)
+    )
+  }
+}
+
+/** The personal presets (main process): "[Akari] Zed - Mid". */
+export function presetRunePageNaming(t: Translate): RunePageNaming {
+  return {
+    label: PRESET_RUNE_PAGE_LABEL,
+    positions: ['top', 'jungle', 'middle', 'bottom', 'utility'].map((lane) =>
+      t(`positions.${lane}`, { ns: 'common' })
+    )
+  }
+}
+
+type Champions = Record<number | string, { name: string }>
+
+// The parts of a page name under a writer's label, or null when the page is not an ordinary
+// editable page with that label. The specialists' page is nobody's general page.
+function labelled(page: PerkPage, label: string) {
+  if (!editableRunePage(page) || !Array.isArray(page.selectedPerkIds)) return null
+  const prefix = label + ' '
+  if (!page.name?.startsWith(prefix)) return null
+  const [champion, position, matchup, ...extra] = page.name.slice(prefix.length).split(' - ')
+  if (!champion || isSpecialistRunePageTitle(champion)) return null
+  return { champion, position, matchup, extra }
+}
+
+// A name is exactly what the writer writes: a champion the client knows, then nothing, or one of
+// the writer's lane names, then nothing or "vs <champion> · <source>". Anything else under the
+// label ("… - Keep this custom build") is a page the player named, and is left alone.
+function written(
+  parts: NonNullable<ReturnType<typeof labelled>>,
+  naming: RunePageNaming,
+  champions: Champions
+) {
+  const { champion, position, matchup, extra } = parts
+  if (extra.length || (position !== undefined && !naming.positions.includes(position))) return false
+  const known = (name: string) =>
+    Object.entries(champions ?? {}).some(([id, entry]) => entry.name === name || id === name)
+  if (!known(champion)) return false
+  if (matchup === undefined) return true
+  const opponent = /^vs (.+) · (?:OP\.GG(?:\+BZ)?|BZ)$/.exec(matchup)
+  return !!opponent && known(opponent[1])
+}
+
+/**
+ * [lolps] Whether a page was made by the general writer with this naming: its label and a name
+ * in exactly the form it writes. Such a page is the app's own working page, never one the
+ * player made, and never the specialists'. It is the same rule by which that writer reuses its
+ * own pages (`reusable` below), without the exception for the one name it is asked to write.
+ *
+ * This is what the specialists' import may take when the account has no room for a page of its
+ * own (2026-12-29). A player who has used automatic runes for a while has every slot filled
+ * with these pages, so "no room" is a normal state, not a rare one.
+ */
+export function generatedRunePage(page: PerkPage, naming: RunePageNaming, champions: Champions) {
+  const parts = labelled(page, naming.label)
+  return !!parts && written(parts, naming, champions)
+}
+
+interface RunePageWrite extends RunePageNaming {
+  name: string
+  runes: ChampionRunesConfig
   champions: Record<number, { name: string }>
   current: () => boolean
   previous?: string
@@ -45,21 +125,12 @@ interface RunePageWrite {
   onSelected?: (selection: string) => void
 }
 
+// The pages a writer may overwrite when it cannot add one: its own, and the page that already
+// carries exactly the name it is about to write.
 function reusable(page: PerkPage, request: RunePageWrite) {
-  if (!editableRunePage(page) || !Array.isArray(page.selectedPerkIds)) return false
-  const prefix = request.label + ' '
-  if (!page.name?.startsWith(prefix)) return false
-  const [champion, position, matchup, ...extra] = page.name.slice(prefix.length).split(' - ')
-  if (!champion || isSpecialistRunePageTitle(champion)) return false
-  if (page.name === request.name) return true
-  if (extra.length || (position !== undefined && !request.positions.includes(position)))
-    return false
-  const known = (name: string) =>
-    Object.entries(request.champions).some(([id, entry]) => entry.name === name || id === name)
-  if (!known(champion)) return false
-  if (matchup === undefined) return true
-  const opponent = /^vs (.+) · (?:OP\.GG(?:\+BZ)?|BZ)$/.exec(matchup)
-  return !!opponent && known(opponent[1])
+  const parts = labelled(page, request.label)
+  if (!parts) return false
+  return page.name === request.name || written(parts, request, request.champions)
 }
 
 type RuneWriteResult =
@@ -121,10 +192,23 @@ export async function writeRunePage(
     if (!current()) return { status: 'changed' }
   } else {
     const eligible = pages.filter((page) => reusable(page, request))
+    // [lolps] The account is full and this writer has no page left. That happens when the
+    // specialists' import took the last one because it had no room either (it renames the page
+    // it takes). The specialists' page is the app's own as well, so it is taken back the same
+    // way. In one champion select the runes are written by one of the two only: the general
+    // writers get the slot when the import hands it back or does not apply. Two pages carrying
+    // a name of the specialists' (an earlier name beside the current one, or one of them
+    // protected) are a state the import itself refuses to touch: nothing is taken then.
+    const theirs = pages.filter((page) => isSpecialistRunePage(page.name))
+    const lent =
+      theirs.length === 1 && editableRunePage(theirs[0]) && Array.isArray(theirs[0].selectedPerkIds)
+        ? theirs[0]
+        : undefined
     const candidate =
       eligible.find((page) => page.name === name) ??
       eligible.find((page) => !page.current) ??
-      eligible[0]
+      eligible[0] ??
+      lent
     if (!candidate || pages.filter((p) => p.id === candidate.id).length !== 1)
       return { status: 'unavailable' }
     page = candidate

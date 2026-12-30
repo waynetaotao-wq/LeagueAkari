@@ -4,7 +4,10 @@ import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { LoggerRenderer } from '@renderer-shared/shards/logger'
 import { SUMMONER_SPELL_FLASH_ID } from '@shared/constants/summoner-spells'
-import { writeRunePage } from '@shared/shards/auto-champ-config/rune-page'
+import {
+  recommendationRunePageNaming,
+  writeRunePage
+} from '@shared/shards/auto-champ-config/rune-page'
 import type { MySelection } from '@shared/types/league-client/champ-select'
 import { OpggChampionBuildResponse } from '@shared/types/opgg'
 import { useTranslation } from 'i18next-vue'
@@ -62,7 +65,10 @@ export function useLoadout(onManual?: ManualSelection) {
   const componentName = useComponentName()
 
   const { t } = useTranslation()
-  const recommendationLabel = `[${t('appName', { ns: 'common' })}]`
+  // The label and lane names of this writer's rune pages are defined in one place, because the
+  // specialists' import recognises these pages by them too.
+  const pageNaming = () => recommendationRunePageNaming((key, options) => t(key, { ...options }))
+  const recommendationLabel = pageNaming().label
 
   // 以下三个写入函数都返回是否写入成功；自动配置只把成功的写入记为“已写过”，失败的下次仍会重试。
 
@@ -184,10 +190,7 @@ export function useLoadout(onManual?: ManualSelection) {
     try {
       const result = await writeRunePage(lc.api.perks, {
         name: getRunePageName(championId, position, matchup),
-        label: recommendationLabel,
-        positions: ['top', 'jungle', 'mid', 'adc', 'support'].map((lane) =>
-          t(`opgg.filters.positions.${lane}`)
-        ),
+        ...pageNaming(),
         champions: lcs.gameData.champions,
         runes: {
           primaryStyleId: runes.primary_page_id,

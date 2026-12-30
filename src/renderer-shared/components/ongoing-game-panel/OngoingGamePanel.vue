@@ -33,11 +33,7 @@
           :key="teamIdentifier"
           :puuids="players"
         />
-
-        <div
-          v-if="isTwoTeamsMode && linesPerTeam === 1 && Object.keys(sortedTeams).length === 1"
-          class="flex-1"
-        ></div>
+        <!-- [lolps] 只有一队时（选人阶段）不再留出下半边的空位：这一队用满整个高度。 -->
       </div>
     </NScrollbar>
 
@@ -101,6 +97,7 @@ import {
   type OngoingGamePanelPlayerTabInitParams,
   provideOngoingGamePanel
 } from './context'
+import { teamsContainerSize } from './teams-layout'
 import OngoingGameTeam from './widgets/OngoingGameTeam.vue'
 import FlexDraftAdvisor from './flex-draft-advisor/FlexDraftAdvisor.vue'
 
@@ -262,11 +259,11 @@ const teamsContainerStyles = computed(() => {
   // 1. 必须是两队式
   // 2. 只有一排显示
   if (isTwoTeamsMode.value && linesPerTeam.value === 1) {
-    return {
-      height: Math.max(500, props.contentHeight - draftAdvisorHeight.value) + 'px',
-      maxHeight: '1200px',
-      minHeight: '500px'
-    }
+    return teamsContainerSize(
+      props.contentHeight,
+      draftAdvisorHeight.value,
+      Object.keys(sortedTeams.value).length
+    )
   }
 
   // 其他情况容器固定高度 (600px)

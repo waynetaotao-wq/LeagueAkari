@@ -73,6 +73,10 @@
         <NButton size="small" secondary :aria-expanded="expanded" @click="expanded = !expanded">
           {{ t(expanded ? 'ongoingGame.flexDraft.collapse' : 'ongoingGame.flexDraft.details') }}
         </NButton>
+        <!-- Back to the three-line strip, which leaves the page to the players' cards. -->
+        <NButton v-if="compactable" size="small" secondary @click="emit('compact')">
+          {{ t('ongoingGame.flexDraft.compact') }}
+        </NButton>
       </div>
     </div>
 
@@ -588,10 +592,13 @@ const props = withDefaults(
     /** What the stored champion selects add up to; absent = not shown. */
     scoreboard?: DraftScoreboardData | null
     scoreboardOpen?: boolean
+    /** The host can show the advice in short instead: offers the button that asks for it. */
+    compactable?: boolean
   }>(),
   { learningEnabled: null }
 )
 const emit = defineEmits<{
+  compact: []
   'update:learningEnabled': [enabled: boolean]
   'update:selectedRole': [value: DraftRole | null]
   'update:selectedOpponent': [value: string | null]

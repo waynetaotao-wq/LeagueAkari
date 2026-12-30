@@ -1,7 +1,7 @@
 <template>
-  <section class="draft-strip" :aria-label="t('ongoingGame.flexDraft.strip.title')">
+  <section class="draft-strip" :aria-label="title ?? t('ongoingGame.flexDraft.strip.title')">
     <div class="draft-strip-head">
-      <strong>{{ t('ongoingGame.flexDraft.strip.title') }}</strong>
+      <strong>{{ title ?? t('ongoingGame.flexDraft.strip.title') }}</strong>
       <span v-if="summary.personalized && !collapsed" class="draft-strip-good">{{
         t('ongoingGame.flexDraft.learning.tag')
       }}</span>
@@ -13,7 +13,18 @@
       >
       <!-- Collapsed: the three names of the list that matters right now, on the same line. -->
       <span v-if="collapsed" class="draft-strip-brief">{{ brief }}</span>
+      <!-- In the main window the strip is the short form of the whole panel: one button opens it. -->
       <NButton
+        v-if="full"
+        class="draft-strip-toggle"
+        text
+        type="primary"
+        size="tiny"
+        @click="emit('full')"
+        >{{ t('ongoingGame.flexDraft.strip.full') }}</NButton
+      >
+      <NButton
+        v-else
         class="draft-strip-toggle"
         text
         type="primary"
@@ -120,13 +131,20 @@ import { computed } from 'vue'
  * [lolps] 禁选建议（选人助手的精简版）：只读，三行（禁 / 选 / 对位），给英雄数据窗口用。
  * 内容是主窗口那块面板第一排卡片的原样转述，这里不做任何计算。
  * 标题不叫「选人助手」：英雄数据窗口里正下方就有一个上游的同名页签。
+ *
+ * 主窗口的对局页也用它（2026-12-29）：整块面板默认只显示这三行，把地方留给队友战绩；那里传
+ * `full`，右上角的按钮就成了「完整面板」，标题也由那边给（那里没有重名的页签）。
  */
 const props = defineProps<{
   summary: DraftAdviceSummary
   championNames: Record<number, string>
   collapsed: boolean
+  /** Another title than the champion-data window's. */
+  title?: string
+  /** The host has a full panel to open: the button asks for it instead of folding the rows. */
+  full?: boolean
 }>()
-const emit = defineEmits<{ 'update:collapsed': [value: boolean] }>()
+const emit = defineEmits<{ 'update:collapsed': [value: boolean]; full: [] }>()
 const { t } = useTranslation()
 const MODE_KEYS: Record<DraftAdviceSummary['queueId'], string> = {
   700: 'clash',

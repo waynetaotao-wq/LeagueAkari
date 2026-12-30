@@ -1,4 +1,5 @@
 import { AKARI_NO_RETRY_HEADER } from '@shared/akari-protocol/namespace'
+import { generatedRunePage } from '@shared/shards/auto-champ-config/rune-page'
 import {
   type SpecialistGame,
   type SpecialistHistory,
@@ -125,6 +126,44 @@ const flow = {
 const SUBJECTS = [specialistFor(238)!, specialistFor(61)!]
 // Ahri: a champion without a specialist.
 const PLAIN = 103
+
+// The composable reads the names of the general writers' rune pages (label, lanes) from the
+// app's global translations. Here they are these, unless a module under test brought its own.
+if (!i18next.isInitialized)
+  await i18next.init({
+    lng: 'en',
+    ns: ['renderer', 'common'],
+    defaultNS: 'renderer',
+    resources: {
+      en: {
+        renderer: {
+          opgg: {
+            filters: {
+              positions: {
+                top: 'Top',
+                jungle: 'Jungle',
+                mid: 'Mid',
+                adc: 'Bot',
+                support: 'Support'
+              }
+            }
+          }
+        },
+        common: {
+          appName: 'League Akari',
+          positions: {
+            top: 'Top',
+            jungle: 'Jungle',
+            middle: 'Middle',
+            bottom: 'Bottom',
+            utility: 'Support'
+          }
+        }
+      }
+    }
+  })
+/** The mid lane as the recommendation window writes it into a page name. */
+const MID = String(i18next.t('opgg.filters.positions.mid'))
 
 describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
   const own = specialist.championId
@@ -306,6 +345,57 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
     it('accepts at most one published patch back, including an evidenced season boundary', () => {
       expect(clientPatch('16.24.555.4444')).toBe('16.24')
       expect(clientPatch('16.24-extra')).toBeNull()
+      // [lolps] How the client really names the game it runs: the numbers, then build
+      // information after a plus sign. The first string is what the client's own patch plugin
+      // logged as its game version on 2026-12-29 ("Patcher Game Client Version"), the second how
+      // the same release is named in its list of installed parts. Read strictly as digits and
+      // dots, this was "patch unknown" in every import of a real evening.
+      const real =
+        '16.24.8469498+branch.releases-16-24.code.public.content.release.anticheat.vanguard'
+      expect(clientPatch(real)).toBe('16.24')
+      expect(
+        clientPatch(
+          '16.24.8469498+branch.releases-16-24.code.public.content.release.cpuarch.x86.platform.windows'
+        )
+      ).toBe('16.24')
+      expect(clientPatch('16.24.846.9498+branch.releases-16-24.code.public.content.release')).toBe(
+        '16.24'
+      )
+      expect(clientPatch('16.24.846.9498+anything.else')).toBe('16.24')
+      expect(clientPatch(` ${real}\n`)).toBe('16.24')
+      // A release branch that contradicts the numbers in front of it is not believed.
+      expect(clientPatch(real.replace('releases-16-24', 'releases-16-23'))).toBeNull()
+      expect(clientPatch(real.replace('releases-16-24', 'releases-17-1'))).toBeNull()
+      for (const other of ['', 'v16.24', '16', '16.', '0.24', '16.0', '116.24', '16.245', 16.24])
+        expect(clientPatch(other)).toBeNull()
+      expect(clientPatch('16.24 beta')).toBeNull()
+      // Found by the independent review of 2026-12-29: a plus sign with nothing after it, and a
+      // release named in another spelling than the one seen so far, were both let through.
+      expect(clientPatch('16.24+')).toBeNull()
+      expect(clientPatch('16.24.1+')).toBeNull()
+      for (const contradiction of [
+        '16.24.1+branch.releases-16-23-hotfix.code',
+        '16.24.1+branch.releases-16.23.code',
+        '16.24.1+branch.release-16-23.code',
+        '16.24.1+BRANCH.RELEASES-16-23.code',
+        '16.24.1+code.branch.releases-16-230',
+        '16.24.1+branch.releases-16-24.branch.releases-16-23',
+        '16.24.1+content.release_15_24'
+      ])
+        expect(clientPatch(contradiction), contradiction).toBeNull()
+      // The same spellings naming the release of the numbers are fine, and so is build
+      // information that names no release.
+      for (const consistent of [
+        '16.24.1+branch.releases-16-24-hotfix.code',
+        '16.24.1+BRANCH.RELEASES-16-24.code',
+        '16.24.1+branch.releases-16-24.branch.releases-16-24',
+        '16.04.1+branch.releases-16-4.code',
+        '16.24.1+content.release.anticheat.vanguard'
+      ])
+        expect(clientPatch(consistent), consistent).toBe(
+          consistent.startsWith('16.04') ? '16.4' : '16.24'
+        )
+      expect(clientPatch('16.24.1.2.3.4')).toBeNull()
       expect(allowedPatch('16.24', '16.24')).toBe(true)
       expect(allowedPatch('16.23', '16.24')).toBe(true)
       expect(allowedPatch('16.22', '16.24')).toBe(false)
@@ -554,6 +644,8 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
     const state = {
       room: true,
       version: '16.24.1',
+      /** What `/system/v1/builds` answers; null: the request fails. */
+      build: null as { version: string } | null,
       losePatch: false,
       rejectPatch: false,
       afterCreate: () => {},
@@ -573,6 +665,7 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
         if (method === 'get') {
           state.onRead(url)
           if (url === '/lol-patch/v1/game-version') return response(state.version)
+          if (url === '/system/v1/builds' && state.build) return response(state.build)
           if (url === '/lol-champ-select/v1/session') return response(s)
           if (url === '/lol-champ-select/v1/session/my-selection') return response(selection)
           if (url === '/lol-perks/v1/pages') return response(pages)
@@ -659,7 +752,12 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
       gameflow: { session: options.flow ?? flow },
       summoner: { me: { puuid: 'self', summonerLevel: 50 } },
       champSelect: { session: c.session, disabledChampionIds: new Set() },
-      gameData: { perkstyles: { styles }, summonerSpells: spells },
+      gameData: {
+        perkstyles: { styles },
+        summonerSpells: spells,
+        // The names the client knows: what tells the app's own rune pages from the player's.
+        champions: { 103: { name: 'Ahri' }, 238: { name: 'Zed' } }
+      },
       isConnected: true
     })
     stores.league.mockReturnValue(league)
@@ -808,6 +906,233 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
           expect(m.lines().at(-1)).toBe(
             `Import: game=7 ${tag} lane=middle opponent=4 runes=applied spells=applied record=${game.startedAt}/middle`
           )
+        }
+      )
+    })
+
+    // [lolps] The second thing a real evening showed (2026-12-29): once the locks were right,
+    // every import ended in "patch unknown". The client names the game it runs with build
+    // information after the numbers, and the reader took digits and dots only.
+    it('reads the patch from the game version as the client writes it', async () => {
+      const c = client()
+      c.state.version =
+        '16.24.8469498+branch.releases-16-24.code.public.content.release.anticheat.vanguard'
+      const reads: string[] = []
+      c.state.onRead = (url) => reads.push(url)
+      await during(
+        () => mount(c),
+        async (m) => {
+          await pass()
+          expect(m.display.value).toMatchObject({
+            report: { runes: 'applied', spells: 'applied' },
+            handedBack: {}
+          })
+          expect(c.pages.find((page) => page.current)?.name).toBe(pageName)
+          // The first source answered: the second is not asked.
+          expect(reads).not.toContain('/system/v1/builds')
+          expect(m.lines().some((line) => line.startsWith('Import note:'))).toBe(false)
+        }
+      )
+    })
+
+    it('falls back on the client’s own build when the game version cannot be read', async () => {
+      for (const version of ['not a version', '', '16.24.8469498+branch.releases-16-23.code']) {
+        const c = client()
+        c.state.version = version
+        c.state.build = { version: '16.24.848.5056' }
+        await during(
+          () => mount(c),
+          async (m) => {
+            await pass()
+            expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+            // The import went through on the second source, and the log keeps what the first
+            // one had answered: a game version that could not be read is worth knowing about.
+            expect(m.lines().filter((line) => line.startsWith('Import note:'))).toEqual([
+              `Import note: game=7 ${tag} lane=middle opponent=4 client patch 16.24 taken from its build: game-version="${version}"`
+            ])
+          }
+        )
+      }
+      // A body that is not text is not read as a version at all (the number 16.1 for "16.10").
+      const parsed = client()
+      parsed.state.version = 16.1 as never
+      await during(
+        () => mount(parsed),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'unknownPatch', spells: 'unknownPatch' })
+          expect(parsed.writes).toHaveLength(0)
+          expect(m.lines()).toContain(
+            `Import note: game=7 ${tag} lane=middle opponent=4 client patch not read: game-version is number, not text; request -> Error`
+          )
+        }
+      )
+      // The game version request fails outright.
+      const failing = client()
+      const answers = failing.http.defaults.adapter as (
+        config: InternalAxiosRequestConfig
+      ) => Promise<unknown>
+      failing.http.defaults.adapter = async (config) => {
+        if (config.url === '/lol-patch/v1/game-version')
+          throw Object.assign(new Error('gone'), { config, response: { status: 404 } })
+        return answers(config) as never
+      }
+      failing.state.build = { version: '16.24.848.5056' }
+      await during(
+        () => mount(failing),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'applied', spells: 'applied' })
+        }
+      )
+      // The build is one patch ahead of the recorded game's patch at most, like the game version.
+      const ahead = client()
+      ahead.state.version = 'not a version'
+      ahead.state.build = { version: '16.25.850.1000' }
+      await during(
+        () => mount(ahead),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'wrongPatch', spells: 'wrongPatch' })
+          expect(ahead.writes).toHaveLength(0)
+          expect(m.lines()).toContain(
+            `Import note: game=7 ${tag} lane=middle opponent=4 recorded on 16.23, the client is on 16.25`
+          )
+        }
+      )
+    })
+
+    // [lolps] The third thing in the way of a real import: an account with no room for another
+    // rune page, which is what an account looks like after a while of automatic runes.
+    it('imports on a full account by taking a page the app made itself, and hands nothing back', async () => {
+      const c = client()
+      c.state.room = false
+      c.pages.push({
+        ...c.pages[0],
+        id: 21,
+        name: `[League Akari] Ahri - ${MID}`,
+        current: false,
+        isValid: true,
+        selectedPerkIds: [8112, 8143, 8138, 8135, 9104, 8014, 5005, 5008, 5001]
+      })
+      await during(
+        () => mount(c),
+        async (m) => {
+          await pass()
+          expect(m.display.value).toMatchObject({
+            report: { runes: 'applied', spells: 'applied' },
+            handedBack: {}
+          })
+          expect(c.pages).toHaveLength(2)
+          expect(c.pages[1]).toMatchObject({ id: 21, name: pageName, current: true })
+          expect(c.pages[0]).toMatchObject({ name: 'Keep', current: false, selectedPerkIds: [] })
+          expect(c.writes.some((w) => w.method === 'post')).toBe(false)
+          expect(m.handedBack()).toEqual(reported(false, false))
+          expect(m.lines().some((line) => line.startsWith('Import note:'))).toBe(false)
+        }
+      )
+      // Only pages the player made: the runes are handed back, with the count in the log.
+      const personal = client()
+      personal.state.room = false
+      await during(
+        () => mount(personal),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'noRoom', spells: 'applied' })
+          expect(m.display.value.handedBack).toEqual({ runes: 'noRoom' })
+          expect(perkWrites(personal)).toBe(0)
+          expect(m.lines()).toContain(
+            `Import note: game=7 ${tag} lane=middle opponent=4 runes: no room for a page (1 pages, 0 made by the app)`
+          )
+        }
+      )
+    })
+
+    it('says in the log what the client answered when no patch could be read, and writes nothing', async () => {
+      const c = client()
+      c.state.version = '16.24 something new'
+      await during(
+        () => mount(c),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({
+            runes: 'unknownPatch',
+            spells: 'unknownPatch'
+          })
+          expect(c.writes).toHaveLength(0)
+          const notes = m.lines().filter((line) => line.startsWith('Import note:'))
+          expect(notes).toHaveLength(1)
+          expect(notes[0]).toBe(
+            `Import note: game=7 ${tag} lane=middle opponent=4 client patch not read: ` +
+              'game-version="16.24 something new"; request -> Error'
+          )
+        }
+      )
+      // Both sources answer and neither is a version.
+      const odd = client()
+      odd.state.version = 'x'.repeat(300)
+      odd.state.build = { version: 'live' }
+      await during(
+        () => mount(odd),
+        async (m) => {
+          await pass()
+          const note = m.lines().find((line) => line.startsWith('Import note:'))!
+          expect(note).toContain(`game-version="${'x'.repeat(96)}"; builds.version="live"`)
+          expect(note.length).toBeLessThan(260)
+          expect(odd.writes).toHaveLength(0)
+        }
+      )
+    })
+
+    it('says in the log which request failed, and what the client’s own session said', async () => {
+      // The page list cannot be read: the runes fail, the spells go through.
+      const c = client()
+      const answers = c.http.defaults.adapter as (
+        config: InternalAxiosRequestConfig
+      ) => Promise<unknown>
+      c.http.defaults.adapter = async (config) => {
+        if (config.url === '/lol-perks/v1/pages')
+          throw Object.assign(new Error('busy'), { config, response: { status: 503 } })
+        return answers(config) as never
+      }
+      await during(
+        () => mount(c),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'failed', spells: 'applied' })
+          expect(m.lines()).toContain(
+            `Import note: game=7 ${tag} lane=middle opponent=4 runes: get /lol-perks/v1/pages -> 503`
+          )
+        }
+      )
+      // The client's own session no longer has the opponent locked when it is asked again.
+      const moved = client()
+      const stored = structuredClone(moved.session)
+      const served = moved.http.defaults.adapter as (
+        config: InternalAxiosRequestConfig
+      ) => Promise<{ data: unknown }>
+      moved.http.defaults.adapter = async (config) => {
+        const response = await served(config)
+        if (config.method === 'get' && config.url === '/lol-champ-select/v1/session') {
+          const fresh = structuredClone(stored)
+          fresh.actions[0][1].completed = false
+          response.data = fresh
+        }
+        return response as never
+      }
+      await during(
+        () => mount(moved),
+        async (m) => {
+          await pass()
+          expect(m.display.value.report).toEqual({ runes: 'changed', spells: 'changed' })
+          expect(moved.writes).toHaveLength(0)
+          expect(
+            m
+              .lines()
+              .filter((line) => line.startsWith('Import note:'))
+              .every((line) => line.endsWith('the session read from the client says enemyPick'))
+          ).toBe(true)
+          expect(m.lines().some((line) => line.startsWith('Import note:'))).toBe(true)
         }
       )
     })
@@ -2282,6 +2607,290 @@ describe.each(SUBJECTS)('import for $label ($championId)', (specialist) => {
       expect(c.pages[0].name).toBe(pageName)
       expect((await c.run()).runes?.outcome).toBe('pageConflict')
       expect(c.writes).toHaveLength(1)
+    })
+
+    // [lolps] 2026-12-29. "No room for a page" is the usual state of an account that has used
+    // automatic runes for a while: the general writers add a page whenever there is room. Until
+    // now the import then stopped and asked, in a window that is put away. It takes one of the
+    // app's own pages instead, and only those.
+    describe(' on a full account', () => {
+      const names = { 103: { name: 'Ahri' }, 238: { name: 'Zed' }, 61: { name: 'Orianna' } }
+      const full = () => {
+        const c = client()
+        c.state.room = false
+        c.request.enabled = ['runes']
+        c.request.generated = (page) =>
+          [
+            { label: '[League Akari]', positions: ['Mid', 'Top'] },
+            { label: '[Akari]', positions: ['Mid', 'Top'] }
+          ].some((naming) => generatedRunePage(page, naming, names))
+        const notes: string[] = []
+        c.request.onNote = (text) => notes.push(text)
+        const add = (id: number, name: string, current = false) => {
+          if (current) for (const page of c.pages) page.current = false
+          c.pages.push({
+            ...c.pages[0],
+            id,
+            name,
+            current,
+            isValid: true,
+            selectedPerkIds: [8112, 8143, 8138, 8135, 9104, 8014, 5005, 5008, 5001]
+          })
+          return c.pages.at(-1)!
+        }
+        return { c, notes, add }
+      }
+
+      it('takes a page of the general writers that is not selected, renames it and selects it', async () => {
+        const { c, notes, add } = full()
+        const first = add(21, '[League Akari] Ahri - Mid')
+        const second = add(22, '[Akari] Zed - Mid')
+        const before = structuredClone(c.pages[0])
+        expect((await c.run()).runes).toMatchObject({ outcome: 'applied' })
+        expect(c.writes.map((w) => `${w.method} ${w.url}`)).toEqual([
+          'put /lol-perks/v1/pages/21',
+          'put /lol-perks/v1/currentpage'
+        ])
+        expect(first).toMatchObject({ name: pageName, current: true, isValid: true })
+        expect(first.selectedPerkIds).toEqual(
+          (c.writes[0].data as { selectedPerkIds: number[] }).selectedPerkIds
+        )
+        // The player's own page and the other writer's page are as they were, bar the selection.
+        expect(c.pages[0]).toEqual({ ...before, current: false })
+        expect(second).toMatchObject({ name: '[Akari] Zed - Mid', current: false })
+        expect(notes).toEqual([])
+        // The next import finds its page and writes nothing.
+        expect((await c.run()).runes?.outcome).toBe('same')
+        expect(c.writes).toHaveLength(2)
+      })
+
+      it('leaves the selected page of the general writers alone while another one can be taken', async () => {
+        const { c, add } = full()
+        const selected = add(21, '[League Akari] Ahri - Mid', true)
+        const spare = add(22, '[League Akari] Zed - Mid')
+        expect((await c.run()).runes?.outcome).toBe('applied')
+        expect(c.writes.map((w) => `${w.method} ${w.url}`)).toEqual([
+          'put /lol-perks/v1/pages/22',
+          'put /lol-perks/v1/currentpage'
+        ])
+        expect(spare).toMatchObject({ name: pageName, current: true })
+        expect(selected).toMatchObject({ name: '[League Akari] Ahri - Mid', current: false })
+      })
+
+      it('takes the selected one when it is the only one', async () => {
+        const { c, add } = full()
+        const only = add(21, '[League Akari] Orianna - Mid - vs Ahri · OP.GG', true)
+        expect((await c.run()).runes?.outcome).toBe('applied')
+        expect(c.writes.map((w) => `${w.method} ${w.url}`)).toEqual(['put /lol-perks/v1/pages/21'])
+        expect(only).toMatchObject({ name: pageName, current: true })
+        expect(c.pages[0]).toMatchObject({ name: 'Keep', selectedPerkIds: [] })
+      })
+
+      it('takes no page the player made, and says how many pages there are', async () => {
+        const { c, notes, add } = full()
+        add(21, '[League Akari] my own page')
+        add(22, '[OP.GG] Ahri - Mid')
+        add(23, 'Ahri')
+        const result = (await c.run()).runes
+        expect(result?.outcome).toBe('noRoom')
+        expect(result?.choices?.map((choice) => choice.id)).toEqual([8, 21, 22, 23])
+        expect(c.writes).toHaveLength(0)
+        expect(notes).toEqual(['runes: no room for a page (4 pages, 0 made by the app)'])
+      })
+
+      it('takes none that is protected, and none without being told which pages are the app’s', async () => {
+        const { c, add } = full()
+        const locked = add(21, '[League Akari] Ahri - Mid')
+        locked.isEditable = false
+        const quick = add(22, '[League Akari] Zed - Mid')
+        quick.quickPlayChampionIds = [238]
+        expect((await c.run()).runes?.outcome).toBe('noRoom')
+        locked.isEditable = true
+        delete c.request.generated
+        expect((await c.run()).runes?.outcome).toBe('noRoom')
+        expect(c.writes).toHaveLength(0)
+      })
+
+      it('does not write a page that changed between the two reads', async () => {
+        const { c, notes, add } = full()
+        const lent = add(21, '[League Akari] Ahri - Mid')
+        let reads = 0
+        c.state.onRead = (url) => {
+          if (url.endsWith('/pages') && ++reads === 2) lent.name = 'Mine after all'
+        }
+        expect((await c.run()).runes?.outcome).toBe('pageConflict')
+        expect(c.writes).toHaveLength(0)
+        expect(notes).toEqual(['runes: the page to write changed between two reads'])
+      })
+
+      // Found by the independent review of 2026-12-29. The first version recognised the app's
+      // pages by label and champion alone and took this one, which the general writer itself
+      // treats as the player's page. It also picked it first, because it was not selected.
+      it('does not take a page under the app’s label that the player named', async () => {
+        const { c, add } = full()
+        const kept = add(6, '[League Akari] Ahri - Keep this custom build')
+        const made = add(21, '[League Akari] Zed', true)
+        const before = structuredClone(kept)
+        expect((await c.run()).runes?.outcome).toBe('applied')
+        expect(kept).toEqual(before)
+        expect(c.writes.map((w) => `${w.method} ${w.url}`)).toEqual(['put /lol-perks/v1/pages/21'])
+        expect(made).toMatchObject({ name: pageName, current: true })
+        // With that page alone there is nothing to take.
+        const alone = full()
+        const only = alone.add(6, '[League Akari] Zed - Mid - my build')
+        const untouched = structuredClone(only)
+        expect((await alone.c.run()).runes?.outcome).toBe('noRoom')
+        expect(only).toEqual(untouched)
+        expect(alone.c.writes).toHaveLength(0)
+        expect(alone.notes).toEqual(['runes: no room for a page (2 pages, 0 made by the app)'])
+      })
+
+      // Also from the review: an answer that does not say whether a page can be added used to
+      // end in "no room" without a write, and must not become a reason to take a page.
+      it('takes nothing when the client does not say whether there is room', async () => {
+        const { c, notes, add } = full()
+        const made = add(21, '[League Akari] Ahri - Mid')
+        const before = structuredClone(made)
+        c.state.room = undefined as never
+        const result = (await c.run()).runes
+        expect(result?.outcome).toBe('noRoom')
+        expect(result?.choices?.map((choice) => choice.id)).toEqual([8, 21])
+        expect(made).toEqual(before)
+        expect(c.writes).toHaveLength(0)
+        expect(notes).toEqual(['runes: the client did not say whether a page can be added'])
+      })
+
+      it('creates its own page as soon as there is room again', async () => {
+        const { c, add } = full()
+        add(21, '[League Akari] Ahri - Mid')
+        c.state.room = true
+        expect((await c.run()).runes?.outcome).toBe('applied')
+        expect(c.writes[0]).toMatchObject({ method: 'post', url: '/lol-perks/v1/pages' })
+        expect(c.pages[1].name).toBe('[League Akari] Ahri - Mid')
+      })
+    })
+
+    // [lolps] What a real client may do that a stand-in written from imagination did not: answer
+    // the creation with a page it has not finished (no runes in it yet, not valid, not selected)
+    // and finish it a moment later: select it, give it its place among the pages, stamp it.
+    // The page the import created itself is then written, not treated as someone else's edit.
+    it('writes the page it has just created when the client finishes it after answering', async () => {
+      const c = client()
+      c.request.enabled = ['runes']
+      const notes: string[] = []
+      c.request.onNote = (text) => notes.push(text)
+      c.state.afterCreate = () => {
+        const made = c.pages[1] as PerkPage
+        made.isValid = false
+        made.selectedPerkIds = []
+        made.lastModified = 1
+        made.order = 0
+      }
+      let reads = 0
+      c.state.onRead = (url) => {
+        if (!url.endsWith('/pages') || c.pages.length < 2 || ++reads !== 1) return
+        const made = c.pages[1] as PerkPage
+        made.lastModified = 2
+        made.order = 5
+        for (const page of c.pages) page.current = page === made
+      }
+      expect((await c.run()).runes).toMatchObject({ outcome: 'applied' })
+      expect(notes).toEqual([])
+      expect(c.writes.map((w) => `${w.method} ${w.url}`)).toEqual([
+        'post /lol-perks/v1/pages',
+        'put /lol-perks/v1/pages/9'
+      ])
+      expect(c.pages[1]).toMatchObject({ name: pageName, current: true, isValid: true })
+      expect(c.pages[1].selectedPerkIds).toHaveLength(9)
+      expect(c.pages[0]).toMatchObject({ name: 'Keep', current: false, selectedPerkIds: [] })
+    })
+
+    // Found by the independent review of 2026-12-29: three ways in which "a page this call has
+    // just created" was believed too easily.
+    it('does not take the answer to a creation as leave to write a page that was there before', async () => {
+      const c = client()
+      c.request.enabled = ['runes']
+      const notes: string[] = []
+      c.request.onNote = (text) => notes.push(text)
+      // The client answers the creation with the player's own page (its id), unfinished.
+      c.state.afterCreate = () => {
+        const made = c.pages.pop()!
+        made.id = 8
+        made.isValid = false
+        made.selectedPerkIds = []
+      }
+      const before = structuredClone(c.pages[0])
+      expect((await c.run()).runes?.outcome).toBe('unconfirmed')
+      expect(c.pages).toEqual([before])
+      expect(c.writes.map((w) => w.method)).toEqual(['post'])
+      expect(notes).toEqual(['runes: the client answered the creation with an old page'])
+    })
+
+    it('does not write a new page that was renamed before it could be finished', async () => {
+      const c = client()
+      c.request.enabled = ['runes']
+      const notes: string[] = []
+      c.request.onNote = (text) => notes.push(text)
+      c.state.afterCreate = () => {
+        const made = c.pages[1]
+        made.isValid = false
+        made.selectedPerkIds = []
+      }
+      let reads = 0
+      c.state.onRead = (url) => {
+        if (url.endsWith('/pages') && c.pages.length > 1 && ++reads === 1)
+          c.pages[1].name = 'Mine now'
+      }
+      expect((await c.run()).runes?.outcome).toBe('pageConflict')
+      expect(c.pages[1]).toMatchObject({ name: 'Mine now', selectedPerkIds: [] })
+      expect(c.writes.map((w) => w.method)).toEqual(['post'])
+      expect(notes).toEqual(['runes: the page to write changed between two reads'])
+    })
+
+    it('does not select the new page again after the player went back to their own', async () => {
+      const c = client()
+      c.request.enabled = ['runes']
+      const notes: string[] = []
+      c.request.onNote = (text) => notes.push(text)
+      // The client answers with an unfinished page that it has selected.
+      c.state.afterCreate = () => {
+        const made = c.pages[1]
+        made.isValid = false
+        made.selectedPerkIds = []
+        for (const page of c.pages) page.current = page === made
+      }
+      // Before the import reads the pages again, the player selects their own page.
+      let reads = 0
+      c.state.onRead = (url) => {
+        if (url.endsWith('/pages') && c.pages.length > 1 && ++reads === 1)
+          for (const page of c.pages) page.current = page.id === 8
+      }
+      expect((await c.run()).runes?.outcome).toBe('edited')
+      expect(c.pages[0]).toMatchObject({ name: 'Keep', current: true })
+      expect(c.pages[1]).toMatchObject({ current: false, selectedPerkIds: [] })
+      expect(c.writes.map((w) => w.method)).toEqual(['post'])
+      expect(notes).toEqual(['runes: another page was selected or edited meanwhile'])
+    })
+
+    it('still stops when another page than the new one was selected meanwhile', async () => {
+      const c = client()
+      c.request.enabled = ['runes']
+      const notes: string[] = []
+      c.request.onNote = (text) => notes.push(text)
+      c.pages.push({ ...c.pages[0], id: 5, name: 'Other', current: false })
+      c.state.afterCreate = () => {
+        const made = c.pages.at(-1)!
+        made.isValid = false
+        made.selectedPerkIds = []
+      }
+      let reads = 0
+      c.state.onRead = (url) => {
+        if (!url.endsWith('/pages') || c.pages.length < 3 || ++reads !== 1) return
+        for (const page of c.pages) page.current = page.id === 5
+      }
+      expect((await c.run()).runes?.outcome).toBe('edited')
+      expect(notes).toEqual(['runes: another page was selected or edited meanwhile'])
+      expect(c.writes.map((w) => w.method)).toEqual(['post'])
     })
 
     it('rejects version and identity changes, mistargeted reads and a trade after page creation', async () => {

@@ -4,8 +4,14 @@ import { useAutoChampConfigStore } from '@renderer-shared/shards/auto-champ-conf
 import { LeagueClientRenderer } from '@renderer-shared/shards/league-client'
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { useOpggWindowStore } from '@renderer-shared/shards/window-manager/store'
+import {
+  generatedRunePage,
+  presetRunePageNaming,
+  recommendationRunePageNaming
+} from '@shared/shards/auto-champ-config/rune-page'
 import type { SpecialistGame, SpecialistHistory } from '@shared/shards/specialist-builds'
 import type { RolePriors } from '@shared/types/counter-intel'
+import i18next from 'i18next'
 import { type Ref, computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 
 import { useHasAutoChampConfig, useOpgg } from '../../context'
@@ -28,7 +34,7 @@ import {
   slots,
   spellsFromGame
 } from './import-rules'
-import { useSpecialistLog } from './use-log'
+import { useSpecialistLog, useSpecialistNote } from './use-log'
 
 interface ImportInputs {
   draft: Ref<SpecialistDraft | null>
@@ -55,6 +61,16 @@ interface ImportInputs {
    */
   history: Ref<SpecialistHistory | null>
 }
+
+// [lolps] How the app's two general writers name the rune pages they make, in the language the
+// app runs in: what a page has to look like to be taken when the account has no room (see
+// import-executor). Read when needed, so a change of language is followed.
+const translate = (key: string, options?: { ns?: string }) =>
+  String(i18next.t(key, { ...options }) ?? '')
+const generalNamings = () => [
+  recommendationRunePageNaming(translate),
+  presetRunePageNaming(translate)
+]
 
 type Block = 'preview' | 'prediction' | 'lock' | 'client' | 'noSample' | 'conflict' | 'lane'
 export interface ImportDisplay {
@@ -84,6 +100,7 @@ export function useSpecialistImport(input: ImportInputs) {
   const personal = useAutoChampConfigStore()
   const hasPreset = useHasAutoChampConfig()
   const windowStore = useOpggWindowStore()
+  const note = useSpecialistNote()
   const { flashPosition, runLoadoutTask, handBackSpecialist } = useOpgg()
   const flash = computed(() =>
     settings.zed99UseFlashPreference === true ? flashPosition.value : ('recorded' as const)
@@ -332,6 +349,8 @@ export function useSpecialistImport(input: ImportInputs) {
       requestedPage = undefined
       if (!key || !state || typeof state === 'string' || (!explicit && sampleChanged.value)) return
       const { game, flow, target, styles, spells, level, allowed, sample } = state
+      // How a note about this request names its champion select, fixed when it starts.
+      const about = input.draft.value ? describeDraft(input.draft.value) : ''
       const wanted = allowed.filter((slot) => {
         if (replacement) return slot === 'runes'
         // A slot handed back belongs to the general auto-config. Only the user takes it back.
@@ -403,7 +422,12 @@ export function useSpecialistImport(input: ImportInputs) {
                 },
                 replacement,
                 flash: flash.value,
-                releases: input.history.value?.catalogue?.recentPatches
+                releases: input.history.value?.catalogue?.recentPatches,
+                generated: (page) =>
+                  generalNamings().some((naming) =>
+                    generatedRunePage(page, naming, league.gameData.champions)
+                  ),
+                onNote: (text) => note(`Import note: ${about} opponent=${game.opponentId} ${text}`)
               })
             } finally {
               clearTimeout(timer)

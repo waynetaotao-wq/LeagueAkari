@@ -383,12 +383,27 @@ export function canWriteDraft(
   return draftObstacle(session, flow, expected) === null
 }
 
+/**
+ * The patch ("16.24") of a version string the client reports.
+ *
+ * [lolps] The game version is not a bare number. Measured 2026-12-29 in the client's own log,
+ * the release it runs is named
+ * `16.24.8469498+branch.releases-16-24.code.public.content.release.cpuarch.x86.platform.windows`
+ * and the same build is written `16.24.846.9498` elsewhere. A reader that accepted digits and
+ * dots only answered "patch unknown" for every import of a real evening. So: the two leading
+ * numbers, then nothing, more dotted numbers, and optionally build information after a `+`.
+ * Every release that information names ("releases-16-24", in whatever spelling) has to be the
+ * release of the two numbers, or the string is not trusted. Anything else after the numbers is
+ * still refused.
+ */
 export function clientPatch(value: unknown): string | null {
   if (typeof value !== 'string') return null
-  const match = /^(\d{1,2})\.(\d{1,2})(?:\.\d+){0,3}$/.exec(value.trim())
-  return match && Number(match[1]) > 0 && Number(match[2]) > 0
-    ? `${Number(match[1])}.${Number(match[2])}`
-    : null
+  const match = /^(\d{1,2})\.(\d{1,2})(?:\.\d+){0,3}(?:\+(\S+))?$/.exec(value.trim())
+  if (!match || !(Number(match[1]) > 0) || !(Number(match[2]) > 0)) return null
+  const patch = `${Number(match[1])}.${Number(match[2])}`
+  for (const named of (match[3] ?? '').matchAll(/releases?[-_.](\d+)[-_.](\d+)/gi))
+    if (`${Number(named[1])}.${Number(named[2])}` !== patch) return null
+  return patch
 }
 
 export function allowedPatch(

@@ -122,6 +122,8 @@ ongoingGame:
         unknown: 没查到
     strip:
       title: 禁选建议
+      advisor: 选人助手
+      full: 完整面板
       expand: 展开
       collapse: 收起
       bans: 禁
@@ -200,6 +202,7 @@ ongoingGame:
     chooseOpponent: 指定对位玩家
     details: 英雄池与依据
     collapse: 收起详情
+    compact: 精简显示
     bans: 优先禁用
     banRemaining: '本轮我方还可禁 {{count}} 个'
     banBasis: 组合参考 · 按顺序配合禁用

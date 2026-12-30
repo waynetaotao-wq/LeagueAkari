@@ -40,3 +40,8 @@ export const CollapsedBan: Story = { args: { collapsed: true } }
 export const CollapsedPick: Story = {
   args: { collapsed: true, summary: createSummaryFixture('pick') }
 }
+/** 主窗口对局页里的样子：默认只有这三行，右上角是「完整面板」。 */
+export const InMainWindow: Story = {
+  args: { full: true, title: '选人助手' },
+  parameters: { akariStoryPanelMaxWidth: 1100 }
+}

@@ -838,7 +838,12 @@ function zedClient(game: World) {
         config
       })
       if (method === 'get') {
-        if (url === '/lol-patch/v1/game-version') return response('16.24.1')
+        // As the client writes its game version: numbers, then build information (its own
+        // log, 2026-12-29). A bare '16.24.1' here had hidden that the import could not read it.
+        if (url === '/lol-patch/v1/game-version')
+          return response(
+            '16.24.8469498+branch.releases-16-24.code.public.content.release.anticheat.vanguard'
+          )
         if (url === '/lol-champ-select/v1/session') return response(game.lcs.champSelect.session)
         if (url === '/lol-champ-select/v1/session/my-selection')
           return response({

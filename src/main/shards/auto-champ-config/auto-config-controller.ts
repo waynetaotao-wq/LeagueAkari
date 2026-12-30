@@ -4,7 +4,11 @@ import {
   personalPresetKeys,
   personalPresets
 } from '@shared/shards/auto-champ-config'
-import { writeRunePage } from '@shared/shards/auto-champ-config/rune-page'
+import {
+  PRESET_RUNE_PAGE_LABEL,
+  presetRunePageNaming,
+  writeRunePage
+} from '@shared/shards/auto-champ-config/rune-page'
 import { formatError } from '@shared/utils/errors'
 import { compareShallow } from 'mobx'
 
@@ -180,10 +184,13 @@ export class AutoChampConfigController {
 
     if (positionName) {
       return {
-        pageName: `[Akari] ${i18next.t('auto-champ-config-main.runes.pageNameWithPosition', {
-          name: championName,
-          position: positionName
-        })}`,
+        pageName: `${PRESET_RUNE_PAGE_LABEL} ${i18next.t(
+          'auto-champ-config-main.runes.pageNameWithPosition',
+          {
+            name: championName,
+            position: positionName
+          }
+        )}`,
         message: i18next.t('auto-champ-config-main.runes.appliedWithPosition', {
           name: championName,
           primary: primaryStyleName,
@@ -198,7 +205,7 @@ export class AutoChampConfigController {
       }
     } else {
       return {
-        pageName: `[Akari] ${i18next.t('auto-champ-config-main.runes.pageName', {
+        pageName: `${PRESET_RUNE_PAGE_LABEL} ${i18next.t('auto-champ-config-main.runes.pageName', {
           name: championName
         })}`,
         message: i18next.t('auto-champ-config-main.runes.applied', {
@@ -263,10 +270,8 @@ export class AutoChampConfigController {
     try {
       const result = await writeRunePage(leagueClient.api.perks, {
         name: pageName,
-        label: '[Akari]',
-        positions: ['top', 'jungle', 'middle', 'bottom', 'utility'].map((lane) =>
-          i18next.t(`positions.${lane}`, { ns: 'common' })
-        ),
+        // Defined in one place: the specialists' import recognises these pages by it too.
+        ...presetRunePageNaming((key, options) => i18next.t(key, { ...options })),
         champions: leagueClient.data.gameData.champions,
         runes: config,
         current

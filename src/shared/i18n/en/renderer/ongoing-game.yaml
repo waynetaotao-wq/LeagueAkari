@@ -132,6 +132,8 @@ ongoingGame:
         unknown: Not found
     strip:
       title: 'Ban & pick advice'
+      advisor: Draft advisor
+      full: Full panel
       expand: Show
       collapse: Hide
       bans: Ban
@@ -214,6 +216,7 @@ ongoingGame:
     chooseOpponent: Lane opponent
     details: Pool & evidence
     collapse: Hide details
+    compact: Compact
     bans: Ban priorities
     banRemaining_one: '{{count}} allied ban left this round'
     banRemaining_other: '{{count}} allied bans left this round'
