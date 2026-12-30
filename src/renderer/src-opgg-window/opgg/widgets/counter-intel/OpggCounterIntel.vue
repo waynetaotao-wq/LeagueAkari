@@ -1,15 +1,50 @@
 <template>
   <div
     v-if="session || inGameMatchup || hasCurrentMatchupLock"
-    class="mb-1 rounded border border-black/10 p-2 last:mb-0 dark:border-[#37373c]"
+    class="@container mb-1 rounded border border-black/10 p-2 last:mb-0 dark:border-[#37373c]"
   >
     <!-- 标题行（官方区块同款）：标题 + 摘要 + 展开开关 -->
+    <!-- [lolps] 2026-12-30 折叠时整块只占这一行：对手是谁、怎么认定的，加上最多两个小标记
+         （Bz 是否就绪、对位构筑用没用上）。原来的整句摘要、认定依据和人群说明展开后照旧显示，
+         折叠时把鼠标放在这一行上也能看到整句。 -->
     <div class="flex items-center justify-between text-[13px] font-bold">
-      <div class="flex min-w-0 items-center gap-2">
-        <span class="shrink-0">对位克制</span>
-        <span class="min-w-0 truncate text-xs font-normal text-[#666666] dark:text-[#bebebe]">
-          {{ summaryText }}
+      <div
+        class="flex min-w-0 items-center gap-1.5"
+        :title="expanded ? undefined : collapsedDetail"
+      >
+        <span class="mr-0.5 shrink-0">对位克制</span>
+        <span
+          class="min-w-0 truncate text-xs font-normal"
+          :class="
+            !expanded && collapsedBrief.preview
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-[#666666] dark:text-[#bebebe]'
+          "
+        >
+          {{ expanded ? summaryText : collapsedBrief.headline }}
         </span>
+        <template v-if="!expanded">
+          <span
+            v-if="collapsedBrief.bz"
+            class="shrink-0 rounded-xs bg-black/7 px-1 py-0.5 text-[11px] leading-[11px] font-normal text-black/70 dark:bg-white/9 dark:text-white/72"
+          >
+            {{ collapsedBrief.bz }}
+          </span>
+          <span
+            v-if="collapsedBrief.build"
+            class="min-w-0 shrink truncate rounded-xs px-1 py-0.5 text-[11px] leading-[13px] font-normal"
+            :class="COLLAPSED_BUILD_TONES[collapsedBrief.build.tone]"
+          >
+            {{ collapsedBrief.build.text }}
+          </span>
+          <!-- 只有面板够宽时才有地方放；窄的时候在悬停提示和展开后的状态行里 -->
+          <span
+            v-if="collapsedBrief.compact"
+            class="hidden shrink-0 text-[11px] font-normal text-[#666666] @2xl:inline dark:text-[#bebebe]"
+          >
+            敌方已选 {{ enemyChampionIds.length }}/5
+          </span>
+        </template>
       </div>
       <NSwitch
         size="small"
@@ -24,7 +59,7 @@
     </div>
 
     <div
-      v-if="session && statusText"
+      v-if="session && statusText && (expanded || !collapsedBrief.compact)"
       role="status"
       class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs"
     >
@@ -44,6 +79,9 @@
     </div>
 
     <!-- 对位数据不是来自所选人群时始终标明（折叠时也在）：胜率、场次和构筑都属于这里写的人群。 -->
+    <!-- [lolps] 2026-12-30 折叠且正在看英雄页时，「取自哪个人群」这一句不在这里重复：英雄卡片里
+         胜率和场次旁边就写着同一句。只有这里才有的提示（缺装备、编号核对、与本版本的差别）照旧
+         显示；看梯队页时英雄卡片不在，这里整段照旧。 -->
     <MatchupPopulationNote
       v-if="matchupPopulation"
       class="mt-1.5"
@@ -55,6 +93,7 @@
       :omitted-items="!!matchupOverlay?.__matchupOmittedItems"
       :choice-name="matchupChoiceName"
       :expanded="expanded"
+      :stated-elsewhere="!expanded && currentTab === 'champion' && matchupPopulationStatedOnCard"
     />
 
     <template v-if="expanded">
@@ -380,6 +419,7 @@ import { useOpgg } from '../../context'
 import { publishDraftObservation } from '../specialist-builds/draft'
 import { type BzRuneFilterStatus, mergeBzIntoOverlay } from '../../bz-overlay'
 import { formatMatchupPopulation } from '../../matchup-population'
+import { type CollapsedBuildTone, collapsedBrief as buildCollapsedBrief } from './collapsed-brief'
 import MatchupPopulationNote from './MatchupPopulationNote.vue'
 import {
   MATCHUP_AUTO_APPLY_MIN_PROBABILITY,
@@ -404,6 +444,8 @@ import {
   type MatchupOverlayIdentity,
   hasCompleteMatchupLoadout,
   matchesMatchupOverlayIdentity,
+  matchupOverlayMeta,
+  matchupPopulationStatedOnCard,
   opggPositionToMatchupLane,
   recheckMatchupOverlayIds,
   setMatchupOverlayPreviewOnly,
@@ -438,7 +480,8 @@ const {
   setMatchupLoadoutPending,
   setAutomaticLoadoutLane,
   windowShown,
-  changePosition
+  changePosition,
+  currentTab
 } = useOpgg()
 
 const session = computed(() => lcs.champSelect.session)
@@ -1032,6 +1075,51 @@ const summaryText = computed(() => {
   if (resolvedTargetId.value && statusText.value) return statusText.value
   return '等待对位确认'
 })
+
+// [lolps] 折叠时标题行的短状态（规则见 collapsed-brief.ts）；这里只把已有的判定结果交过去。
+const COLLAPSED_BUILD_TONES: Record<CollapsedBuildTone, string> = {
+  good: 'bg-emerald-600/14 text-emerald-800 dark:bg-emerald-400/14 dark:text-emerald-300',
+  warn: 'bg-amber-600/16 text-amber-900 dark:bg-amber-300/14 dark:text-amber-200',
+  muted: 'bg-black/7 text-black/70 dark:bg-white/9 dark:text-white/72'
+}
+const collapsedBrief = computed(() => {
+  const resolution = session.value ? targetResolution.value : null
+  const overlay = matchupOverlay.value
+  const meta = overlay ? matchupOverlayMeta.value : null
+  return buildCollapsedBrief({
+    summary: summaryText.value,
+    opponent:
+      resolution && resolvedTargetId.value
+        ? {
+            name: championName(resolution.championId),
+            source:
+              resolution.source === 'manual'
+                ? 'manual'
+                : autoResolution.value?.exactPosition
+                  ? 'exact'
+                  : 'estimate',
+            percent: (resolution.probability ?? 0) * 100,
+            preview: draftPreviewOnly.value
+          }
+        : null,
+    bz: bzRow.value?.imageReference ? 'record' : bzRow.value && !bzRow.value.stale ? 'ready' : null,
+    build: !overlay ? 'none' : hasCompleteMatchupLoadout(overlay) ? 'complete' : 'incomplete',
+    sections: { have: matchupSections.value.length, total: ALL_SECTIONS.length },
+    stats: meta && meta.play > 0 ? { games: meta.play, wins: meta.win } : null,
+    unchecked: matchupIdCheck.value !== null && matchupIdCheck.value !== 'known',
+    status: matchupStatus.value
+  })
+})
+/** 折叠时鼠标悬停在标题行上看到的整段：被短状态替下来的原话，一句不少。 */
+const collapsedDetail = computed(() =>
+  [
+    summaryText.value,
+    session.value ? statusText.value : '',
+    session.value ? `敌方已选 ${enemyChampionIds.value.length}/5` : ''
+  ]
+    .filter(Boolean)
+    .join('\n')
+)
 
 function stopMatchupTimer() {
   if (matchupTimer) {

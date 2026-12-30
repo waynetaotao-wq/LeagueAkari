@@ -5,11 +5,12 @@
     all — is ever cut off. A piece wider than the line still breaks instead of overflowing.
   -->
   <div
+    v-if="!statedElsewhere || hasOwnNotes"
     role="note"
     :title="t('opgg.matchup.widenedHint')"
     class="text-[11px] leading-snug wrap-anywhere break-keep text-amber-800 dark:text-amber-400"
   >
-    <div>{{ text }}</div>
+    <div v-if="!statedElsewhere">{{ text }}</div>
     <template v-if="variant === 'panel'">
       <div v-if="omittedItems">{{ t('opgg.matchup.omittedItems') }}</div>
       <div v-if="check && check !== 'known'">{{ t(checkMessages[check]) }}</div>
@@ -55,7 +56,8 @@ const {
   omittedItems = false,
   comparison,
   choiceName,
-  expanded = false
+  expanded = false,
+  statedElsewhere = false
 } = defineProps<{
   /** 这份对位数据实际属于的人群。 */
   population: MatchupPopulation
@@ -72,9 +74,23 @@ const {
   comparison?: MatchupPatchComparison
   choiceName?: (change: MatchupChoiceChange) => string
   expanded?: boolean
+  /**
+   * 「取自哪个人群」这一句已经显示在别处（英雄卡片里胜率、场次旁边的那一条），这里不再重复。
+   * 只有面板里才有的提示（缺装备、编号核对、与本版本的差别）不受影响；一条都没有时整块不显示。
+   */
+  statedElsewhere?: boolean
 }>()
 
 const { t } = useTranslation()
+
+/** Notes of the panel that the champion card's short line does not carry. */
+const hasOwnNotes = computed(
+  () =>
+    variant === 'panel' &&
+    (omittedItems ||
+      (!!check && check !== 'known') ||
+      (!!comparison && (comparison.changed.length > 0 || (expanded && comparison.same.length > 0))))
+)
 
 const checkMessages = {
   pending: 'opgg.matchup.waitingForClient',

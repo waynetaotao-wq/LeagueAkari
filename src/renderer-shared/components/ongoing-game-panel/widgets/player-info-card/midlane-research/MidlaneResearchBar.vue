@@ -12,22 +12,19 @@
         @click.stop="open"
         @keydown.esc.stop="close"
       >
-        <span class="flex w-full min-w-0 items-center gap-2 text-left">
+        <span class="flex w-full min-w-0 items-center gap-1.5 text-left">
           <ChampionIcon
             v-if="research.championId.value"
             :champion-id="research.championId.value"
-            class="size-7 shrink-0 rounded"
+            class="size-4 shrink-0 rounded-full"
           />
-          <span class="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span class="text-xs leading-5 font-semibold">{{
-              hasData ? briefing.headline : '中单研究'
-            }}</span>
-            <span class="text-[10px] leading-4 text-black/60 dark:text-white/60">{{
-              hasData
-                ? `${deep.deepGames} 场 · ${research.state.phase === 'deep' ? '仍在分析' : research.isOpponent.value ? '悬停看队友提醒' : '悬停看历史表现'}`
-                : progressText
-            }}</span>
-          </span>
+          <span class="min-w-0 flex-1 truncate text-[11px] leading-4 font-semibold">{{
+            hasData ? briefing.headline : '中单研究'
+          }}</span>
+          <span
+            class="max-w-3/5 shrink-0 truncate text-[10px] leading-4 text-black/55 dark:text-white/55"
+            >{{ note }}</span
+          >
         </span>
       </NButton>
     </MidlaneResearchPopover>
@@ -50,22 +47,33 @@ const deep = computed(() => research?.state.result?.deep ?? emptyDeepResult())
 const hasData = computed(() => deep.value.deepGames > 0)
 const briefing = computed(() => buildMidlaneBriefing(deep.value))
 const progressText = computed(() => (research ? researchProgressText(research.state) : ''))
+// one line: the headline carries the finding, the note only says how much it rests on
+const note = computed(() => {
+  if (!hasData.value) return progressText.value
+  return research?.state.phase === 'deep'
+    ? `${deep.value.deepGames} 场 · 仍在分析`
+    : `${deep.value.deepGames} 场`
+})
 </script>
 
 <style scoped>
+/* the same quiet strip as the jungle line above it: no accent colour, one row */
 .mid-research-trigger {
   width: 100%;
   height: auto;
-  min-height: 50px;
-  padding: 5px 8px;
-  border: 1px solid rgb(192 38 211 / 0.45);
+  min-height: 24px;
+  padding: 3px 6px;
+  border: 1px solid rgb(0 0 0 / 0.08);
   border-radius: 4px;
-  background: rgb(192 38 211 / 0.06);
+  background: rgb(0 0 0 / 0.04);
   color: var(--la-color-text-primary);
+}
+[data-theme='dark'] .mid-research-trigger {
+  border-color: rgb(255 255 255 / 0.09);
+  background: rgb(255 255 255 / 0.05);
 }
 .mid-research-trigger :deep(.n-button__content) {
   width: 100%;
   min-width: 0;
-  white-space: normal;
 }
 </style>

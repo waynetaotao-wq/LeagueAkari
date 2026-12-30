@@ -217,12 +217,13 @@ import { useAkariResourceProvider } from '@renderer-shared/providers/akari-resou
 import { useLeagueClientStore } from '@renderer-shared/shards/league-client/store'
 import { useTranslation } from 'i18next-vue'
 import { NButton, NEmpty, NScrollbar, NSpin, NTab, NTabs } from 'naive-ui'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useOpgg } from './context'
 import { resolveMatchupSessionIdentity } from './matchup-lifecycle'
 import {
   matchesMatchupOverlayIdentity,
+  matchupPopulationStatedOnCard,
   opggPositionToMatchupLane,
   useMatchupOverlay
 } from './matchup-overlay'
@@ -332,6 +333,15 @@ const activeMatchupMeta = computed(() => {
 const activeMatchupPopulation = computed(() => {
   return hasActiveMatchupOverlay.value ? matchupOverlayPopulation.value : null
 })
+
+// [lolps] 告诉对位面板：卡片上这一条此刻有没有显示出来（条件与模板里那一条完全相同）。面板折叠时
+// 只有在这里确实写着的情况下才省掉它自己那一句。
+watch(
+  () => !!(champion.value && summary.value && stats.value && activeMatchupPopulation.value),
+  (shown) => (matchupPopulationStatedOnCard.value = shown),
+  { immediate: true }
+)
+onBeforeUnmount(() => (matchupPopulationStatedOnCard.value = false))
 
 const tierText = computed(() => {
   if (!champion.value) {

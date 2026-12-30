@@ -244,7 +244,7 @@
                   pick.outlook === 'favorable'
                     ? 'draft-positive'
                     : pick.outlook === 'unfavorable'
-                      ? 'draft-negative'
+                      ? 'draft-unfavorable'
                       : 'draft-muted'
                 "
                 >{{ outlookLabel(pick) }}</span
@@ -1149,6 +1149,11 @@ function pairLabel(pick: PickAdvice, id: number) {
 }
 .draft-negative {
   color: v-bind('themeVars.warningColor');
+  font-size: 11px;
+}
+/* a matchup that leans against me: the same red as in the short strip */
+.draft-unfavorable {
+  color: v-bind('themeVars.errorColor');
   font-size: 11px;
 }
 .draft-pick-note {

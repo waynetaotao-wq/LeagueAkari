@@ -63,6 +63,13 @@ export const matchupOverlayMeta = shallowRef<MatchupOverlayMeta | null>(null)
  */
 export const matchupOverlayPopulation = shallowRef<MatchupPopulation | null>(null)
 
+/**
+ * [lolps] 英雄卡片上（胜率、场次旁边）此刻是否真的写着「对位数据取自 …」那一条（2026-12-30）。
+ * 由英雄页自己上报。对位面板折叠时据此决定要不要把同一句再写一遍：卡片上没有这一条时（英雄页
+ * 还没出来、这份对位数据没套到页面上），面板必须自己写，这句话不能哪儿都不出现。
+ */
+export const matchupPopulationStatedOnCard = shallowRef(false)
+
 export type MatchupLoadoutSource = 'OP.GG' | 'OP.GG+BZ' | 'BZ'
 
 export interface MatchupLoadoutIdentity {

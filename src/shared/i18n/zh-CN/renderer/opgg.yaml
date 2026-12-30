@@ -239,6 +239,8 @@ opgg:
     source: 数据源
     openSource: 打开 {{source}}
     refresh: 刷新
+    expandFilters: 修改筛选（模式、大区、段位、分路、版本）
+    collapseFilters: 收起筛选
     champions: 梯队
     champion: 英雄
     empty: 无

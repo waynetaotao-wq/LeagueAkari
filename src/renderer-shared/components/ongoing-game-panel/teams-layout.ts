@@ -13,6 +13,21 @@ export const TEAMS_MAX_HEIGHT = 1200
 export const SINGLE_TEAM_MIN_HEIGHT = 380
 export const SINGLE_TEAM_MAX_HEIGHT = 720
 
+/**
+ * [lolps] 卡片区上面那一条（选人助手的精简条）该多宽（2026-12-30）。
+ *
+ * 卡片区在一排四张及以上时收缩到刚好包住卡片并居中，比页面窄；上面的条原来横贯整个页面，左右
+ * 两边都和卡片对不齐。返回卡片区量到的宽度，上面的条按它居中；卡片区本来就占满页面（列数少、
+ * 还没量到、或量到的比页面还宽）时返回 0，表示照旧用整个页面的宽度。
+ */
+export const SHRUNK_TEAMS_MIN_COLUMNS = 4
+
+export function alignedBlockWidth(measuredWidth: number, columns: number, contentWidth: number) {
+  if (columns < SHRUNK_TEAMS_MIN_COLUMNS) return 0
+  if (!(measuredWidth > 0) || !(contentWidth > 0) || measuredWidth > contentWidth) return 0
+  return Math.round(measuredWidth)
+}
+
 export function teamsContainerSize(contentHeight: number, aboveHeight: number, teams: number) {
   const single = teams === 1
   const min = single ? SINGLE_TEAM_MIN_HEIGHT : TEAMS_MIN_HEIGHT

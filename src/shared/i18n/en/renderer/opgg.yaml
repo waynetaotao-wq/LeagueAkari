@@ -245,6 +245,8 @@ opgg:
     source: Data Source
     openSource: Open {{source}}
     refresh: Refresh
+    expandFilters: Change filters (mode, region, rank, lane, patch)
+    collapseFilters: Hide filters
     champions: Tier
     champion: Champion
     empty: None

@@ -7,6 +7,7 @@
             :stats="currentChampionStats"
             :champion-id="currentChampionId"
             :placeholder-text="currentChampionPlaceholderText"
+            :other-games="aggregatedAnalysis.jungle?.gamesAnalyzed ?? 0"
           />
         </div>
       </template>
